@@ -154,6 +154,20 @@ const SERVICE_OVERVIEW_SLO_LATENCY_COLUMNS = [
 	["EstimatedUnder10000Ms", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"],
 ] as const
 
+/** v66 -> v67: each raw table's RetentionDays default, the period it kept at that version. */
+const RETENTION_DAYS_DEFAULTS = [
+	["traces", 30],
+	["logs", 30],
+	["metrics_sum", 90],
+	["metrics_gauge", 90],
+	["metrics_histogram", 90],
+	["metrics_exponential_histogram", 90],
+	["session_replays", 30],
+	["session_replay_events", 30],
+	["session_events", 30],
+	["profiles", 14],
+] as const
+
 const STEP_ROWS: ReadonlyArray<StepRow> = [
 	{
 		slug: "error-rollup",
@@ -2179,6 +2193,169 @@ const STEP_ROWS: ReadonlyArray<StepRow> = [
 				preservationInterval: "source retention horizon",
 				sourceRetentionDays: 30,
 				targetRetentionDays: 365,
+			},
+		],
+	},
+	{
+		slug: "ai-evaluations",
+		description:
+			"Create ai_evaluations and its two views so LLM evaluation scores (gen_ai.evaluation.result) are queryable",
+		clonedBefore: "any DDL runs",
+		beforeBootstrap: [],
+		plan: [
+			[
+				"create-ai-evaluations",
+				"Create ai_evaluations, ai_evaluations_mv and ai_evaluations_span_events_mv via the v64 bootstrap (all new, IF NOT EXISTS)",
+			],
+		],
+		dispositions: [
+			{
+				name: "ai_evaluations",
+				classification: "derived",
+				disposition: "rebuild-within-retention-horizon",
+				guarantee:
+					"Scores accrue for records ingested after the migration; older evaluation events stay in raw logs and traces and are not backfilled.",
+				preservationInterval: "from the migration forward",
+				sourceRetentionDays: 30,
+				targetRetentionDays: 90,
+			},
+		],
+	},
+	{
+		// A custom key with the default placeholder extends the default grouping: the error
+		// and lineage views are recreated. No column change; nothing is backfilled.
+		slug: "error-fingerprint-default-extension",
+		description:
+			"Recreate the error_events views so a custom key with the default placeholder extends the default grouping",
+		clonedBefore: "the views are replaced",
+		beforeBootstrap: [
+			dropViews("error_events_mv", "error_events_by_time_mv", "error_fingerprint_lineage_mv"),
+		],
+		plan: [
+			[
+				"rebuild-error-events-views",
+				"Drop and recreate the error-events and lineage views so placeholder keys extend the default hash",
+			],
+		],
+		dispositions: [
+			TRACES_UNDER_REPLACED_VIEWS,
+			{
+				name: "error_events",
+				classification: "derived",
+				disposition: "preserve-exact",
+				guarantee:
+					"Existing rows keep their FingerprintHash untouched; only new occurrences whose key holds the default placeholder hash differently.",
+				...ERROR_RETENTION,
+			},
+			{ ...ERROR_EVENTS_BY_TIME_FORWARD_ONLY, disposition: "preserve-exact" },
+		],
+	},
+	{
+		// Only the post-migration view writes ClassifiedSpanCount, so a 0 there marks an
+		// older bucket's span-kind mix as unknown rather than none. Nothing is backfilled.
+		slug: "service-identity",
+		description:
+			"Keep instrumentation scopes, SDK self-report and span-kind counts per service-hour for service identity",
+		clonedBefore: "any DDL runs",
+		beforeBootstrap: [
+			addColumns("service_platforms_hourly", [
+				["ScopeNames", "SimpleAggregateFunction(groupUniqArrayArray, Array(String))"],
+				["TelemetrySdkName", "SimpleAggregateFunction(max, String)"],
+				["TelemetrySdkLanguage", "SimpleAggregateFunction(max, String)"],
+				["OsName", "SimpleAggregateFunction(max, String)"],
+				["ClassifiedSpanCount", "SimpleAggregateFunction(sum, UInt64)"],
+				["ServerSpanCount", "SimpleAggregateFunction(sum, UInt64)"],
+				["ConsumerSpanCount", "SimpleAggregateFunction(sum, UInt64)"],
+				["RootSpanCount", "SimpleAggregateFunction(sum, UInt64)"],
+			]),
+			dropViews("service_platforms_hourly_mv"),
+		],
+		counts: {
+			group: "rollupRows",
+			measure: [["platforms", "SELECT toString(count()) AS count FROM service_platforms_hourly"]],
+			checks: [unchangedRowCount("platforms")],
+		},
+		plan: [
+			[
+				"add-service-identity-columns",
+				"Add scope names, SDK self-report and span-kind counters to service_platforms_hourly",
+			],
+			[
+				"recreate-service-platforms-view",
+				"Recreate service_platforms_hourly_mv so new rows carry the service-identity columns",
+			],
+		],
+		verifies:
+			"Verify the v66 physical schema, retained raw telemetry counts, and the platforms rollup row count",
+		dispositions: [
+			{
+				name: "service_platforms_hourly",
+				classification: "derived",
+				disposition: "preserve-exact",
+				guarantee:
+					"Eight columns are added as metadata-only defaults; no part is rewritten, the row count is verified unchanged, and every existing row reads back empty or zero, which ClassifiedSpanCount marks as unclassified.",
+			},
+			TRACES_UNDER_REPLACED_VIEWS,
+		],
+	},
+	{
+		// Metadata-only: each default is the bundled period and nothing reads the column yet.
+		// A store's raised retention floor lives in its TTLs, not here: whatever makes a local
+		// TTL read this column must keep the floor above it. product_events is left out.
+		slug: "retention-days",
+		description: "Add RetentionDays to the raw tables, defaulted to the period each keeps today",
+		clonedBefore: "any DDL runs",
+		beforeBootstrap: Arr.map(RETENTION_DAYS_DEFAULTS, ([table, days]) =>
+			addColumns(table, [["RetentionDays", `UInt16 DEFAULT ${days}`]]),
+		),
+		plan: [
+			[
+				"add-retention-days-columns",
+				"Add RetentionDays to ten raw tables, each defaulted to the period the table keeps today",
+			],
+		],
+		verifies: "Verify the v67 physical schema and retained raw telemetry counts",
+		dispositions: [
+			{
+				name: "raw telemetry tables (traces, logs, metrics, session replays and events, profiles)",
+				classification: "authoritative",
+				disposition: "preserve-exact",
+				guarantee:
+					"One column is added as a metadata-only default; no part is rewritten and the row counts are verified unchanged. No TTL changes: a store with a raised retention floor still keeps its rows for the floor, which the TTL holds, while the column reads the bundled default.",
+			},
+		],
+	},
+	{
+		// Boolean scores get a verdict: both evaluation views are recreated. No column change;
+		// stored scores keep their verdict.
+		slug: "ai-evaluation-boolean-verdicts",
+		description: "Read pass / fail from boolean evaluation scores",
+		clonedBefore: "the views are replaced",
+		beforeBootstrap: [dropViews("ai_evaluations_mv", "ai_evaluations_span_events_mv")],
+		plan: [
+			[
+				"rebuild-ai-evaluations-views",
+				"Drop and recreate both ai_evaluations views so true / false and boolean-typed 0 / 1 scores read as pass / fail",
+			],
+		],
+		dispositions: [
+			TRACES_UNDER_REPLACED_VIEWS,
+			{
+				name: "logs",
+				classification: "authoritative",
+				disposition: "preserve-exact",
+				guarantee:
+					"The source of the replaced view is neither read nor rewritten; only the view definition changes.",
+			},
+			{
+				name: "ai_evaluations",
+				classification: "derived",
+				disposition: "preserve-exact",
+				guarantee:
+					"Stored scores keep their verdict; only scores ingested after the migration read boolean values.",
+				preservationInterval: "evaluation retention horizon",
+				sourceRetentionDays: 30,
+				targetRetentionDays: 90,
 			},
 		],
 	},

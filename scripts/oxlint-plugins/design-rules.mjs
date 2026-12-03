@@ -66,6 +66,7 @@ const SHADOW_TOKENS = new Set([
 	"overflow-up",
 	"rule-bottom",
 	"backdrop-below",
+	"float",
 	"key",
 	"none",
 ])
@@ -84,7 +85,7 @@ const isRawShadow = (token) => {
 const noRawShadow = ratcheted("no-raw-shadow", {
 	description: "Depth comes from surfaces, the hairline and the shadow tokens.",
 	message:
-		"`{{token}}` is not a shadow token. Use `shadow-raised`, `shadow-popup`, `shadow-control`, `shadow-accent-start`, `shadow-overflow-up`, `shadow-rule-bottom`, `shadow-backdrop-below` or `shadow-key` (inset: `inset-shadow-highlight`, `inset-shadow-pressed`). A shadow's colour is part of its token; a new depth gets a new token in tokens.css.",
+		"`{{token}}` is not a shadow token. Use `shadow-raised`, `shadow-popup`, `shadow-float`, `shadow-control`, `shadow-accent-start`, `shadow-overflow-up`, `shadow-rule-bottom`, `shadow-backdrop-below` or `shadow-key` (inset: `inset-shadow-highlight`, `inset-shadow-pressed`). A shadow's colour is part of its token; a new depth gets a new token in tokens.css.",
 	collect: (_context, push) =>
 		classStrings((node, tokens) => {
 			for (const token of tokens) if (isRawShadow(splitToken(token).utility)) push(node, { token })
@@ -254,6 +255,38 @@ const singleTooltipDelay = {
 	},
 }
 
+// Every page with unsaved edits shows the same pill, built in one place.
+const SAVE_BAR_HOME = "apps/web/src/page/kit/save-bar.ts"
+
+const oneSaveBar = {
+	meta: {
+		type: "problem",
+		docs: { description: "An unsaved-changes bar is the kit `saveBar`." },
+		messages: {
+			bad: "Show unsaved edits with `saveBar` (`apps/web/src/page/kit/save-bar.ts`), not an `actionBar` of your own: `changeCount`, `context` and `saveLabel` cover the variations, so every page shows the same pill.",
+		},
+	},
+	create(context) {
+		if ((context.filename ?? context.getFilename()).replaceAll("\\", "/").endsWith(SAVE_BAR_HOME))
+			return {}
+		return {
+			CallExpression(node) {
+				if (node.callee.type !== "Identifier" || node.callee.name !== "actionBar") return
+				const options = node.arguments[1]
+				if (options?.type !== "ObjectExpression") return
+				for (const property of options.properties)
+					if (
+						property.type === "Property" &&
+						property.key.name === "label" &&
+						property.value.type === "Literal" &&
+						property.value.value === "Unsaved changes"
+					)
+						context.report({ node, messageId: "bad" })
+			},
+		}
+	},
+}
+
 const noDimmedIcon = {
 	meta: {
 		type: "problem",
@@ -337,6 +370,38 @@ const trackingTokens = tokenRule(
 	"`{{token}}` is Tailwind's stock tracking. An uppercase label is the `eyebrow` kit, or `tracking-caption` (0.08em) / `tracking-overline` (0.12em); other text keeps its natural spacing (`tracking-tight` for display type).",
 	({ utility }) => /^tracking-(wide|wider|widest)$/.test(utility),
 )
+
+const MONO_NUMBERS_MESSAGE =
+	"Numbers are Geist + tabular-nums; mono is for machine text. A count, duration, percentage, byte size or money value drops `font-mono` (`mono`); an id, version, hash or log timestamp keeps mono and drops `tabular-nums` (`numeric`), which mono digits never need."
+const isTrue = (property, name) =>
+	property.type === "Property" &&
+	!property.computed &&
+	(property.key.type === "Identifier" ? property.key.name === name : property.key.value === name) &&
+	property.value.type === "Literal" &&
+	property.value.value === true
+
+/** `font-mono` with `tabular-nums` (or `mono` with `numeric` on `typography`) sets a number in mono. */
+const noMonoNumbers = {
+	meta: {
+		type: "problem",
+		docs: { description: "Numbers are set in Geist." },
+		messages: { bad: MONO_NUMBERS_MESSAGE },
+	},
+	create(context) {
+		const utilities = (tokens) => new Set(tokens.map((token) => splitToken(token).utility))
+		return {
+			...classStrings((node, tokens) => {
+				const found = utilities(tokens)
+				if (found.has("font-mono") && found.has("tabular-nums"))
+					context.report({ node, messageId: "bad" })
+			}),
+			ObjectExpression(node) {
+				const has = (name) => node.properties.some((property) => isTrue(property, name))
+				if (has("mono") && has("numeric")) context.report({ node, messageId: "bad" })
+			},
+		}
+	},
+}
 
 const fontWeightScale = tokenRule(
 	"Weights come from the type scale: normal, medium, semibold.",
@@ -493,6 +558,7 @@ export const designRules = {
 	"hover-edge": hoverEdge,
 	"font-weight-scale": fontWeightScale,
 	"no-legacy-utility": noLegacyUtility,
+	"no-mono-numbers": noMonoNumbers,
 	"no-off-grid-spacing": noOffGridSpacing,
 	"no-unknown-color-token": noUnknownColorToken,
 	"surface-washes": surfaceWashes,
@@ -503,6 +569,7 @@ export const designRules = {
 	"no-dimmed-icon": noDimmedIcon,
 	"no-raw-shadow": noRawShadow,
 	"no-transition-all": noTransitionAll,
+	"one-save-bar": oneSaveBar,
 	"single-tooltip-delay": singleTooltipDelay,
 	"tone-alpha-steps": toneAlphaSteps,
 }

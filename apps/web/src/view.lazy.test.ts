@@ -27,6 +27,7 @@ const NOW = Date.parse("2026-10-01T12:00:00Z")
 const SAMPLE_PATHS = [
 	"/settings/ingestion/rules/new",
 	"/settings/billing/ai-credits",
+	"/settings/roles/role_1",
 	"/services",
 	"/",
 	"/metrics",
@@ -106,6 +107,8 @@ const SAMPLE_PATHS = [
 	"/agent-sessions",
 	"/agent-sessions/tools",
 	"/agent-sessions/tools/run_sql",
+	"/agent-sessions/evals",
+	"/agent-sessions/evals/faithfulness",
 	"/agent-sessions/session_1",
 	"/mcp-servers",
 	"/mcp-servers/maple-ai",

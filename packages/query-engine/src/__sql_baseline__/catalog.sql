@@ -386,7 +386,7 @@ SELECT
         OFFSET 50
         FORMAT JSON
 
--- builder:audit-trail:auditTrailCountQuery:filtered  [ee015597]
+-- builder:audit-trail:auditTrailCountQuery:filtered  [91239090]
 SELECT
           uniqExact(audit_trail_events.Id) AS events
         FROM audit_trail_events
@@ -397,7 +397,7 @@ SELECT
           AND audit_trail_events.Provider = 'vercel'
           AND audit_trail_events.Category = 'membership'
           AND audit_trail_events.Outcome = 'success'
-          AND audit_trail_events.Action = 'team.member.added'
+          AND (audit_trail_events.Action = 'team.member.added' OR audit_trail_events.Action LIKE (replace(replace(replace('team.member.added.', '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%'))
         FORMAT JSON
 
 -- builder:audit-trail:auditTrailEventsQuery:default  [9ab77231]
@@ -429,7 +429,7 @@ SELECT
         LIMIT 51
         FORMAT JSON
 
--- builder:audit-trail:auditTrailEventsQuery:filtered  [fb4fb694]
+-- builder:audit-trail:auditTrailEventsQuery:filtered  [2a89f005]
 SELECT
           audit_trail_events.Id AS id,
           audit_trail_events.OccurredAt AS occurredAt,
@@ -458,7 +458,7 @@ SELECT
           AND audit_trail_events.Account = 'acme'
           AND audit_trail_events.Category = 'membership'
           AND audit_trail_events.Outcome = 'success'
-          AND audit_trail_events.Action = 'org.add_member'
+          AND (audit_trail_events.Action = 'org.add_member' OR audit_trail_events.Action LIKE (replace(replace(replace('org.add_member.', '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%'))
           AND ((audit_trail_events.ActorId = 'octocat@acme.test' OR audit_trail_events.ActorEmail = 'octocat@acme.test') OR audit_trail_events.ActorId = 'user_1')
           AND audit_trail_events.OccurredAt >= '2026-01-01 10:30:00'
           AND audit_trail_events.OccurredAt <= '2026-01-03 14:15:00'
@@ -1309,6 +1309,52 @@ SELECT
         GROUP BY containerName, hostName) AS containers
         FORMAT JSON
 
+-- builder:cost:costBreakdownQuery:byServiceWithLinks  [f4ae98d8]
+SELECT
+          latest.service AS key,
+          ifNull(sumIf(latest.cost, latest.date >= '2026-10-01 00:00:00'), 0) AS cost,
+          ifNull(sumIf(latest.cost, NOT (latest.date >= '2026-10-01 00:00:00')), 0) AS previousCost,
+          greatest(ifNull(sumIf(latest.cost, latest.date >= '2026-10-01 00:00:00'), 0) - ifNull(sumIf(latest.cost, NOT (latest.date >= '2026-10-01 00:00:00')), 0), ifNull(sumIf(latest.cost, NOT (latest.date >= '2026-10-01 00:00:00')), 0) - ifNull(sumIf(latest.cost, latest.date >= '2026-10-01 00:00:00'), 0)) AS changeSize
+        FROM (SELECT
+          cost_daily.Date AS date,
+          cost_daily.SourceId AS sourceId,
+          cost_daily.Provider AS provider,
+          cost_daily.AccountId AS account,
+          cost_daily.CloudService AS cloudService,
+          cost_daily.ServiceCategory AS serviceCategory,
+          cost_daily.UsageType AS usageType,
+          cost_daily.Region AS region,
+          cost_daily.ResourceId AS resource,
+          if(cost_daily.ServiceName != '', cost_daily.ServiceName, arrayElement(['checkout', 'platform', 'storefront'], transform(cost_daily.ResourceId, ['web'], [3], transform(cost_daily.CloudService, ['AWS Lambda'], [1], transform(cost_daily.AccountId, ['123456789012'], [2], 0))))) AS service,
+          cost_daily.ServiceName AS storedService,
+          cost_daily.ChargeCategory AS chargeCategory,
+          cost_daily.Currency AS currency,
+          max(cost_daily.BilledCost) AS cost,
+          max(cost_daily.Estimated) AS estimated
+        FROM cost_daily
+        INNER JOIN (SELECT
+          cost_daily.SourceId AS sourceId,
+          cost_daily.Date AS date,
+          max(cost_daily.IngestedAt) AS ingestedAt
+        FROM cost_daily
+        WHERE cost_daily.OrgId = 'org_sql_catalog'
+          AND cost_daily.Date >= '2026-09-01 00:00:00'
+          AND cost_daily.Date <= '2026-10-30 00:00:00'
+          AND cost_daily.SourceId IN ('0f6f2c1e-7a55-4c0e-9a3b-0d2c7e5b9a11')
+        GROUP BY sourceId, date) AS newest ON ((cost_daily.SourceId = newest.sourceId AND cost_daily.Date = newest.date) AND cost_daily.IngestedAt = newest.ingestedAt)
+        WHERE cost_daily.OrgId = 'org_sql_catalog'
+          AND cost_daily.Date >= '2026-09-01 00:00:00'
+          AND cost_daily.Date <= '2026-10-30 00:00:00'
+          AND cost_daily.SourceId IN ('0f6f2c1e-7a55-4c0e-9a3b-0d2c7e5b9a11')
+          AND cost_daily.ChargeCategory != 'none'
+          AND cost_daily.Region IN ('us-east-1', 'global')
+          AND cost_daily.Currency = 'USD'
+        GROUP BY date, sourceId, provider, account, cloudService, serviceCategory, usageType, region, resource, service, storedService, chargeCategory, currency) AS latest
+        GROUP BY key
+        ORDER BY cost DESC, key ASC
+        LIMIT 50
+        FORMAT JSON
+
 -- builder:cost:costBreakdownQuery:byUsageTypeEffectiveByChange  [539cbf8f]
 SELECT
           latest.usageType AS key,
@@ -1395,21 +1441,6 @@ SELECT
         GROUP BY date, sourceId, provider, account, cloudService, serviceCategory, usageType, region, resource, service, chargeCategory, currency) AS latest
         GROUP BY currency
         ORDER BY inWindow DESC, cost DESC, previousCost DESC, currency ASC
-        FORMAT JSON
-
--- builder:cost:costSourceCoverageQuery:default  [8dac47d3]
-SELECT
-          cost_daily.SourceId AS sourceId,
-          min(cost_daily.Date) AS firstDate,
-          max(cost_daily.Date) AS lastDate,
-          max(cost_daily.IngestedAt) AS lastPulledAt
-        FROM cost_daily
-        WHERE cost_daily.OrgId = 'org_sql_catalog'
-          AND cost_daily.Date >= '2026-10-01 00:00:00'
-          AND cost_daily.Date <= '2026-10-30 00:00:00'
-          AND cost_daily.SourceId IN ('0f6f2c1e-7a55-4c0e-9a3b-0d2c7e5b9a11')
-        GROUP BY sourceId
-        ORDER BY sourceId ASC
         FORMAT JSON
 
 -- builder:cost:costTimeseriesQuery:byCloudServiceTopKeys  [92e3d568]
@@ -1585,9 +1616,10 @@ SELECT
         GROUP BY fingerprintHash
         FORMAT JSON
 
--- builder:errors:errorFingerprintsQuery:envFiltered  [5954d669]
+-- builder:errors:errorFingerprintsQuery:envFiltered  [10ddf259]
 SELECT
-          toString(error_events_by_time.FingerprintHash) AS fingerprintHash
+          toString(error_events_by_time.FingerprintHash) AS fingerprintHash,
+          max(error_events_by_time.Timestamp) AS lastSeen
         FROM error_events_by_time
         WHERE error_events_by_time.OrgId = 'org_sql_catalog'
           AND error_events_by_time.Timestamp >= '2026-01-01 10:30:00'
@@ -1595,6 +1627,7 @@ SELECT
           AND error_events_by_time.ServiceName IN ('api')
           AND error_events_by_time.DeploymentEnv IN ('production')
         GROUP BY fingerprintHash
+        ORDER BY lastSeen DESC, fingerprintHash ASC
         LIMIT 1000
         FORMAT JSON
 
@@ -1617,6 +1650,43 @@ SELECT
           AND error_events.Timestamp <= '2026-01-03 14:15:00'
         FORMAT JSON
 
+-- builder:errors:errorGroupingSamplesQuery:default  [90be06ec]
+SELECT
+          toString(error_events.FingerprintHash) AS fingerprintHash,
+          argMax(error_events.ServiceName, concat(toString(error_events.Timestamp), ' ', error_events.TraceId, ' ', error_events.SpanId)) AS serviceName,
+          argMax(error_events.ServiceVersion, concat(toString(error_events.Timestamp), ' ', error_events.TraceId, ' ', error_events.SpanId)) AS serviceVersion,
+          max(error_events.Timestamp) AS timestamp,
+          argMax(error_events.TraceId, concat(toString(error_events.Timestamp), ' ', error_events.TraceId, ' ', error_events.SpanId)) AS traceId,
+          argMax(error_events.SpanId, concat(toString(error_events.Timestamp), ' ', error_events.TraceId, ' ', error_events.SpanId)) AS spanId,
+          argMax(error_events.ExceptionType, concat(toString(error_events.Timestamp), ' ', error_events.TraceId, ' ', error_events.SpanId)) AS exceptionType,
+          argMax(if(error_events.StatusMessage = '', error_events.ExceptionMessage, error_events.StatusMessage), concat(toString(error_events.Timestamp), ' ', error_events.TraceId, ' ', error_events.SpanId)) AS statusMessage,
+          argMax(error_events.ExceptionStacktrace, concat(toString(error_events.Timestamp), ' ', error_events.TraceId, ' ', error_events.SpanId)) AS exceptionStacktrace
+        FROM error_events
+        WHERE error_events.OrgId = 'org_sql_catalog'
+          AND error_events.Timestamp >= '2026-01-01 10:30:00'
+          AND error_events.Timestamp < '2026-01-03 14:15:00'
+          AND error_events.FingerprintHash IN (toUInt64('11640393269246331608'))
+        GROUP BY fingerprintHash
+        FORMAT JSON
+
+-- builder:errors:errorGroupingSpansQuery:default  [72c0ef2e]
+SELECT
+          traces.TraceId AS traceId,
+          traces.SpanId AS spanId,
+          traces.SpanName AS spanName,
+          traces.SpanKind AS spanKind,
+          traces.SpanAttributes['maple.fingerprint'] AS spanFingerprint,
+          toJSONString(traces.EventsName) AS eventsName,
+          toJSONString(traces.EventsAttributes) AS eventsAttributes
+        FROM traces
+        WHERE traces.OrgId = 'org_sql_catalog'
+          AND traces.Timestamp >= '2026-01-01 10:30:00'
+          AND traces.Timestamp < '2026-01-03 14:15:00'
+          AND traces.ServiceName IN ('api')
+          AND traces.TraceId IN ('0af7651916cd43dd8448eb211c80319c')
+          AND traces.SpanId IN ('b7ad6b7169203331')
+        FORMAT JSON
+
 -- builder:errors:errorIssueEnvironmentsQuery:default  [236861f6]
 SELECT
           error_events.DeploymentEnv AS name,
@@ -1632,10 +1702,14 @@ SELECT
         LIMIT 20
         FORMAT JSON
 
--- builder:errors:errorIssueLatestStacktraceQuery:default  [5489bb6f]
+-- builder:errors:errorIssueLatestStacktraceQuery:default  [6cb41cd5]
 SELECT
           error_events.Timestamp AS timestamp,
-          error_events.ExceptionStacktrace AS stacktrace
+          error_events.ExceptionStacktrace AS stacktrace,
+          error_events.ServiceName AS serviceName,
+          error_events.ServiceVersion AS serviceVersion,
+          toString(error_events.TraceId) AS traceId,
+          toString(error_events.SpanId) AS spanId
         FROM error_events
         WHERE error_events.OrgId = 'org_sql_catalog'
           AND error_events.FingerprintHash IN (toUInt64('11640393269246331608'))
@@ -4168,7 +4242,7 @@ SELECT
         LIMIT 1000
         FORMAT JSON
 
--- builder:metrics:histogramDistributionQuery:exponential_histogram  [6f5adec2]
+-- builder:metrics:histogramDistributionQuery:exponential_histogram  [9e315c34]
 SELECT
           cells.bucket AS bucket,
           if(isFinite(dLowers[dIdx]), dLowers[dIdx], NULL) AS lowerBound,
@@ -4234,27 +4308,27 @@ SELECT
           cityHash64(metrics_exponential_histogram.ServiceName, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) AS series,
           metrics_exponential_histogram.AggregationTemporality AS temporality,
           metrics_exponential_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_exponential_histogram.StartTimeUnix, 1, metrics_exponential_histogram.StartTimeUnix) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_exponential_histogram.TimeUnix, 1, metrics_exponential_histogram.TimeUnix) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_exponential_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_exponential_histogram.StartTimeUnix < metrics_exponential_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_exponential_histogram.StartTimeUnix, 1, metrics_exponential_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_exponential_histogram.TimeUnix, 1, metrics_exponential_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_exponential_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_exponential_histogram.StartTimeUnix < metrics_exponential_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_exponential_histogram.Count AS sCount,
-          lagInFrame(metrics_exponential_histogram.Count, 1, metrics_exponential_histogram.Count) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_exponential_histogram.Count, 1, metrics_exponential_histogram.Count) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_exponential_histogram.Sum AS sSum,
-          lagInFrame(metrics_exponential_histogram.Sum, 1, metrics_exponential_histogram.Sum) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_exponential_histogram.Sum, 1, metrics_exponential_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_exponential_histogram.Min AS sMin,
           metrics_exponential_histogram.Max AS sMax,
           Scale AS scale,
-          lagInFrame(Scale, 1, Scale) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevScale,
+          lagInFrame(Scale, 1, Scale) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevScale,
           ZeroCount AS zeroCount,
-          lagInFrame(ZeroCount, 1, ZeroCount) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevZero,
+          lagInFrame(ZeroCount, 1, ZeroCount) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevZero,
           PositiveOffset AS posOffset,
-          lagInFrame(PositiveOffset, 1, PositiveOffset) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevPosOffset,
+          lagInFrame(PositiveOffset, 1, PositiveOffset) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevPosOffset,
           PositiveBucketCounts AS pos,
-          lagInFrame(PositiveBucketCounts, 1, PositiveBucketCounts) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevPos,
+          lagInFrame(PositiveBucketCounts, 1, PositiveBucketCounts) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevPos,
           NegativeOffset AS negOffset,
-          lagInFrame(NegativeOffset, 1, NegativeOffset) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevNegOffset,
+          lagInFrame(NegativeOffset, 1, NegativeOffset) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevNegOffset,
           NegativeBucketCounts AS neg,
-          lagInFrame(NegativeBucketCounts, 1, NegativeBucketCounts) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevNeg
+          lagInFrame(NegativeBucketCounts, 1, NegativeBucketCounts) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevNeg
         FROM metrics_exponential_histogram
         WHERE metrics_exponential_histogram.MetricName = 'http.server.request.duration'
           AND metrics_exponential_histogram.OrgId = 'org_sql_catalog'
@@ -4298,7 +4372,7 @@ SELECT
         WHERE dCounts[dIdx] > 0
         ORDER BY bucket ASC
 
--- builder:metrics:histogramDistributionQuery:histogram  [daf7583b]
+-- builder:metrics:histogramDistributionQuery:histogram  [1c87c0e1]
 SELECT
           summed.bucket AS bucket,
           if(isFinite(dLo), dLo, NULL) AS lowerBound,
@@ -4316,19 +4390,19 @@ SELECT
           cityHash64(metrics_histogram.ServiceName, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) AS series,
           metrics_histogram.AggregationTemporality AS temporality,
           metrics_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_histogram.Count AS sCount,
-          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_histogram.Sum AS sSum,
-          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_histogram.Min AS sMin,
           metrics_histogram.Max AS sMax,
           metrics_histogram.BucketCounts AS buckets,
-          lagInFrame(metrics_histogram.BucketCounts, 1, metrics_histogram.BucketCounts) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevBuckets,
+          lagInFrame(metrics_histogram.BucketCounts, 1, metrics_histogram.BucketCounts) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevBuckets,
           metrics_histogram.ExplicitBounds AS bounds,
-          lagInFrame(metrics_histogram.ExplicitBounds, 1, metrics_histogram.ExplicitBounds) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevBounds
+          lagInFrame(metrics_histogram.ExplicitBounds, 1, metrics_histogram.ExplicitBounds) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevBounds
         FROM metrics_histogram
         WHERE metrics_histogram.MetricName = 'http.server.request.duration'
           AND metrics_histogram.OrgId = 'org_sql_catalog'
@@ -4478,54 +4552,6 @@ SELECT
         WHERE exemplarRank = 1 OR coverRank <= 500) AS kept
         ORDER BY value DESC
 
--- builder:person-properties:personPropertiesQuery:groups  [c68acf32]
-SELECT
-          person_properties.Id AS id,
-          person_properties.Key AS key,
-          ifNull(multiIf(
-    max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
-    min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
-    NULL
-  ), '') AS value,
-          max(person_properties.LastSeen) AS lastSeen
-        FROM person_properties
-        WHERE person_properties.OrgId = 'org_sql_catalog'
-          AND person_properties.Kind = 'group'
-          AND person_properties.Id IN ('acme', 'globex')
-        GROUP BY id, key
-        HAVING multiIf(
-    max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
-    min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
-    NULL
-  ) IS NOT NULL
-        ORDER BY id ASC, key ASC
-        LIMIT 5000
-        FORMAT JSON
-
--- builder:person-properties:personPropertiesQuery:user  [4a77904f]
-SELECT
-          person_properties.Id AS id,
-          person_properties.Key AS key,
-          ifNull(multiIf(
-    max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
-    min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
-    NULL
-  ), '') AS value,
-          max(person_properties.LastSeen) AS lastSeen
-        FROM person_properties
-        WHERE person_properties.OrgId = 'org_sql_catalog'
-          AND person_properties.Kind = 'user'
-          AND person_properties.Id IN ('user_a')
-        GROUP BY id, key
-        HAVING multiIf(
-    max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
-    min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
-    NULL
-  ) IS NOT NULL
-        ORDER BY id ASC, key ASC
-        LIMIT 5000
-        FORMAT JSON
-
 -- builder:person-properties:personPropertyKeysQuery:user  [2e94188c]
 SELECT
           person_properties.Key AS key,
@@ -4536,6 +4562,30 @@ SELECT
         GROUP BY key
         ORDER BY ids DESC, key ASC
         LIMIT 200
+        FORMAT JSON
+
+-- builder:person-properties:personPropertyStatesQuery:user profile  [fb7fd720]
+SELECT
+          person_properties.Id AS id,
+          person_properties.Key AS key,
+          ifNull(multiIf(
+    max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
+    min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
+    NULL
+  ), '') AS value,
+          toUInt8(isNull(multiIf(
+    max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
+    min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
+    NULL
+  ))) AS cleared,
+          toFloat64(toUnixTimestamp64Milli(greatest(max(SetAt), max(UnsetAt), if(min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC'), min(OnceAt), toDateTime64(0, 9, 'UTC'))))) AS writtenAtMs
+        FROM person_properties
+        WHERE person_properties.OrgId = 'org_sql_catalog'
+          AND person_properties.Kind = 'user'
+          AND person_properties.Id IN ('user_a')
+        GROUP BY id, key
+        ORDER BY id ASC, key ASC
+        LIMIT 5000
         FORMAT JSON
 
 -- builder:person-properties:personPropertyValuesQuery:group  [5d036a63]
@@ -4725,7 +4775,7 @@ SELECT
         LIMIT 10
         FORMAT JSON
 
--- builder:product-events-explore:productEventsBreakdownQuery:users-by-user-property  [93574133]
+-- builder:product-events-explore:productEventsBreakdownQuery:users-by-user-property  [7aa93650]
 SELECT
           coalesce(up.value, '') AS name,
           uniqIf(product_events.UserId, product_events.UserId != '') AS value
@@ -4753,7 +4803,12 @@ SELECT
           AND person_properties.Kind = 'group'
           AND person_properties.Key = 'tier'
         GROUP BY Id
-        HAVING ifNull(multiIf(
+        HAVING multiIf(
+    max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
+    min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
+    NULL
+  ) IS NOT NULL
+          AND ifNull(multiIf(
     max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
     min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
     NULL
@@ -4893,14 +4948,18 @@ SELECT
         ORDER BY bucket ASC, groupName ASC
         FORMAT JSON
 
--- builder:product-events-paths:productEventsPathsQuery:after-person  [387f0bb9]
+-- builder:product-events-paths:productEventsPathsQuery:after-person  [bf879e3f]
 SELECT
           mapped.hop AS hop,
           mapped.fromNode AS fromNode,
           mapped.toNode AS toNode,
           mapped.count AS count
-        FROM (WITH path_hops AS (
-SELECT
+        FROM (SELECT
+          h.hop AS hop,
+          multiIf(h.hop = 1, h.fromNode, coalesce(kf.name, '') != '', h.fromNode, '$other') AS fromNode,
+          multiIf(h.toNode = '', '', coalesce(kt.name, '') != '', h.toNode, '$other') AS toNode,
+          count() AS count
+        FROM (SELECT
           edges.key AS key,
           tupleElement(edge, 1) AS hop,
           tupleElement(edge, 2) AS fromNode,
@@ -4970,14 +5029,7 @@ SELECT
           AND (r.isAnchor = 1 OR r.name NOT IN ('heartbeat', '/'))) AS path_events
         GROUP BY key) AS per_person
         WHERE anchorIdx > 0) AS sequences) AS edges
-        WHERE tupleElement(edge, 1) <= 3
-)
-SELECT
-          h.hop AS hop,
-          multiIf(h.hop = 1, h.fromNode, coalesce(kf.name, '') != '', h.fromNode, '$other') AS fromNode,
-          multiIf(h.toNode = '', '', coalesce(kt.name, '') != '', h.toNode, '$other') AS toNode,
-          count() AS count
-        FROM path_hops AS h
+        WHERE tupleElement(edge, 1) <= 3) AS h
         LEFT JOIN (SELECT
           kept_entries.hop AS hop,
           kept_entries.hop + 1 AS nextHop,
@@ -4992,7 +5044,77 @@ SELECT
           path_hops.hop AS hop,
           path_hops.toNode AS name,
           count() AS n
-        FROM path_hops
+        FROM (SELECT
+          edges.key AS key,
+          tupleElement(edge, 1) AS hop,
+          tupleElement(edge, 2) AS fromNode,
+          tupleElement(edge, 3) AS toNode
+        FROM (SELECT
+          sequences.key AS key,
+          arrayJoin(arrayMap(i -> tuple(i, arrayElement(seq, i), if(i < length(seq), arrayElement(seq, i + 1), '')), arrayEnumerate(seq))) AS edge
+        FROM (SELECT
+          per_person.key AS key,
+          arrayFirstIndex(x -> x.4 = 1, evs) AS anchorIdx,
+          arraySlice(arrayCompact(arrayMap(x -> x.3, arraySlice(evs, anchorIdx))), 1, 4) AS seq
+        FROM (SELECT
+          path_events.key AS key,
+          arraySort(x -> (x.1, x.2), groupArray(tuple(ts, seq, name, isAnchor))) AS evs
+        FROM (SELECT
+          r.key AS key,
+          r.ts AS ts,
+          r.seq AS seq,
+          r.name AS name,
+          r.isAnchor AS isAnchor
+        FROM (SELECT
+          multiIf(e.UserId != '', e.UserId, coalesce(link.UserId, '') != '', coalesce(link.UserId, ''), e.VisitorId) AS key,
+          toUInt64(toUnixTimestamp64Milli(e.Timestamp)) AS ts,
+          e.Seq AS seq,
+          e.Kind AS kind,
+          if((e.Kind IN ('navigation', 'screen') AND e.PagePath != ''), e.PagePath, e.EventName) AS name,
+          toUInt8(e.EventName = 'signup_completed') AS isAnchor
+        FROM product_events AS e
+        LEFT JOIN (SELECT
+          pair_links.VisitorId AS VisitorId,
+          argMin(pair_links.UserId, pair_links.FirstSeen) AS UserId
+        FROM (SELECT
+          identity_links.VisitorId AS VisitorId,
+          identity_links.UserId AS UserId,
+          min(identity_links.FirstSeen) AS FirstSeen
+        FROM identity_links
+        WHERE identity_links.OrgId = 'org_sql_catalog'
+        GROUP BY VisitorId, UserId) AS pair_links
+        GROUP BY VisitorId) AS link ON e.VisitorId = link.VisitorId
+        WHERE e.OrgId = 'org_sql_catalog'
+          AND e.Timestamp >= '2026-01-01 10:30:00'
+          AND e.Timestamp <= '2026-01-03 14:15:00'
+          AND multiIf(e.UserId != '', e.UserId, coalesce(link.UserId, '') != '', coalesce(link.UserId, ''), e.VisitorId) != '') AS r
+        INNER JOIN (SELECT
+          multiIf(e.UserId != '', e.UserId, coalesce(link.UserId, '') != '', coalesce(link.UserId, ''), e.VisitorId) AS key,
+          min(toUInt64(toUnixTimestamp64Milli(e.Timestamp))) AS anchorTs
+        FROM product_events AS e
+        LEFT JOIN (SELECT
+          pair_links.VisitorId AS VisitorId,
+          argMin(pair_links.UserId, pair_links.FirstSeen) AS UserId
+        FROM (SELECT
+          identity_links.VisitorId AS VisitorId,
+          identity_links.UserId AS UserId,
+          min(identity_links.FirstSeen) AS FirstSeen
+        FROM identity_links
+        WHERE identity_links.OrgId = 'org_sql_catalog'
+        GROUP BY VisitorId, UserId) AS pair_links
+        GROUP BY VisitorId) AS link ON e.VisitorId = link.VisitorId
+        WHERE e.OrgId = 'org_sql_catalog'
+          AND e.Timestamp >= '2026-01-01 10:30:00'
+          AND e.Timestamp <= '2026-01-03 14:15:00'
+          AND multiIf(e.UserId != '', e.UserId, coalesce(link.UserId, '') != '', coalesce(link.UserId, ''), e.VisitorId) != ''
+          AND e.EventName = 'signup_completed'
+        GROUP BY key) AS a ON r.key = a.key
+        WHERE r.ts >= a.anchorTs
+          AND r.ts <= a.anchorTs + 86400000
+          AND (r.isAnchor = 1 OR r.name NOT IN ('heartbeat', '/'))) AS path_events
+        GROUP BY key) AS per_person
+        WHERE anchorIdx > 0) AS sequences) AS edges
+        WHERE tupleElement(edge, 1) <= 3) AS path_hops
         WHERE path_hops.toNode != ''
         GROUP BY hop, name) AS node_counts
         GROUP BY hop) AS ranked) AS kept_entries) AS kf ON (h.hop = kf.nextHop AND h.fromNode = kf.name)
@@ -5010,7 +5132,77 @@ SELECT
           path_hops.hop AS hop,
           path_hops.toNode AS name,
           count() AS n
-        FROM path_hops
+        FROM (SELECT
+          edges.key AS key,
+          tupleElement(edge, 1) AS hop,
+          tupleElement(edge, 2) AS fromNode,
+          tupleElement(edge, 3) AS toNode
+        FROM (SELECT
+          sequences.key AS key,
+          arrayJoin(arrayMap(i -> tuple(i, arrayElement(seq, i), if(i < length(seq), arrayElement(seq, i + 1), '')), arrayEnumerate(seq))) AS edge
+        FROM (SELECT
+          per_person.key AS key,
+          arrayFirstIndex(x -> x.4 = 1, evs) AS anchorIdx,
+          arraySlice(arrayCompact(arrayMap(x -> x.3, arraySlice(evs, anchorIdx))), 1, 4) AS seq
+        FROM (SELECT
+          path_events.key AS key,
+          arraySort(x -> (x.1, x.2), groupArray(tuple(ts, seq, name, isAnchor))) AS evs
+        FROM (SELECT
+          r.key AS key,
+          r.ts AS ts,
+          r.seq AS seq,
+          r.name AS name,
+          r.isAnchor AS isAnchor
+        FROM (SELECT
+          multiIf(e.UserId != '', e.UserId, coalesce(link.UserId, '') != '', coalesce(link.UserId, ''), e.VisitorId) AS key,
+          toUInt64(toUnixTimestamp64Milli(e.Timestamp)) AS ts,
+          e.Seq AS seq,
+          e.Kind AS kind,
+          if((e.Kind IN ('navigation', 'screen') AND e.PagePath != ''), e.PagePath, e.EventName) AS name,
+          toUInt8(e.EventName = 'signup_completed') AS isAnchor
+        FROM product_events AS e
+        LEFT JOIN (SELECT
+          pair_links.VisitorId AS VisitorId,
+          argMin(pair_links.UserId, pair_links.FirstSeen) AS UserId
+        FROM (SELECT
+          identity_links.VisitorId AS VisitorId,
+          identity_links.UserId AS UserId,
+          min(identity_links.FirstSeen) AS FirstSeen
+        FROM identity_links
+        WHERE identity_links.OrgId = 'org_sql_catalog'
+        GROUP BY VisitorId, UserId) AS pair_links
+        GROUP BY VisitorId) AS link ON e.VisitorId = link.VisitorId
+        WHERE e.OrgId = 'org_sql_catalog'
+          AND e.Timestamp >= '2026-01-01 10:30:00'
+          AND e.Timestamp <= '2026-01-03 14:15:00'
+          AND multiIf(e.UserId != '', e.UserId, coalesce(link.UserId, '') != '', coalesce(link.UserId, ''), e.VisitorId) != '') AS r
+        INNER JOIN (SELECT
+          multiIf(e.UserId != '', e.UserId, coalesce(link.UserId, '') != '', coalesce(link.UserId, ''), e.VisitorId) AS key,
+          min(toUInt64(toUnixTimestamp64Milli(e.Timestamp))) AS anchorTs
+        FROM product_events AS e
+        LEFT JOIN (SELECT
+          pair_links.VisitorId AS VisitorId,
+          argMin(pair_links.UserId, pair_links.FirstSeen) AS UserId
+        FROM (SELECT
+          identity_links.VisitorId AS VisitorId,
+          identity_links.UserId AS UserId,
+          min(identity_links.FirstSeen) AS FirstSeen
+        FROM identity_links
+        WHERE identity_links.OrgId = 'org_sql_catalog'
+        GROUP BY VisitorId, UserId) AS pair_links
+        GROUP BY VisitorId) AS link ON e.VisitorId = link.VisitorId
+        WHERE e.OrgId = 'org_sql_catalog'
+          AND e.Timestamp >= '2026-01-01 10:30:00'
+          AND e.Timestamp <= '2026-01-03 14:15:00'
+          AND multiIf(e.UserId != '', e.UserId, coalesce(link.UserId, '') != '', coalesce(link.UserId, ''), e.VisitorId) != ''
+          AND e.EventName = 'signup_completed'
+        GROUP BY key) AS a ON r.key = a.key
+        WHERE r.ts >= a.anchorTs
+          AND r.ts <= a.anchorTs + 86400000
+          AND (r.isAnchor = 1 OR r.name NOT IN ('heartbeat', '/'))) AS path_events
+        GROUP BY key) AS per_person
+        WHERE anchorIdx > 0) AS sequences) AS edges
+        WHERE tupleElement(edge, 1) <= 3) AS path_hops
         WHERE path_hops.toNode != ''
         GROUP BY hop, name) AS node_counts
         GROUP BY hop) AS ranked) AS kept_entries) AS kt ON (h.hop = kt.hop AND h.toNode = kt.name)
@@ -5018,14 +5210,18 @@ SELECT
         ORDER BY hop ASC, count DESC, fromNode ASC, toNode ASC
         FORMAT JSON
 
--- builder:product-events-paths:productEventsPathsQuery:before-session-pages-filtered  [a4e7b20b]
+-- builder:product-events-paths:productEventsPathsQuery:before-session-pages-filtered  [48af5275]
 SELECT
           mapped.hop AS hop,
           mapped.fromNode AS fromNode,
           mapped.toNode AS toNode,
           mapped.count AS count
-        FROM (WITH path_hops AS (
-SELECT
+        FROM (SELECT
+          h.hop AS hop,
+          multiIf(h.hop = 1, h.fromNode, coalesce(kf.name, '') != '', h.fromNode, '$other') AS fromNode,
+          multiIf(h.toNode = '', '', coalesce(kt.name, '') != '', h.toNode, '$other') AS toNode,
+          count() AS count
+        FROM (SELECT
           edges.key AS key,
           tupleElement(edge, 1) AS hop,
           tupleElement(edge, 2) AS fromNode,
@@ -5145,14 +5341,7 @@ SELECT
           AND (r.isAnchor = 1 OR r.kind IN ('navigation', 'screen'))) AS path_events
         GROUP BY key) AS per_person
         WHERE anchorIdx > 0) AS sequences) AS edges
-        WHERE tupleElement(edge, 1) <= 2
-)
-SELECT
-          h.hop AS hop,
-          multiIf(h.hop = 1, h.fromNode, coalesce(kf.name, '') != '', h.fromNode, '$other') AS fromNode,
-          multiIf(h.toNode = '', '', coalesce(kt.name, '') != '', h.toNode, '$other') AS toNode,
-          count() AS count
-        FROM path_hops AS h
+        WHERE tupleElement(edge, 1) <= 2) AS h
         LEFT JOIN (SELECT
           kept_entries.hop AS hop,
           kept_entries.hop + 1 AS nextHop,
@@ -5167,7 +5356,127 @@ SELECT
           path_hops.hop AS hop,
           path_hops.toNode AS name,
           count() AS n
-        FROM path_hops
+        FROM (SELECT
+          edges.key AS key,
+          tupleElement(edge, 1) AS hop,
+          tupleElement(edge, 2) AS fromNode,
+          tupleElement(edge, 3) AS toNode
+        FROM (SELECT
+          sequences.key AS key,
+          arrayJoin(arrayMap(i -> tuple(i, arrayElement(seq, i), if(i < length(seq), arrayElement(seq, i + 1), '')), arrayEnumerate(seq))) AS edge
+        FROM (SELECT
+          per_person.key AS key,
+          arrayFirstIndex(x -> x.4 = 1, arrayReverse(evs)) AS anchorIdx,
+          arraySlice(arrayCompact(arrayMap(x -> x.3, arraySlice(arrayReverse(evs), anchorIdx))), 1, 3) AS seq
+        FROM (SELECT
+          path_events.key AS key,
+          arraySort(x -> (x.1, x.2), groupArray(tuple(ts, seq, name, isAnchor))) AS evs
+        FROM (SELECT
+          r.key AS key,
+          r.ts AS ts,
+          r.seq AS seq,
+          r.name AS name,
+          r.isAnchor AS isAnchor
+        FROM (SELECT
+          e.SessionId AS key,
+          toUInt64(toUnixTimestamp64Milli(e.Timestamp)) AS ts,
+          e.Seq AS seq,
+          e.Kind AS kind,
+          if((e.Kind IN ('navigation', 'screen') AND e.PagePath != ''), e.PagePath, e.EventName) AS name,
+          toUInt8(((e.Kind IN ('navigation', 'screen') AND e.PagePath = '/pricing') AND e.Host = 'maple.dev')) AS isAnchor
+        FROM product_events AS e
+        WHERE e.OrgId = 'org_sql_catalog'
+          AND e.Timestamp >= '2026-01-01 10:30:00'
+          AND e.Timestamp <= '2026-01-03 14:15:00'
+          AND e.SessionId != ''
+          AND e.SessionId IN (SELECT
+          session_replays.SessionId AS key
+        FROM session_replays
+        WHERE session_replays.OrgId = 'org_sql_catalog'
+          AND session_replays.StartTime >= '2026-01-01 10:30:00'
+          AND session_replays.StartTime <= '2026-01-03 14:15:00'
+          AND session_replays.SessionId IN (SELECT
+          product_events.SessionId AS sessionId
+        FROM product_events
+        WHERE product_events.OrgId = 'org_sql_catalog'
+          AND product_events.Timestamp >= '2026-01-01 10:30:00'
+          AND product_events.Timestamp <= '2026-01-03 14:15:00'
+          AND product_events.Kind = 'navigation'
+          AND product_events.Host = 'maple.dev'
+          AND product_events.PagePath = '/pricing'
+        GROUP BY sessionId)
+          AND session_replays.ReferrerHost = 't.co'
+          AND session_replays.Country = 'DE'
+          AND session_replays.DeviceType = 'desktop'
+          AND session_replays.BrowserName = 'Chrome'
+          AND session_replays.OsName = 'macOS'
+          AND session_replays.Language = 'en-US'
+          AND session_replays.UtmSource = 'twitter'
+          AND session_replays.UtmMedium = 'social'
+          AND session_replays.UtmCampaign = 'launch'
+          AND session_replays.VisitorIsNew = 1
+          AND session_replays.SessionId IN (SELECT
+          product_events.SessionId AS sessionId
+        FROM product_events
+        WHERE product_events.OrgId = 'org_sql_catalog'
+          AND product_events.Timestamp >= '2026-01-01 10:30:00'
+          AND product_events.Timestamp <= '2026-01-03 14:15:00'
+          AND product_events.Kind = 'custom'
+          AND product_events.EventName = 'signup_started'
+        GROUP BY sessionId)
+        GROUP BY key)) AS r
+        INNER JOIN (SELECT
+          e.SessionId AS key,
+          max(toUInt64(toUnixTimestamp64Milli(e.Timestamp))) AS anchorTs
+        FROM product_events AS e
+        WHERE e.OrgId = 'org_sql_catalog'
+          AND e.Timestamp >= '2026-01-01 10:30:00'
+          AND e.Timestamp <= '2026-01-03 14:15:00'
+          AND e.SessionId != ''
+          AND e.SessionId IN (SELECT
+          session_replays.SessionId AS key
+        FROM session_replays
+        WHERE session_replays.OrgId = 'org_sql_catalog'
+          AND session_replays.StartTime >= '2026-01-01 10:30:00'
+          AND session_replays.StartTime <= '2026-01-03 14:15:00'
+          AND session_replays.SessionId IN (SELECT
+          product_events.SessionId AS sessionId
+        FROM product_events
+        WHERE product_events.OrgId = 'org_sql_catalog'
+          AND product_events.Timestamp >= '2026-01-01 10:30:00'
+          AND product_events.Timestamp <= '2026-01-03 14:15:00'
+          AND product_events.Kind = 'navigation'
+          AND product_events.Host = 'maple.dev'
+          AND product_events.PagePath = '/pricing'
+        GROUP BY sessionId)
+          AND session_replays.ReferrerHost = 't.co'
+          AND session_replays.Country = 'DE'
+          AND session_replays.DeviceType = 'desktop'
+          AND session_replays.BrowserName = 'Chrome'
+          AND session_replays.OsName = 'macOS'
+          AND session_replays.Language = 'en-US'
+          AND session_replays.UtmSource = 'twitter'
+          AND session_replays.UtmMedium = 'social'
+          AND session_replays.UtmCampaign = 'launch'
+          AND session_replays.VisitorIsNew = 1
+          AND session_replays.SessionId IN (SELECT
+          product_events.SessionId AS sessionId
+        FROM product_events
+        WHERE product_events.OrgId = 'org_sql_catalog'
+          AND product_events.Timestamp >= '2026-01-01 10:30:00'
+          AND product_events.Timestamp <= '2026-01-03 14:15:00'
+          AND product_events.Kind = 'custom'
+          AND product_events.EventName = 'signup_started'
+        GROUP BY sessionId)
+        GROUP BY key)
+          AND ((e.Kind IN ('navigation', 'screen') AND e.PagePath = '/pricing') AND e.Host = 'maple.dev')
+        GROUP BY key) AS a ON r.key = a.key
+        WHERE r.ts <= a.anchorTs
+          AND r.ts >= a.anchorTs - 3600000
+          AND (r.isAnchor = 1 OR r.kind IN ('navigation', 'screen'))) AS path_events
+        GROUP BY key) AS per_person
+        WHERE anchorIdx > 0) AS sequences) AS edges
+        WHERE tupleElement(edge, 1) <= 2) AS path_hops
         WHERE path_hops.toNode != ''
         GROUP BY hop, name) AS node_counts
         GROUP BY hop) AS ranked) AS kept_entries) AS kf ON (h.hop = kf.nextHop AND h.fromNode = kf.name)
@@ -5185,7 +5494,127 @@ SELECT
           path_hops.hop AS hop,
           path_hops.toNode AS name,
           count() AS n
-        FROM path_hops
+        FROM (SELECT
+          edges.key AS key,
+          tupleElement(edge, 1) AS hop,
+          tupleElement(edge, 2) AS fromNode,
+          tupleElement(edge, 3) AS toNode
+        FROM (SELECT
+          sequences.key AS key,
+          arrayJoin(arrayMap(i -> tuple(i, arrayElement(seq, i), if(i < length(seq), arrayElement(seq, i + 1), '')), arrayEnumerate(seq))) AS edge
+        FROM (SELECT
+          per_person.key AS key,
+          arrayFirstIndex(x -> x.4 = 1, arrayReverse(evs)) AS anchorIdx,
+          arraySlice(arrayCompact(arrayMap(x -> x.3, arraySlice(arrayReverse(evs), anchorIdx))), 1, 3) AS seq
+        FROM (SELECT
+          path_events.key AS key,
+          arraySort(x -> (x.1, x.2), groupArray(tuple(ts, seq, name, isAnchor))) AS evs
+        FROM (SELECT
+          r.key AS key,
+          r.ts AS ts,
+          r.seq AS seq,
+          r.name AS name,
+          r.isAnchor AS isAnchor
+        FROM (SELECT
+          e.SessionId AS key,
+          toUInt64(toUnixTimestamp64Milli(e.Timestamp)) AS ts,
+          e.Seq AS seq,
+          e.Kind AS kind,
+          if((e.Kind IN ('navigation', 'screen') AND e.PagePath != ''), e.PagePath, e.EventName) AS name,
+          toUInt8(((e.Kind IN ('navigation', 'screen') AND e.PagePath = '/pricing') AND e.Host = 'maple.dev')) AS isAnchor
+        FROM product_events AS e
+        WHERE e.OrgId = 'org_sql_catalog'
+          AND e.Timestamp >= '2026-01-01 10:30:00'
+          AND e.Timestamp <= '2026-01-03 14:15:00'
+          AND e.SessionId != ''
+          AND e.SessionId IN (SELECT
+          session_replays.SessionId AS key
+        FROM session_replays
+        WHERE session_replays.OrgId = 'org_sql_catalog'
+          AND session_replays.StartTime >= '2026-01-01 10:30:00'
+          AND session_replays.StartTime <= '2026-01-03 14:15:00'
+          AND session_replays.SessionId IN (SELECT
+          product_events.SessionId AS sessionId
+        FROM product_events
+        WHERE product_events.OrgId = 'org_sql_catalog'
+          AND product_events.Timestamp >= '2026-01-01 10:30:00'
+          AND product_events.Timestamp <= '2026-01-03 14:15:00'
+          AND product_events.Kind = 'navigation'
+          AND product_events.Host = 'maple.dev'
+          AND product_events.PagePath = '/pricing'
+        GROUP BY sessionId)
+          AND session_replays.ReferrerHost = 't.co'
+          AND session_replays.Country = 'DE'
+          AND session_replays.DeviceType = 'desktop'
+          AND session_replays.BrowserName = 'Chrome'
+          AND session_replays.OsName = 'macOS'
+          AND session_replays.Language = 'en-US'
+          AND session_replays.UtmSource = 'twitter'
+          AND session_replays.UtmMedium = 'social'
+          AND session_replays.UtmCampaign = 'launch'
+          AND session_replays.VisitorIsNew = 1
+          AND session_replays.SessionId IN (SELECT
+          product_events.SessionId AS sessionId
+        FROM product_events
+        WHERE product_events.OrgId = 'org_sql_catalog'
+          AND product_events.Timestamp >= '2026-01-01 10:30:00'
+          AND product_events.Timestamp <= '2026-01-03 14:15:00'
+          AND product_events.Kind = 'custom'
+          AND product_events.EventName = 'signup_started'
+        GROUP BY sessionId)
+        GROUP BY key)) AS r
+        INNER JOIN (SELECT
+          e.SessionId AS key,
+          max(toUInt64(toUnixTimestamp64Milli(e.Timestamp))) AS anchorTs
+        FROM product_events AS e
+        WHERE e.OrgId = 'org_sql_catalog'
+          AND e.Timestamp >= '2026-01-01 10:30:00'
+          AND e.Timestamp <= '2026-01-03 14:15:00'
+          AND e.SessionId != ''
+          AND e.SessionId IN (SELECT
+          session_replays.SessionId AS key
+        FROM session_replays
+        WHERE session_replays.OrgId = 'org_sql_catalog'
+          AND session_replays.StartTime >= '2026-01-01 10:30:00'
+          AND session_replays.StartTime <= '2026-01-03 14:15:00'
+          AND session_replays.SessionId IN (SELECT
+          product_events.SessionId AS sessionId
+        FROM product_events
+        WHERE product_events.OrgId = 'org_sql_catalog'
+          AND product_events.Timestamp >= '2026-01-01 10:30:00'
+          AND product_events.Timestamp <= '2026-01-03 14:15:00'
+          AND product_events.Kind = 'navigation'
+          AND product_events.Host = 'maple.dev'
+          AND product_events.PagePath = '/pricing'
+        GROUP BY sessionId)
+          AND session_replays.ReferrerHost = 't.co'
+          AND session_replays.Country = 'DE'
+          AND session_replays.DeviceType = 'desktop'
+          AND session_replays.BrowserName = 'Chrome'
+          AND session_replays.OsName = 'macOS'
+          AND session_replays.Language = 'en-US'
+          AND session_replays.UtmSource = 'twitter'
+          AND session_replays.UtmMedium = 'social'
+          AND session_replays.UtmCampaign = 'launch'
+          AND session_replays.VisitorIsNew = 1
+          AND session_replays.SessionId IN (SELECT
+          product_events.SessionId AS sessionId
+        FROM product_events
+        WHERE product_events.OrgId = 'org_sql_catalog'
+          AND product_events.Timestamp >= '2026-01-01 10:30:00'
+          AND product_events.Timestamp <= '2026-01-03 14:15:00'
+          AND product_events.Kind = 'custom'
+          AND product_events.EventName = 'signup_started'
+        GROUP BY sessionId)
+        GROUP BY key)
+          AND ((e.Kind IN ('navigation', 'screen') AND e.PagePath = '/pricing') AND e.Host = 'maple.dev')
+        GROUP BY key) AS a ON r.key = a.key
+        WHERE r.ts <= a.anchorTs
+          AND r.ts >= a.anchorTs - 3600000
+          AND (r.isAnchor = 1 OR r.kind IN ('navigation', 'screen'))) AS path_events
+        GROUP BY key) AS per_person
+        WHERE anchorIdx > 0) AS sequences) AS edges
+        WHERE tupleElement(edge, 1) <= 2) AS path_hops
         WHERE path_hops.toNode != ''
         GROUP BY hop, name) AS node_counts
         GROUP BY hop) AS ranked) AS kept_entries) AS kt ON (h.hop = kt.hop AND h.toNode = kt.name)
@@ -5502,7 +5931,7 @@ SELECT
         ORDER BY group ASC, step ASC
         FORMAT JSON
 
--- builder:product-events:productEventsFunnelBreakdownQuery:user-property-filtered  [c88e85c6]
+-- builder:product-events:productEventsFunnelBreakdownQuery:user-property-filtered  [96cacf84]
 SELECT
           groups.group AS group,
           arrayJoin([1, 2, 3]) AS step,
@@ -5576,7 +6005,12 @@ SELECT
           AND person_properties.Kind = 'user'
           AND person_properties.Key = 'role'
         GROUP BY Id
-        HAVING ifNull(multiIf(
+        HAVING multiIf(
+    max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
+    min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
+    NULL
+  ) IS NOT NULL
+          AND ifNull(multiIf(
     max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
     min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
     NULL
@@ -5605,7 +6039,12 @@ SELECT
           AND person_properties.Kind = 'group'
           AND person_properties.Key = 'tier'
         GROUP BY Id
-        HAVING ifNull(multiIf(
+        HAVING multiIf(
+    max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
+    min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
+    NULL
+  ) IS NOT NULL
+          AND ifNull(multiIf(
     max(SetAt) > max(UnsetAt), argMaxIfMerge(SetValue),
     min(OnceAt) < toDateTime64('2199-12-31 23:59:59', 9, 'UTC') AND min(OnceAt) > max(UnsetAt), argMinIfMerge(OnceValue),
     NULL
@@ -9258,7 +9697,7 @@ SELECT
         GROUP BY OrgId, Hour, SourceService, TargetService, DeploymentEnv
         FORMAT JSON
 
--- builder:service-map:servicePlatformsSQL:envFiltered  [6f40b287]
+-- builder:service-map:servicePlatformsSQL:envFiltered  [f85b13b7]
 SELECT
           service_platforms_hourly.ServiceName AS serviceName,
           max(service_platforms_hourly.K8sCluster) AS k8sCluster,
@@ -9268,7 +9707,15 @@ SELECT
           max(service_platforms_hourly.CloudProvider) AS cloudProvider,
           max(service_platforms_hourly.FaasName) AS faasName,
           max(service_platforms_hourly.MapleSdkType) AS mapleSdkType,
-          max(service_platforms_hourly.ProcessRuntimeName) AS processRuntimeName
+          max(service_platforms_hourly.ProcessRuntimeName) AS processRuntimeName,
+          arraySlice(groupUniqArrayArray(service_platforms_hourly.ScopeNames), 1, 64) AS scopeNames,
+          max(service_platforms_hourly.TelemetrySdkName) AS telemetrySdkName,
+          max(service_platforms_hourly.TelemetrySdkLanguage) AS telemetrySdkLanguage,
+          max(service_platforms_hourly.OsName) AS osName,
+          sum(service_platforms_hourly.ClassifiedSpanCount) AS classifiedSpanCount,
+          sum(service_platforms_hourly.ServerSpanCount) AS serverSpanCount,
+          sum(service_platforms_hourly.ConsumerSpanCount) AS consumerSpanCount,
+          sum(service_platforms_hourly.RootSpanCount) AS rootSpanCount
         FROM service_platforms_hourly
         WHERE service_platforms_hourly.OrgId = 'org_sql_catalog'
           AND service_platforms_hourly.Hour >= toStartOfHour(toDateTime('2026-01-01 10:30:00'))
@@ -11437,16 +11884,18 @@ SELECT
           AND product_events.Timestamp <= '2026-01-03 14:15:00'
 FORMAT JSON
 
--- builder:slos:sloBucketsQuery:hour  [7c98183a]
+-- builder:slos:sloBucketsQuery:hour  [4c418652]
 SELECT
           toStartOfInterval(slo_buckets.bBucket, INTERVAL 3600 SECOND) AS bucket,
           sum(slo_buckets.bTotal) AS total,
-          sum(slo_buckets.bGood) AS good
+          sum(slo_buckets.bGood) AS good,
+          sum(slo_buckets.bSamples) AS samples
         FROM (
 SELECT
           toStartOfHour(service_overview_spans.Timestamp) AS bBucket,
           service_overview_spans.ServiceName AS bService,
           service_overview_spans.DeploymentEnv AS bEnv,
+          count() AS bSamples,
           sum(service_overview_spans.SampleRate) AS bTotal,
           sumIf(service_overview_spans.SampleRate, service_overview_spans.StatusCode != 'Error') AS bGood
         FROM service_overview_spans
@@ -11461,6 +11910,7 @@ SELECT
           service_overview_hourly.Hour AS bBucket,
           service_overview_hourly.ServiceName AS bService,
           service_overview_hourly.DeploymentEnv AS bEnv,
+          sum(service_overview_hourly.SpanCount) AS bSamples,
           sum(service_overview_hourly.EstimatedSpanCount) AS bTotal,
           sum(service_overview_hourly.EstimatedSpanCount) - sum(service_overview_hourly.EstimatedErrorCount) AS bGood
         FROM service_overview_hourly
@@ -11474,16 +11924,18 @@ SELECT
         ORDER BY bucket ASC
         FORMAT JSON
 
--- builder:slos:sloBucketsQuery:minute  [25d44e08]
+-- builder:slos:sloBucketsQuery:minute  [c672d906]
 SELECT
           toStartOfInterval(slo_buckets.bBucket, INTERVAL 60 SECOND) AS bucket,
           sum(slo_buckets.bTotal) AS total,
-          sum(slo_buckets.bGood) AS good
+          sum(slo_buckets.bGood) AS good,
+          sum(slo_buckets.bSamples) AS samples
         FROM (
 SELECT
           toStartOfMinute(service_overview_spans.Timestamp) AS bBucket,
           service_overview_spans.ServiceName AS bService,
           service_overview_spans.DeploymentEnv AS bEnv,
+          count() AS bSamples,
           sum(service_overview_spans.SampleRate) AS bTotal,
           sumIf(service_overview_spans.SampleRate, service_overview_spans.StatusCode != 'Error') AS bGood
         FROM service_overview_spans
@@ -11498,6 +11950,7 @@ SELECT
           service_overview_minutely.Minute AS bBucket,
           service_overview_minutely.ServiceName AS bService,
           service_overview_minutely.DeploymentEnv AS bEnv,
+          sum(service_overview_minutely.SpanCount) AS bSamples,
           sum(service_overview_minutely.EstimatedSpanCount) AS bTotal,
           sum(service_overview_minutely.EstimatedSpanCount) - sum(service_overview_minutely.EstimatedErrorCount) AS bGood
         FROM service_overview_minutely
@@ -11511,23 +11964,34 @@ SELECT
         ORDER BY bucket ASC
         FORMAT JSON
 
--- builder:slos:sloBurnByServiceQuery:default  [a665111c]
+-- builder:slos:sloBurnByServiceQuery:default  [f4dcda6b]
 SELECT
           slo_buckets.bService AS serviceName,
           slo_buckets.bEnv AS environment,
           sumIf(slo_buckets.bTotal, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 5 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS total5,
           sumIf(slo_buckets.bGood, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 5 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS good5,
+          sumIf(slo_buckets.bSamples, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 5 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS samples5,
           sumIf(slo_buckets.bTotal, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 30 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS total30,
           sumIf(slo_buckets.bGood, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 30 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS good30,
+          sumIf(slo_buckets.bSamples, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 30 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS samples30,
           sumIf(slo_buckets.bTotal, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 60 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS total60,
           sumIf(slo_buckets.bGood, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 60 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS good60,
+          sumIf(slo_buckets.bSamples, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 60 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS samples60,
+          sumIf(slo_buckets.bTotal, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 120 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS total120,
+          sumIf(slo_buckets.bGood, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 120 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS good120,
+          sumIf(slo_buckets.bSamples, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 120 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS samples120,
           sumIf(slo_buckets.bTotal, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 360 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS total360,
-          sumIf(slo_buckets.bGood, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 360 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS good360
+          sumIf(slo_buckets.bGood, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 360 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS good360,
+          sumIf(slo_buckets.bSamples, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 360 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS samples360,
+          sumIf(slo_buckets.bTotal, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 1440 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS total1440,
+          sumIf(slo_buckets.bGood, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 1440 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS good1440,
+          sumIf(slo_buckets.bSamples, (bBucket >= toDateTime('2026-01-03 14:15:00') - INTERVAL 1440 MINUTE AND bBucket < toDateTime('2026-01-03 14:15:00'))) AS samples1440
         FROM (
 SELECT
           toStartOfMinute(service_overview_spans.Timestamp) AS bBucket,
           service_overview_spans.ServiceName AS bService,
           service_overview_spans.DeploymentEnv AS bEnv,
+          count() AS bSamples,
           sum(service_overview_spans.SampleRate) AS bTotal,
           sumIf(service_overview_spans.SampleRate, service_overview_spans.Duration < 500000000) AS bGood
         FROM service_overview_spans
@@ -11542,6 +12006,7 @@ SELECT
           service_overview_minutely.Minute AS bBucket,
           service_overview_minutely.ServiceName AS bService,
           service_overview_minutely.DeploymentEnv AS bEnv,
+          sum(service_overview_minutely.SpanCount) AS bSamples,
           sum(service_overview_minutely.EstimatedLadderSpanCount) AS bTotal,
           sum(service_overview_minutely.EstimatedUnder500Ms) AS bGood
         FROM service_overview_minutely
@@ -11554,17 +12019,19 @@ SELECT
         GROUP BY serviceName, environment
         FORMAT JSON
 
--- builder:slos:sloTotalsByServiceQuery:default  [602abdae]
+-- builder:slos:sloTotalsByServiceQuery:default  [538d470b]
 SELECT
           slo_buckets.bService AS serviceName,
           slo_buckets.bEnv AS environment,
           sum(slo_buckets.bTotal) AS total,
-          sum(slo_buckets.bGood) AS good
+          sum(slo_buckets.bGood) AS good,
+          sum(slo_buckets.bSamples) AS samples
         FROM (
 SELECT
           toStartOfMinute(service_overview_spans.Timestamp) AS bBucket,
           service_overview_spans.ServiceName AS bService,
           service_overview_spans.DeploymentEnv AS bEnv,
+          count() AS bSamples,
           sum(service_overview_spans.SampleRate) AS bTotal,
           sumIf(service_overview_spans.SampleRate, service_overview_spans.StatusCode != 'Error') AS bGood
         FROM service_overview_spans
@@ -11579,6 +12046,7 @@ SELECT
           service_overview_minutely.Minute AS bBucket,
           service_overview_minutely.ServiceName AS bService,
           service_overview_minutely.DeploymentEnv AS bEnv,
+          sum(service_overview_minutely.SpanCount) AS bSamples,
           sum(service_overview_minutely.EstimatedSpanCount) AS bTotal,
           sum(service_overview_minutely.EstimatedSpanCount) - sum(service_overview_minutely.EstimatedErrorCount) AS bGood
         FROM service_overview_minutely
@@ -11593,6 +12061,7 @@ SELECT
           service_overview_hourly.Hour AS bBucket,
           service_overview_hourly.ServiceName AS bService,
           service_overview_hourly.DeploymentEnv AS bEnv,
+          sum(service_overview_hourly.SpanCount) AS bSamples,
           sum(service_overview_hourly.EstimatedSpanCount) AS bTotal,
           sum(service_overview_hourly.EstimatedSpanCount) - sum(service_overview_hourly.EstimatedErrorCount) AS bGood
         FROM service_overview_hourly
@@ -11605,15 +12074,17 @@ SELECT
         GROUP BY serviceName, environment
         FORMAT JSON
 
--- builder:slos:sloTotalsQuery:availability  [66cc1667]
+-- builder:slos:sloTotalsQuery:availability  [2d825cee]
 SELECT
           sum(slo_buckets.bTotal) AS total,
-          sum(slo_buckets.bGood) AS good
+          sum(slo_buckets.bGood) AS good,
+          sum(slo_buckets.bSamples) AS samples
         FROM (
 SELECT
           toStartOfMinute(service_overview_spans.Timestamp) AS bBucket,
           service_overview_spans.ServiceName AS bService,
           service_overview_spans.DeploymentEnv AS bEnv,
+          count() AS bSamples,
           sum(service_overview_spans.SampleRate) AS bTotal,
           sumIf(service_overview_spans.SampleRate, service_overview_spans.StatusCode != 'Error') AS bGood
         FROM service_overview_spans
@@ -11629,6 +12100,7 @@ SELECT
           service_overview_minutely.Minute AS bBucket,
           service_overview_minutely.ServiceName AS bService,
           service_overview_minutely.DeploymentEnv AS bEnv,
+          sum(service_overview_minutely.SpanCount) AS bSamples,
           sum(service_overview_minutely.EstimatedSpanCount) AS bTotal,
           sum(service_overview_minutely.EstimatedSpanCount) - sum(service_overview_minutely.EstimatedErrorCount) AS bGood
         FROM service_overview_minutely
@@ -11644,6 +12116,7 @@ SELECT
           service_overview_hourly.Hour AS bBucket,
           service_overview_hourly.ServiceName AS bService,
           service_overview_hourly.DeploymentEnv AS bEnv,
+          sum(service_overview_hourly.SpanCount) AS bSamples,
           sum(service_overview_hourly.EstimatedSpanCount) AS bTotal,
           sum(service_overview_hourly.EstimatedSpanCount) - sum(service_overview_hourly.EstimatedErrorCount) AS bGood
         FROM service_overview_hourly
@@ -11656,15 +12129,17 @@ SELECT
 ) AS slo_buckets
         FORMAT JSON
 
--- builder:slos:sloTotalsQuery:latency  [6487f581]
+-- builder:slos:sloTotalsQuery:latency  [d61a920c]
 SELECT
           sum(slo_buckets.bTotal) AS total,
-          sum(slo_buckets.bGood) AS good
+          sum(slo_buckets.bGood) AS good,
+          sum(slo_buckets.bSamples) AS samples
         FROM (
 SELECT
           toStartOfMinute(service_overview_spans.Timestamp) AS bBucket,
           service_overview_spans.ServiceName AS bService,
           service_overview_spans.DeploymentEnv AS bEnv,
+          count() AS bSamples,
           sum(service_overview_spans.SampleRate) AS bTotal,
           sumIf(service_overview_spans.SampleRate, service_overview_spans.Duration < 500000000) AS bGood
         FROM service_overview_spans
@@ -11679,6 +12154,7 @@ SELECT
           service_overview_minutely.Minute AS bBucket,
           service_overview_minutely.ServiceName AS bService,
           service_overview_minutely.DeploymentEnv AS bEnv,
+          sum(service_overview_minutely.SpanCount) AS bSamples,
           sum(service_overview_minutely.EstimatedLadderSpanCount) AS bTotal,
           sum(service_overview_minutely.EstimatedUnder500Ms) AS bGood
         FROM service_overview_minutely
@@ -11693,6 +12169,7 @@ SELECT
           service_overview_hourly.Hour AS bBucket,
           service_overview_hourly.ServiceName AS bService,
           service_overview_hourly.DeploymentEnv AS bEnv,
+          sum(service_overview_hourly.SpanCount) AS bSamples,
           sum(service_overview_hourly.EstimatedLadderSpanCount) AS bTotal,
           sum(service_overview_hourly.EstimatedUnder500Ms) AS bGood
         FROM service_overview_hourly
@@ -12334,7 +12811,7 @@ SELECT
           AND (if(traces.SpanAttributes['user.id'] != '', traces.SpanAttributes['user.id'], traces.SpanAttributes['enduser.id']) = 'user_42' AND (traces.SpanAttributes['user.id'] = 'user_42' OR traces.SpanAttributes['enduser.id'] = 'user_42'))
         FORMAT JSON
 
--- builder:users:userReplayProfileQuery:namespaceFiltered  [ce53b2a8]
+-- builder:users:userReplayProfileQuery:namespaceFiltered  [f617eb59]
 SELECT
           argMax(sessions.userName, if(sessions.userName != '', toFloat64(sessions.lastActivity), 0)) AS name,
           argMax(sessions.userEmail, if(sessions.userEmail != '', toFloat64(sessions.lastActivity), 0)) AS email,
@@ -12344,6 +12821,7 @@ SELECT
           argMax(sessions.groupName, if(sessions.groupId != '', toFloat64(sessions.lastActivity), 0)) AS groupName,
           argMax(sessions.traitKeys, sessions.lastActivity) AS traitKeys,
           argMax(sessions.traitValues, sessions.lastActivity) AS traitValues,
+          argMax(sessions.startTime, sessions.lastActivity) AS traitsAt,
           anyIf(sessions.country, sessions.country != '') AS country,
           count() AS sessions,
           toUInt64(sum(sessions.durationMs)) AS recordedMs,
@@ -19912,7 +20390,7 @@ SELECT
         LIMIT 20
         FORMAT JSON
 
--- pipe:span_search:ok-only:baseline  [2113e854]
+-- pipe:span_search:ok-only:baseline  [2e97f1da]
 SELECT
           traces.TraceId AS traceId,
           traces.SpanId AS spanId,
@@ -19938,8 +20416,24 @@ SELECT
           AND traces.Timestamp <= '2026-01-03 14:15:00'
           AND (traces.SpanName IN ('GET /v1/x', 'GET', 'http.server GET') AND (traces.SpanName = 'GET /v1/x' OR if(((traces.SpanName LIKE 'http.server %' OR traces.SpanName IN ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS')) AND (traces.SpanAttributes['http.route'] != '' OR traces.SpanAttributes['url.path'] != '')), concat(if(traces.SpanName LIKE 'http.server %', replaceOne(traces.SpanName, 'http.server ', ''), traces.SpanName), ' ', if(traces.SpanAttributes['http.route'] != '', traces.SpanAttributes['http.route'], traces.SpanAttributes['url.path'])), traces.SpanName) = 'GET /v1/x'))
           AND traces.StatusCode != 'Error'
+          AND traces.ServiceName IN (SELECT
+          service_operations_hourly.ServiceName AS service
+        FROM service_operations_hourly
+        WHERE service_operations_hourly.OrgId = 'org_sql_catalog'
+          AND service_operations_hourly.Hour >= toStartOfHour(toDateTime('2026-01-01 10:30:00'))
+          AND service_operations_hourly.Hour <= toDateTime('2026-01-03 14:15:00')
+          AND (service_operations_hourly.SpanName = 'GET /v1/x' OR service_operations_hourly.SpanName LIKE 'GET /v1/x %')
+        GROUP BY service)
         ORDER BY ts DESC
         LIMIT 20))
+          AND traces.ServiceName IN (SELECT
+          service_operations_hourly.ServiceName AS service
+        FROM service_operations_hourly
+        WHERE service_operations_hourly.OrgId = 'org_sql_catalog'
+          AND service_operations_hourly.Hour >= toStartOfHour(toDateTime('2026-01-01 10:30:00'))
+          AND service_operations_hourly.Hour <= toDateTime('2026-01-03 14:15:00')
+          AND (service_operations_hourly.SpanName = 'GET /v1/x' OR service_operations_hourly.SpanName LIKE 'GET /v1/x %')
+        GROUP BY service)
         ORDER BY timestamp DESC
         LIMIT 20
         FORMAT JSON
@@ -21787,7 +22281,7 @@ SELECT
         ORDER BY bucket ASC, groupName ASC
         FORMAT JSON
 
--- spec:metrics-breakdown:baseline  [5a3c67e4]
+-- spec:metrics-breakdown:baseline  [21c151b6]
 SELECT
           bucket AS bucket,
           groupName AS groupName,
@@ -21821,13 +22315,13 @@ SELECT
           cityHash64(metrics_histogram.ServiceName, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) AS series,
           metrics_histogram.AggregationTemporality AS temporality,
           metrics_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 600 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 600 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_histogram.Count AS sCount,
-          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_histogram.Sum AS sSum,
-          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_histogram.Min AS sMin,
           metrics_histogram.Max AS sMax
         FROM metrics_histogram
@@ -21856,7 +22350,7 @@ SELECT
         ORDER BY bucket ASC, groupName ASC
         FORMAT JSON
 
--- spec:metrics-sparklines-histogram:baseline  [54ca853a]
+-- spec:metrics-sparklines-histogram:baseline  [561aea4c]
 SELECT
           merged.bucket AS bucket,
           merged.metricName AS metricName,
@@ -21870,13 +22364,13 @@ SELECT
           cityHash64(metrics_histogram.ServiceName, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) AS series,
           metrics_histogram.AggregationTemporality AS temporality,
           metrics_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 3600 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 3600 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_histogram.Count AS sCount,
-          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_histogram.Sum AS sSum,
-          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_histogram.Min AS sMin,
           metrics_histogram.Max AS sMax
         FROM metrics_histogram
@@ -21914,7 +22408,7 @@ SELECT
         ORDER BY bucket ASC
         FORMAT JSON
 
--- spec:metrics-timeseries-exponential-histogram-percentile:baseline  [5d168162]
+-- spec:metrics-timeseries-exponential-histogram-percentile:baseline  [b17f56ac]
 SELECT
           estimated.bucket AS bucket,
           estimated.groupName AS groupName,
@@ -21991,27 +22485,27 @@ SELECT
           cityHash64(metrics_exponential_histogram.ServiceName, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) AS series,
           metrics_exponential_histogram.AggregationTemporality AS temporality,
           metrics_exponential_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_exponential_histogram.StartTimeUnix, 1, metrics_exponential_histogram.StartTimeUnix) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_exponential_histogram.TimeUnix, 1, metrics_exponential_histogram.TimeUnix) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_exponential_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_exponential_histogram.StartTimeUnix < metrics_exponential_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_exponential_histogram.StartTimeUnix, 1, metrics_exponential_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_exponential_histogram.TimeUnix, 1, metrics_exponential_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_exponential_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_exponential_histogram.StartTimeUnix < metrics_exponential_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_exponential_histogram.Count AS sCount,
-          lagInFrame(metrics_exponential_histogram.Count, 1, metrics_exponential_histogram.Count) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_exponential_histogram.Count, 1, metrics_exponential_histogram.Count) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_exponential_histogram.Sum AS sSum,
-          lagInFrame(metrics_exponential_histogram.Sum, 1, metrics_exponential_histogram.Sum) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_exponential_histogram.Sum, 1, metrics_exponential_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_exponential_histogram.Min AS sMin,
           metrics_exponential_histogram.Max AS sMax,
           Scale AS scale,
-          lagInFrame(Scale, 1, Scale) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevScale,
+          lagInFrame(Scale, 1, Scale) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevScale,
           ZeroCount AS zeroCount,
-          lagInFrame(ZeroCount, 1, ZeroCount) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevZero,
+          lagInFrame(ZeroCount, 1, ZeroCount) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevZero,
           PositiveOffset AS posOffset,
-          lagInFrame(PositiveOffset, 1, PositiveOffset) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevPosOffset,
+          lagInFrame(PositiveOffset, 1, PositiveOffset) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevPosOffset,
           PositiveBucketCounts AS pos,
-          lagInFrame(PositiveBucketCounts, 1, PositiveBucketCounts) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevPos,
+          lagInFrame(PositiveBucketCounts, 1, PositiveBucketCounts) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevPos,
           NegativeOffset AS negOffset,
-          lagInFrame(NegativeOffset, 1, NegativeOffset) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevNegOffset,
+          lagInFrame(NegativeOffset, 1, NegativeOffset) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevNegOffset,
           NegativeBucketCounts AS neg,
-          lagInFrame(NegativeBucketCounts, 1, NegativeBucketCounts) OVER (PARTITION BY metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, cityHash64(mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes)), cityHash64(mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevNeg
+          lagInFrame(NegativeBucketCounts, 1, NegativeBucketCounts) OVER (PARTITION BY cityHash64(metrics_exponential_histogram.ServiceName, metrics_exponential_histogram.MetricName, metrics_exponential_histogram.ScopeName, metrics_exponential_histogram.ScopeVersion, mapKeys(metrics_exponential_histogram.Attributes), mapValues(metrics_exponential_histogram.Attributes), mapKeys(metrics_exponential_histogram.ResourceAttributes), mapValues(metrics_exponential_histogram.ResourceAttributes)) ORDER BY metrics_exponential_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevNeg
         FROM metrics_exponential_histogram
         WHERE metrics_exponential_histogram.MetricName = 'db.client.operation.duration'
           AND metrics_exponential_histogram.OrgId = 'org_sql_catalog'
@@ -22055,7 +22549,7 @@ SELECT
         ORDER BY bucket ASC
         FORMAT JSON
 
--- spec:metrics-timeseries-grouped-by-attribute:baseline  [8802e9ee]
+-- spec:metrics-timeseries-grouped-by-attribute:baseline  [4562a74c]
 SELECT
           merged.bucket AS bucket,
           merged.groupName AS groupName,
@@ -22069,13 +22563,13 @@ SELECT
           cityHash64(metrics_histogram.ServiceName, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) AS series,
           metrics_histogram.AggregationTemporality AS temporality,
           metrics_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_histogram.Count AS sCount,
-          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_histogram.Sum AS sSum,
-          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_histogram.Min AS sMin,
           metrics_histogram.Max AS sMax
         FROM metrics_histogram
@@ -22101,7 +22595,7 @@ SELECT
         ORDER BY bucket ASC
         FORMAT JSON
 
--- spec:metrics-timeseries-grouped-by-resource:baseline  [fa5f4d94]
+-- spec:metrics-timeseries-grouped-by-resource:baseline  [cfb39c0a]
 SELECT
           merged.bucket AS bucket,
           merged.groupName AS groupName,
@@ -22115,13 +22609,13 @@ SELECT
           cityHash64(metrics_histogram.ServiceName, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) AS series,
           metrics_histogram.AggregationTemporality AS temporality,
           metrics_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_histogram.Count AS sCount,
-          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_histogram.Sum AS sSum,
-          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_histogram.Min AS sMin,
           metrics_histogram.Max AS sMax
         FROM metrics_histogram
@@ -22148,7 +22642,7 @@ SELECT
         ORDER BY bucket ASC
         FORMAT JSON
 
--- spec:metrics-timeseries-grouped-by-several-keys:baseline  [2c948f08]
+-- spec:metrics-timeseries-grouped-by-several-keys:baseline  [c275d496]
 SELECT
           merged.bucket AS bucket,
           merged.groupName AS groupName,
@@ -22162,13 +22656,13 @@ SELECT
           cityHash64(metrics_histogram.ServiceName, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) AS series,
           metrics_histogram.AggregationTemporality AS temporality,
           metrics_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_histogram.Count AS sCount,
-          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_histogram.Sum AS sSum,
-          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_histogram.Min AS sMin,
           metrics_histogram.Max AS sMax
         FROM metrics_histogram
@@ -22195,7 +22689,7 @@ SELECT
         ORDER BY bucket ASC
         FORMAT JSON
 
--- spec:metrics-timeseries-histogram-percentile:baseline  [61ad23f3]
+-- spec:metrics-timeseries-histogram-percentile:baseline  [e61fe6d9]
 SELECT
           estimated.bucket AS bucket,
           estimated.groupName AS groupName,
@@ -22217,19 +22711,19 @@ SELECT
           cityHash64(metrics_histogram.ServiceName, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) AS series,
           metrics_histogram.AggregationTemporality AS temporality,
           metrics_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 300 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_histogram.Count AS sCount,
-          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_histogram.Sum AS sSum,
-          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_histogram.Min AS sMin,
           metrics_histogram.Max AS sMax,
           metrics_histogram.BucketCounts AS buckets,
-          lagInFrame(metrics_histogram.BucketCounts, 1, metrics_histogram.BucketCounts) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevBuckets,
+          lagInFrame(metrics_histogram.BucketCounts, 1, metrics_histogram.BucketCounts) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevBuckets,
           metrics_histogram.ExplicitBounds AS bounds,
-          lagInFrame(metrics_histogram.ExplicitBounds, 1, metrics_histogram.ExplicitBounds) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevBounds
+          lagInFrame(metrics_histogram.ExplicitBounds, 1, metrics_histogram.ExplicitBounds) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevBounds
         FROM metrics_histogram
         WHERE metrics_histogram.MetricName = 'http.server.request.duration'
           AND metrics_histogram.OrgId = 'org_sql_catalog'
@@ -22320,7 +22814,7 @@ SELECT
         ORDER BY bucket ASC
         FORMAT JSON
 
--- spec:metrics-timeseries:baseline  [41591e93]
+-- spec:metrics-timeseries:baseline  [ae3449bd]
 SELECT
           merged.bucket AS bucket,
           merged.groupName AS groupName,
@@ -22334,13 +22828,13 @@ SELECT
           cityHash64(metrics_histogram.ServiceName, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) AS series,
           metrics_histogram.AggregationTemporality AS temporality,
           metrics_histogram.StartTimeUnix AS startTime,
-          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
-          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
-          if(((count() OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 3600 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
+          lagInFrame(metrics_histogram.StartTimeUnix, 1, metrics_histogram.StartTimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevStart,
+          lagInFrame(metrics_histogram.TimeUnix, 1, metrics_histogram.TimeUnix) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevTime,
+          if(((count() OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = 1 AND metrics_histogram.StartTimeUnix >= '2026-01-01 10:30:00' - INTERVAL 3600 SECOND) AND metrics_histogram.StartTimeUnix < metrics_histogram.TimeUnix), 1, 0) AS fresh,
           metrics_histogram.Count AS sCount,
-          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
+          lagInFrame(metrics_histogram.Count, 1, metrics_histogram.Count) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevCount,
           metrics_histogram.Sum AS sSum,
-          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, cityHash64(mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes)), cityHash64(mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
+          lagInFrame(metrics_histogram.Sum, 1, metrics_histogram.Sum) OVER (PARTITION BY cityHash64(metrics_histogram.ServiceName, metrics_histogram.MetricName, metrics_histogram.ScopeName, metrics_histogram.ScopeVersion, mapKeys(metrics_histogram.Attributes), mapValues(metrics_histogram.Attributes), mapKeys(metrics_histogram.ResourceAttributes), mapValues(metrics_histogram.ResourceAttributes)) ORDER BY metrics_histogram.TimeUnix ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS prevSum,
           metrics_histogram.Min AS sMin,
           metrics_histogram.Max AS sMax
         FROM metrics_histogram

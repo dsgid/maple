@@ -50,6 +50,12 @@ const TABLE_NOTES: Record<string, ReadonlyArray<string>> = {
 		"Where each trace's spans live in `traces`: one row per (TraceId, ServiceName, 5-minute `Bucket`), with `MinTimestamp`/`MaxTimestamp` of the spans in that bucket. No span data; use it to locate traces, then read `traces`.",
 		"A trace's time range: `SELECT min(MinTimestamp), max(MaxTimestamp) FROM trace_index WHERE OrgId = … AND TraceId = … GROUP BY TraceId`.",
 	],
+	ai_evaluations: [
+		"LLM evaluation scores, one row per score: the OTel `gen_ai.evaluation.result` event from log records and span events. `TraceId`/`SpanId` are the span the score GRADES; join to `ai_trace_index` on them for the model and agent. For the session, use the score's `SessionId` when `Scope` is 'session'; otherwise resolve `max(SessionId) GROUP BY TraceId` over `ai_trace_index`, because the graded span's row can have an empty `SessionId`.",
+		"`Name` is the evaluator (`gen_ai.evaluation.name`). `ScoreValue` is only meaningful where `HasScore = 1`; `Verdict` is 'pass'/'fail' read from `ScoreLabel`, '' when the label says neither. Pass rate = `countIf(Verdict = 'pass') / countIf(Verdict != '')`.",
+		"`Scope` is 'span', 'trace' or 'session' (session scores carry `SessionId`); `Source` is who wrote it ('otel' unless the emitter set `maple_ai.evaluation.source`); `ErrorType` non-empty means the evaluation itself failed, not the graded call.",
+		"Sorting key: `(OrgId, Name, Timestamp)` with a bloom index on `TraceId`; 90-day TTL, longer than `traces`, so an old score's trace may be gone.",
+	],
 	ai_crawler_requests: [
 		"Server spans whose user agent names an AI crawler (GPTBot, OAI-SearchBot, ChatGPT-User, ClaudeBot, Claude-SearchBot, Claude-User, PerplexityBot, Meta-ExternalAgent, Bytespider, CCBot, Amazonbot, ...), with `Crawler` (display name), `Host`, `Path` (no query string) and `HttpStatus` pre-extracted. ALWAYS prefer this over `traces` + `SpanAttributes['user_agent.original']`, which times out past about two days.",
 		"One row per SPAN: a proxied request has several Server spans in one trace, so count requests as `uniq(TraceId)`, never `count()`.",
@@ -336,6 +342,29 @@ export function listTrustedReadDatasourceNames(): ReadonlyArray<string> {
 		Order.String,
 	)
 }
+
+// A whole identifier, so `traces` is not found inside `traces_aggregates_hourly`. Built on first
+// use: the regexes are only needed where a read token is minted.
+const datasourceMentions = (() => {
+	const built = new Map<string, RegExp>()
+	return (name: string): RegExp => {
+		const known = built.get(name)
+		if (known !== undefined) return known
+		const pattern = new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`)
+		built.set(name, pattern)
+		return pattern
+	}
+})()
+
+/** Which of `names` a statement mentions. A name inside a string literal counts too: it over-reports, never under. */
+export const datasourcesMentionedIn = (
+	statement: string,
+	names: ReadonlyArray<string>,
+): ReadonlyArray<string> => Arr.filter(names, (name) => datasourceMentions(name).test(statement))
+
+/** A statement with its string literals emptied, so a value that reads like a datasource name is not taken for one. */
+export const withoutStringLiterals = (statement: string): string =>
+	Str.replace(/'(?:[^'\\]|\\.|'')*'/g, "''")(statement)
 
 export function describeWarehouseTable(name: string): TableInfo | null {
 	const found = Arr.findFirst(collectDatasources(), (d) => d._name === name)

@@ -7,6 +7,7 @@ import { API_CORS_OPTIONS } from "@maple/backend/http/api-cors"
 import { rawRoutes } from "@maple/backend/http/raw-routes"
 import { Env } from "@maple/backend/platform/Env"
 import { HttpAiModelsInternalLive } from "@/routes/internal/ai-models.http"
+import { HttpAiEvaluationsInternalLive } from "@/routes/internal/ai-evaluations.http"
 import { HttpAiSessionsInternalLive } from "@/routes/internal/ai-sessions.http"
 import { HttpMcpInternalLive } from "@/routes/internal/mcp.http"
 import { HttpUsersInternalLive } from "@/routes/internal/users.http"
@@ -19,6 +20,7 @@ import { HttpMorphCostLive } from "@/routes/internal/morph-cost.http"
 import { HttpGithubCostLive } from "@/routes/internal/github-cost.http"
 import { HttpOpenRouterCostLive } from "@/routes/internal/openrouter-cost.http"
 import { HttpCostBudgetsLive } from "@/routes/internal/cost-budgets.http"
+import { HttpCostServiceLinksLive } from "@/routes/internal/cost-service-links.http"
 import { HttpOpenRouterKeyLive } from "@/routes/internal/openrouter-key.http"
 import { HttpEnterpriseSsoLive } from "@/routes/internal/enterprise-sso.http"
 import { HttpPlanetScaleCostLive } from "@/routes/internal/planetscale-cost.http"
@@ -36,6 +38,8 @@ import { AwsOidcRouter } from "@/routes/aws-oidc.http"
 import { DiscoveryRouter, instanceApiV2, NotFoundRouter } from "@/routes/discovery.http"
 import { HttpDigestLive } from "@/routes/internal/digest.http"
 import { HttpSavedViewsLive } from "@/routes/internal/saved-views.http"
+import { HttpRolesLive } from "@/routes/internal/roles.http"
+import { RolesService } from "@maple/backend/services/roles/RolesService"
 import { HttpCodeReviewLive } from "@/routes/internal/code-review.http"
 import { HttpAuditTrailLive } from "@/routes/internal/audit-trail.http"
 import { HttpCloudSecurityLive } from "@/routes/internal/cloud-security.http"
@@ -46,6 +50,7 @@ import { HttpErrorsLive } from "@/routes/internal/errors.http"
 import { HttpIntegrationsLive } from "@/routes/internal/integrations.http"
 import { IntegrationsCallbackRouter } from "@/routes/integrations-callback.http"
 import { OAuthDiscoveryRouter } from "@/routes/oauth-discovery.http"
+import { OnCallCalendarRouter } from "@/routes/oncall-calendar.http"
 import { HttpOrgClickHouseSettingsLive } from "@/routes/internal/org-clickhouse-settings.http"
 import {
 	HttpOrganizationCreationLive,
@@ -54,6 +59,7 @@ import {
 } from "@/routes/internal/organizations.http"
 import { PlanetScaleWebhookRouter } from "@/routes/webhooks/planetscale.http"
 import { AwsEventsRouter } from "@/routes/webhooks/aws-events.http"
+import { GcpSecurityEventsRouter } from "@/routes/webhooks/gcp-security.http"
 import { HttpQueryEngineLive } from "@/routes/internal/query-engine.http"
 import { HttpSessionReplaysInternalLive } from "@/routes/internal/session-replays.http"
 import { ScraperInternalRouter } from "@/routes/scraper-internal.http"
@@ -62,6 +68,7 @@ import { ChatCallbackRouter } from "@/routes/chat-integration.http"
 import { VcsWebhookRouter } from "@/routes/webhooks/vcs.http"
 import { AutumnWebhookRouter } from "@/routes/webhooks/autumn.http"
 import { ClerkWebhookRouter } from "@/routes/webhooks/clerk.http"
+import { GoogleAdsConversionsRouter } from "@/routes/google-ads-conversions.http"
 import { HttpV2AlertDeliveriesLive } from "@/routes/v2/alert-deliveries.http"
 import { HttpV2AlertDestinationsLive } from "@/routes/v2/alert-destinations.http"
 import { HttpV2AlertIncidentsLive } from "@/routes/v2/alert-incidents.http"
@@ -73,6 +80,7 @@ import { HttpV2AlertRulesLive } from "@/routes/v2/alert-rules.http"
 import { HttpV2AnomaliesLive } from "@/routes/v2/anomalies.http"
 import { HttpV2ApiKeysLive } from "@/routes/v2/api-keys.http"
 import { HttpV2AttributeMappingsLive } from "@/routes/v2/attribute-mappings.http"
+import { HttpV2SourceMapsLive } from "@/routes/v2/source-maps.http"
 import { HttpV2DataSourcesLive } from "@/routes/v2/data-sources.http"
 import { HttpV2IngestRulesLive } from "@/routes/v2/ingest-rules.http"
 import { HttpV2DashboardsLive } from "@/routes/v2/dashboards.http"
@@ -111,6 +119,8 @@ import {
 	HttpV2ServicesLive,
 	HttpV2TracesLive,
 } from "@/routes/v2/telemetry.http"
+import { HttpV2WidgetPagesLive } from "@/routes/v2/widget-pages.http"
+import { HttpV2OnCallOverviewLive, HttpV2WidgetOnCallLive } from "@/routes/v2/oncall-overview.http"
 import { HttpV2WidgetSummaryLive } from "@/routes/v2/widget-summary.http"
 import { HttpV2PrometheusLive } from "@/routes/v2/prometheus.http"
 import { HttpV2WidgetCredentialsLive } from "@/routes/v2/widget-credentials.http"
@@ -175,6 +185,7 @@ const ApiInternalRoutes = HttpApiBuilder.layer(MapleInternalApi).pipe(
 			HttpQueryEngineLive,
 			HttpSessionReplaysInternalLive,
 			HttpAiSessionsInternalLive,
+			HttpAiEvaluationsInternalLive,
 			HttpAiModelsInternalLive,
 			HttpMcpInternalLive,
 			HttpUsersInternalLive,
@@ -192,6 +203,9 @@ const ApiInternalRoutes = HttpApiBuilder.layer(MapleInternalApi).pipe(
 			HttpDependencyScanLive,
 			HttpDigestLive,
 			HttpSavedViewsLive,
+			// Provided here, like the Clerk webhook's revocation sweep: it needs the audit log, which
+			// the auth layers provide below the service graph.
+			HttpRolesLive.pipe(Layer.provide(RolesService.layer)),
 			HttpCloudflareCostLive,
 			HttpAnthropicCostLive,
 			HttpFeatureRequestsLive,
@@ -201,6 +215,7 @@ const ApiInternalRoutes = HttpApiBuilder.layer(MapleInternalApi).pipe(
 			HttpPlanetScaleCostLive,
 			HttpOpenRouterCostLive,
 			HttpCostBudgetsLive,
+			HttpCostServiceLinksLive,
 			HttpOpenRouterKeyLive,
 			HttpEnterpriseSsoLive,
 			HttpServiceMapWorldLive,
@@ -243,6 +258,7 @@ const ApiV2Routes = HttpApiBuilder.layer(MapleApiV2).pipe(
 			HttpV2AwsIntegrationsLive,
 			HttpV2ErrorIssuesLive,
 			HttpV2AttributeMappingsLive,
+			HttpV2SourceMapsLive,
 			HttpV2DataSourcesLive,
 			HttpV2IngestRulesLive,
 			HttpV2AuditLogLive,
@@ -274,6 +290,9 @@ const ApiV2Routes = HttpApiBuilder.layer(MapleApiV2).pipe(
 			HttpV2ServiceMapLive,
 			HttpV2EnvironmentsLive,
 			HttpV2WidgetSummaryLive,
+			HttpV2WidgetPagesLive,
+			HttpV2OnCallOverviewLive,
+			HttpV2WidgetOnCallLive,
 			HttpV2WidgetCredentialsLive,
 			HttpV2DeviceCredentialsLive,
 			HttpV2DeviceTokensLive,
@@ -289,16 +308,19 @@ const RawRoutes = rawRoutes<Layer.Success<ApiPortsLayer>>()(
 		OAuthDiscoveryRouter,
 		PlanetScaleWebhookRouter,
 		AwsEventsRouter,
+		GcpSecurityEventsRouter,
 		ScraperInternalRouter,
 		UptimeInternalRouter,
 		UptimeHeartbeatRouter,
 		VcsWebhookRouter,
 		ClerkWebhookRouter,
+		GoogleAdsConversionsRouter,
 		AutumnWebhookRouter,
 		HealthRouter,
 		DocsRoute,
 		DocsV2Route,
 		DiscoveryRouter,
+		OnCallCalendarRouter,
 		AwsOidcRouter,
 		// Last by convention only — find-my-way ranks the wildcard below every other
 		// route regardless of registration order.

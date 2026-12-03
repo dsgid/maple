@@ -141,7 +141,7 @@ describe("product events", () => {
 	})
 
 	test("a sent invitation is member_invited with the invited role", () => {
-		const model = Members.init([]).model
+		const model = { ...Members.init([]).model, isInviting: true }
 		const invited = (result: Result.Result<void, string>) =>
 			Members.update(
 				model,
@@ -216,6 +216,7 @@ const snapshot = (fullName: string | null): ClerkSnapshot => ({
 	maybeOrganization: Option.none(),
 	memberships: [],
 	maybeRole: Option.some("org:admin"),
+	maybeGrants: Option.none(),
 	maybePendingTask: Option.none(),
 })
 

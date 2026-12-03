@@ -199,7 +199,7 @@ describe("v2 status pages", () => {
 					slug: "acme-edge",
 				})
 				const pageId = Schema.decodeSync(StatusPagePublicId)(created.body.id)
-				const address = statusPageAddress(ORG, "acme-edge")
+				const address = await Effect.runPromise(statusPageAddress(ORG, "acme-edge"))
 				await Effect.runPromise(
 					Effect.all([
 						memory.api.putRoutes(pageId, { address, hostnames: [] }),
@@ -392,6 +392,21 @@ describe("v2 status pages", () => {
 				403,
 			)
 			expect((await harness.request("GET", path, member)).body.visibility).toBe("public")
+			// Refused inside the handler, and recorded like a refusal at the gate.
+			const denied = await harness.auditEntries("api.request")
+			expect(
+				Arr.map(denied, (entry) => [entry.outcome, entry.actorType, entry.source, entry.metadata]),
+			).toEqual(
+				expect.arrayContaining([
+					[
+						"denied",
+						"api_key",
+						"api",
+						{ method: "PUT", path: `${path}/password`, permission: "status_pages:access" },
+					],
+					["denied", "api_key", "api", { method: "PATCH", path, permission: "status_pages:edit" }],
+				]),
+			)
 
 			const short = await harness.request("PUT", `${path}/password`, engineer, { password: "short" })
 			expect(short.status).toBe(400)

@@ -212,6 +212,7 @@ export const accountTabValues = [
 export const settingsTabValues = [
 	"general",
 	"members",
+	"roles",
 	"domains",
 	"sso",
 	"billing",
@@ -226,7 +227,7 @@ export const settingsTabValues = [
 	"automation",
 ] as const
 
-export const ISSUE_TABS = ["overview", "occurrences", "activity"] as const
+export const ISSUE_TABS = ["overview", "occurrences", "activity", "grouping"] as const
 export const INVESTIGATION_TABS = ["overview", "evidence", "chat", "transcript"] as const
 
 const SortDirParam = Schema.optional(Schema.Literals(["asc", "desc"]))
@@ -250,6 +251,8 @@ export const AccountSearch = Schema.Struct({
 
 export const CliLoginSearch = Schema.Struct({
 	user_code: StringParam,
+	/** The region whose API issued the code, set by that API in the link it prints. */
+	region: StringParam,
 })
 
 // Keeps `tab` only when it is a string; the route redirects to /integrations.
@@ -562,6 +565,9 @@ export const AgentSessionsSearch = Schema.Struct({
 	llmCallsMax: NumberParam,
 	toolCallsMin: NumberParam,
 	toolCallsMax: NumberParam,
+	/** The evaluation score filter: an evaluator's name and the verdict its latest score has. */
+	evaluator: StringParam,
+	evaluatorVerdict: Schema.optional(Schema.Literals(["pass", "fail"])),
 	sortBy: Schema.optional(AiSessionSortKey),
 	sortDir: Schema.optional(AiSessionSortDir),
 })
@@ -646,6 +652,7 @@ export const COST_GROUP_BYS = [
 	"region",
 	"resource",
 	"account",
+	"service",
 ] as const
 
 /**
@@ -662,6 +669,7 @@ export const CostSearch = Schema.Struct({
 	region: OptionalStringArrayParam,
 	resource: OptionalStringArrayParam,
 	account: OptionalStringArrayParam,
+	service: OptionalStringArrayParam,
 })
 
 /**
@@ -676,6 +684,7 @@ export const CostBudgetNewSearch = Schema.Struct({
 	region: OptionalStringArrayParam,
 	resource: OptionalStringArrayParam,
 	account: OptionalStringArrayParam,
+	service: OptionalStringArrayParam,
 })
 export type CostBudgetNewSearch = typeof CostBudgetNewSearch.Type
 
@@ -950,6 +959,16 @@ export const AgentSessionToolsSearch = Schema.Struct({
 	...TimeRangeSearchFields,
 })
 
+export const AgentSessionEvalsSearch = Schema.Struct({
+	...TimeRangeSearchFields,
+})
+
+/** `failing` keeps the failing scores alone in the scores table. */
+export const AgentSessionEvaluatorSearch = Schema.Struct({
+	failing: BooleanParam,
+	...TimeRangeSearchFields,
+})
+
 export const InfraCloudflareSearch = Schema.Struct({
 	...TimeRangeSearchFields,
 	view: Schema.optional(Schema.Literals(CLOUDFLARE_VIEWS)),
@@ -1183,6 +1202,8 @@ export type SecurityAuditLogSearch = typeof SecurityAuditLogSearch.Type
 export const SecurityCloudSearch = Schema.Struct({
 	status: StringParam,
 	severity: StringParam,
+	/** `aws` or `gcp`. */
+	provider: StringParam,
 	source: StringParam,
 	account: StringParam,
 	region: StringParam,
@@ -1210,7 +1231,7 @@ export const SecurityDetectionNewSearch = Schema.Struct({
 	provider: StringParam,
 	category: StringParam,
 	outcome: StringParam,
-	/** The platform's own action name, matched exactly. */
+	/** The platform's own action name; a detection also counts its sub-actions. */
 	action: StringParam,
 })
 export type SecurityDetectionNewSearch = typeof SecurityDetectionNewSearch.Type

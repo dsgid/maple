@@ -1,3 +1,4 @@
+import * as Policy from "@maple/domain/policy"
 import { OrgId, UserId } from "@maple/domain"
 import { BillingCustomer } from "@maple/domain/http"
 import { Option, Record as Rec, Result, Schema, Array as Arr, String as Str } from "effect"
@@ -87,7 +88,10 @@ describe("root navigation", () => {
 		const route = AppRoute.Metric({ metricName: "cpu", search: {} })
 		const context = { orgId, pinnedNamespace: null, timeZone: "UTC" }
 		const entered = Option.getOrThrow(Option.fromNullishOr(enterRoute(null, route, context, 1).slot))
-		const adding = { ...AddToDashboard.init(), addingTo: "dash_1" }
+		const adding = {
+			...AddToDashboard.init(),
+			busy: AddToDashboard.Busy.Adding({ dashboardId: "dash_1" }),
+		}
 		const slot =
 			entered._tag === "MetricDetail"
 				? { ...entered, model: { ...entered.model, addToDashboard: adding } }
@@ -163,6 +167,7 @@ describe("telemetry identity", () => {
 			maybeOrganization: Option.none(),
 			memberships: [],
 			maybeRole: Option.some("org:admin"),
+			maybeGrants: Option.some(Policy.grantsOf(["org:admin"])),
 			maybePendingTask: Option.none(),
 		}
 		const loaded = update(
@@ -193,6 +198,7 @@ describe("telemetry identity", () => {
 			maybeOrganization: Option.none(),
 			memberships: [],
 			maybeRole: Option.none(),
+			maybeGrants: Option.none(),
 			maybePendingTask: Option.none(),
 		}
 		const customer = Schema.decodeSync(BillingCustomer)({
@@ -212,14 +218,17 @@ describe("telemetry identity", () => {
 			customer: { orgId: "org_acme", data: CustomerData.Loading() },
 		}
 		const loaded = update(reading, Message.CompletedLoadClerk({ snapshot }))
-		const settled = update(loaded.model, Message.SucceededLoadCustomer({ orgId: "org_acme", customer }))
+		const settled = update(
+			loaded.model,
+			Message.SucceededLoadCustomer({ orgId: "org_acme", customer, readAtMs: 0 }),
+		)
 		expect(commandsOf(settled)).toContainEqual({
 			name: "IdentifySession",
 			args: { identity: { id: "user_ada", groupId: "org_acme", traits: { plan: "startup" } } },
 		})
 		const resettled = update(
 			settled.model,
-			Message.SucceededLoadCustomer({ orgId: "org_acme", customer }),
+			Message.SucceededLoadCustomer({ orgId: "org_acme", customer, readAtMs: 0 }),
 		)
 		expect(Arr.map(commandsOf(resettled), ({ name }) => name)).not.toContain("IdentifySession")
 	})
@@ -241,12 +250,14 @@ describe("re-render on change only", () => {
 				aiAutoTriage: false,
 				cloudSecurity: false,
 				dataSources: false,
+				llmEvals: false,
 				profiling: false,
 				securityAudit: false,
 			},
 		}),
 		memberships: [],
 		maybeRole: Option.none(),
+		maybeGrants: Option.none(),
 		maybePendingTask: Option.none(),
 	})
 	const loadedHome = () =>

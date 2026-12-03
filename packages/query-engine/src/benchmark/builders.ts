@@ -1576,9 +1576,21 @@ const costFixtures: ReadonlyArray<BuilderFixture> = [
 	},
 	{
 		module: "cost",
-		name: "costSourceCoverageQuery",
-		label: "default",
-		compile: () => CH.compileUnsafe(CH.costSourceCoverageQuery(costFilters), costWindow),
+		name: "costBreakdownQuery",
+		label: "byServiceWithLinks",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.costBreakdownQuery({
+					...costRead,
+					dimension: "service",
+					serviceLinks: [
+						{ match: "resource", value: "web", serviceName: "storefront" },
+						{ match: "cloud_service", value: "AWS Lambda", serviceName: "checkout" },
+						{ match: "account", value: "123456789012", serviceName: "platform" },
+					],
+				}),
+				costWindow,
+			),
 	},
 ]
 
@@ -1587,19 +1599,13 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 	...searchConsoleFixtures,
 	...productEventsFixtures,
 	...productEventsExploreFixtures,
-	// Person and group properties: one user's, and a batch of accounts'.
+	// Person and group properties.
 	{
 		module: "person-properties",
-		name: "personPropertiesQuery",
-		label: "user",
-		compile: () => CH.compileUnsafe(CH.personPropertiesQuery({ kind: "user", ids: ["user_a"] }), window),
-	},
-	{
-		module: "person-properties",
-		name: "personPropertiesQuery",
-		label: "groups",
+		name: "personPropertyStatesQuery",
+		label: "user profile",
 		compile: () =>
-			CH.compileUnsafe(CH.personPropertiesQuery({ kind: "group", ids: ["acme", "globex"] }), window),
+			CH.compileUnsafe(CH.personPropertyStatesQuery({ kind: "user", ids: ["user_a"] }), window),
 	},
 	{
 		module: "person-properties",
@@ -1788,7 +1794,7 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 					account: "acme",
 					category: "membership",
 					outcome: "success",
-					action: "org.add_member",
+					...CH.auditTrailActionParams("org.add_member"),
 					actor: "octocat@acme.test",
 					actorAlias: "user_1",
 					since: START_TIME,
@@ -1811,7 +1817,7 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 					provider: "vercel",
 					category: "membership",
 					outcome: "success",
-					action: "team.member.added",
+					...CH.auditTrailActionParams("team.member.added"),
 					start: START_TIME,
 					end: END_TIME,
 				},
@@ -2198,6 +2204,31 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 		label: "default",
 		compile: () =>
 			CH.compileUnsafe(CH.errorFingerprintLineageQuery({ fingerprintHashes: [FINGERPRINT] }), window),
+	},
+	{
+		// ErrorsService tick: one sample per new fingerprint, for its grouping key.
+		module: "errors",
+		name: "errorGroupingSamplesQuery",
+		label: "default",
+		sampleValues: { traceId: TRACE_ID, spanId: SPAN_ID },
+		compile: () =>
+			CH.compileUnsafe(CH.errorGroupingSamplesQuery({ fingerprintHashes: [FINGERPRINT] }), window),
+	},
+	{
+		// ErrorsService tick: the spans behind those samples (span name, maple.fingerprint).
+		module: "errors",
+		name: "errorGroupingSpansQuery",
+		label: "default",
+		sampleValues: { traceId: TRACE_ID, spanId: SPAN_ID },
+		compile: () =>
+			CH.compileUnsafe(
+				CH.errorGroupingSpansQuery({
+					serviceNames: ["api"],
+					traceIds: [TRACE_ID],
+					spanIds: [SPAN_ID],
+				}),
+				window,
+			),
 	},
 	{
 		module: "errors",

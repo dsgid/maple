@@ -19,6 +19,8 @@ import * as AgentSessionsList from "./agent-sessions/list"
 import * as AgentSession from "./agent-sessions/session"
 import * as AgentSessionTool from "./agent-sessions/tool"
 import * as AgentSessionTools from "./agent-sessions/tools"
+import * as AgentSessionEvals from "./agent-sessions/evals"
+import * as AgentSessionEvaluator from "./agent-sessions/evaluator"
 import * as McpServers from "./mcp/hub"
 import * as AlertEditor from "./alerts/editor"
 import * as AlertsHub from "./alerts/hub"
@@ -34,6 +36,7 @@ import * as AlertsScheduleNew from "./alerts/schedule-form"
 import * as AlertsEscalationChain from "./alerts/escalation-chain"
 import * as IngestRuleEditor from "./settings/ingest-rule"
 import * as BillingAiCredits from "./settings/ai-credits"
+import * as RoleEditor from "./settings/role"
 import * as DashboardsList from "./dashboards/list"
 import * as DashboardTemplates from "./dashboards/templates"
 import * as DashboardView from "./dashboards/view"
@@ -189,6 +192,8 @@ export const pages = [
 	SecurityFinding.page,
 	AgentSessionsList.page,
 	AgentSessionTools.page,
+	AgentSessionEvals.page,
+	AgentSessionEvaluator.page,
 	McpServers.page,
 	AgentSessionTool.page,
 	AgentSession.page,
@@ -200,6 +205,7 @@ export const pages = [
 	Settings.page,
 	IngestRuleEditor.page,
 	BillingAiCredits.page,
+	RoleEditor.page,
 	McpPage.page,
 	SourcesList.page,
 	SourcesNew.page,

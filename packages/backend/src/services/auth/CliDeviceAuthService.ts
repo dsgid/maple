@@ -34,6 +34,8 @@ import { Env } from "@maple/backend/platform/Env"
 import { openSecret, sealSecret, secretKeyringFromEnv } from "@maple/backend/platform/SecretBox"
 import { cliDeviceTokenSlot } from "@maple/backend/platform/secret-slots"
 import { CliAuthRateLimit } from "@maple/backend/platform/bindings"
+import type * as Policy from "@maple/domain/policy"
+import { pinAuthority } from "./pinned-authority"
 
 const DEVICE_TTL_SECONDS = 15 * 60
 /**
@@ -81,6 +83,7 @@ type ApprovalIdentity = {
 	readonly orgId: OrgId
 	readonly userId: UserId
 	readonly roles: ReadonlyArray<RoleName>
+	readonly permissions: Policy.Grants
 	readonly userEmail: string | null
 }
 
@@ -219,7 +222,9 @@ export class CliDeviceAuthService extends Context.Service<
 			yield* purgeExpired(now)
 			const deviceCode = randomBytes(32).toString("base64url")
 			const userCode = makeUserCode()
-			const verificationUri = `${Str.replace(/\/+$/, "")(env.MAPLE_APP_BASE_URL)}/cli-login`
+			// The code lives only in this region's database; the page uses `region` to send a
+			// person whose dashboard is another region's to the right place.
+			const verificationUri = `${Str.replace(/\/+$/, "")(env.MAPLE_APP_BASE_URL)}/cli-login?region=${env.MAPLE_REGION}`
 			yield* dbExecute((db) =>
 				db.run(
 					PG.insertInto(CliDeviceAuthorizations).values({
@@ -236,7 +241,7 @@ export class CliDeviceAuthService extends Context.Service<
 				deviceCode,
 				userCode: displayed,
 				verificationUri,
-				verificationUriComplete: `${verificationUri}?user_code=${encodeURIComponent(displayed)}`,
+				verificationUriComplete: `${verificationUri}&user_code=${encodeURIComponent(displayed)}`,
 				expiresIn: DEVICE_TTL_SECONDS,
 				interval: POLL_INTERVAL_SECONDS,
 			})
@@ -269,13 +274,15 @@ export class CliDeviceAuthService extends Context.Service<
 				return yield* new CliDeviceConflictError({ message: "CLI login code was already used" })
 			}
 			const now = yield* Clock.currentTimeMillis
+			const pinned = pinAuthority(identity)
 			const updated = yield* dbExecute((db) =>
 				db.run(
 					PG.update(CliDeviceAuthorizations)
 						.set({
 							approvedOrgId: identity.orgId,
 							approvedUserId: identity.userId,
-							approvedRoles: [...identity.roles],
+							approvedRoles: pinned.roles,
+							approvedPermissions: pinned.permissions ?? null,
 							approvedUserEmail: identity.userEmail,
 							approvedAt: now,
 						})
@@ -430,6 +437,9 @@ export class CliDeviceAuthService extends Context.Service<
 								metadataJson: {
 									source: "maple_cli",
 									roles: [...approvedRoles],
+									...(row.approvedPermissions === null
+										? undefined
+										: { permissions: [...row.approvedPermissions] }),
 									deviceName: row.deviceName,
 								},
 								expiresAt: now + CLI_KEY_TTL_MS,
@@ -513,6 +523,7 @@ export class CliDeviceAuthService extends Context.Service<
 			const code = `${HANDOFF_CODE_PREFIX}${randomBytes(32).toString("base64url")}`
 			const expiresAt = now + ONBOARDING_HANDOFF_TTL_MS
 			const codeHash = hashLookupToken("cli-device/device-code", code, apiKeyHmacKey)
+			const pinned = pinAuthority(identity)
 			yield* dbExecute((db) =>
 				db.run(
 					PG.insertInto(CliDeviceAuthorizations).values({
@@ -522,7 +533,8 @@ export class CliDeviceAuthService extends Context.Service<
 						deviceName: HANDOFF_DEVICE_NAME,
 						approvedOrgId: identity.orgId,
 						approvedUserId: identity.userId,
-						approvedRoles: [...identity.roles],
+						approvedRoles: pinned.roles,
+						approvedPermissions: pinned.permissions ?? null,
 						approvedUserEmail: identity.userEmail,
 						approvedAt: now,
 						createdAt: now,
