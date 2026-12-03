@@ -14,6 +14,7 @@ import {
 	GithubAppClientSecret,
 	GithubAppPrivateKey,
 	GithubAppWebhookSecret,
+	GoogleAdsConversionsPassword,
 	LinearOAuthClientSecret,
 	PlanetScaleOAuthClientSecret,
 	PreviewSigninKey,
@@ -29,6 +30,7 @@ import { AlertsService } from "@maple/backend/services/alerts/AlertsService"
 import { AlertDestinationsService } from "@maple/backend/services/alerts/AlertDestinationsService"
 import { AlertReadModelsService } from "@maple/backend/services/alerts/AlertReadModelsService"
 import { AlertIncidentAckService } from "@maple/backend/services/alerts/AlertIncidentAckService"
+import { AlertIncidentResolver } from "@maple/backend/services/alerts/AlertIncidentResolver"
 import { AlertIncidentPagesService } from "@maple/backend/services/alerts/AlertIncidentPagesService"
 import { AlertRulesService } from "@maple/backend/services/alerts/AlertRulesService"
 import { EscalationChainsService } from "@maple/backend/services/alerts/EscalationChainsService"
@@ -63,6 +65,7 @@ import { WebAnalyticsDigestService } from "@maple/backend/services/digest/WebAna
 import { AiTriageService } from "@maple/backend/services/errors/AiTriageService"
 import { ErrorActorsService } from "@maple/backend/services/errors/ErrorActorsService"
 import { ErrorIssueReadModelsService } from "@maple/backend/services/errors/ErrorIssueReadModelsService"
+import { ErrorGroupingService } from "@maple/backend/services/errors/ErrorGroupingService"
 import { ErrorIssueMergeService } from "@maple/backend/services/errors/ErrorIssueMergeService"
 import { ErrorIssueWorkflowService } from "@maple/backend/services/errors/ErrorIssueWorkflowService"
 import { IssueFixVerificationService } from "@maple/backend/services/errors/IssueFixVerificationService"
@@ -96,6 +99,7 @@ import { MorphCostConnectionService } from "@maple/backend/services/cost/MorphCo
 import { GithubCostSourceService } from "@maple/backend/services/cost/GithubCostSourceService"
 import { OpenRouterCostConnectionService } from "@maple/backend/services/cost/OpenRouterCostConnectionService"
 import { CostBudgetsService } from "@maple/backend/services/cost/CostBudgetsService"
+import { CostServiceLinksService } from "@maple/backend/services/cost/CostServiceLinksService"
 import { PlanetScaleCostSourceService } from "@maple/backend/services/cost/PlanetScaleCostSourceService"
 import { VercelCostSourceService } from "@maple/backend/services/cost/VercelCostSourceService"
 import { GcpCostSourceService } from "@maple/backend/services/cost/GcpCostSourceService"
@@ -118,6 +122,8 @@ import { GithubConnectService } from "@maple/backend/services/integrations/vcs/v
 import { ApiKeysService } from "@maple/backend/services/org/ApiKeysService"
 import { DemoService } from "@maple/backend/services/org/DemoService"
 import { IngestAttributeMappingService } from "@maple/backend/services/org/IngestAttributeMappingService"
+import { SourceMapService } from "@maple/backend/services/sourcemaps/SourceMapService"
+import { StackSymbolicator } from "@maple/backend/services/sourcemaps/StackSymbolicator"
 import { IngestRuleService } from "@maple/backend/services/org/IngestRuleService"
 import { IngestRulePreviewService } from "@maple/backend/services/org/IngestRulePreviewService"
 import { OnboardingChecklistService } from "@maple/backend/services/org/OnboardingChecklistService"
@@ -133,6 +139,7 @@ import { OrganizationService } from "@maple/backend/services/org/OrganizationSer
 import { OrganizationFeatureFlagsService } from "@maple/backend/services/org/OrganizationFeatureFlagsService"
 import { LiveActivitiesService } from "@maple/backend/services/push/LiveActivitiesService"
 import { MobileDevicesService } from "@maple/backend/services/push/MobileDevicesService"
+import { MobilePushService } from "@maple/backend/services/push/MobilePushService"
 import { AgentFeedbackService } from "@maple/backend/services/feedback/AgentFeedbackService"
 import { SavedViewsService } from "@maple/backend/services/saved-views/SavedViewsService"
 import { SetupAuditService } from "@maple/backend/services/org/SetupAuditService"
@@ -140,6 +147,8 @@ import { SignalPresenceService } from "@maple/backend/services/org/SignalPresenc
 import { SessionReplayReadService } from "@maple/backend/services/session-replays/SessionReplayReadService"
 import { UsersReadService } from "@maple/backend/services/users/UsersReadService"
 import { McpReadService } from "@maple/backend/services/mcp/McpReadService"
+import { AiEvaluationReadService } from "@maple/backend/services/ai-evaluations/AiEvaluationReadService"
+import { SessionCheckScoresService } from "@maple/backend/services/ai-evaluations/SessionCheckScoresService"
 import { AiSessionReadService } from "@maple/backend/services/ai-sessions/AiSessionReadService"
 import { ProductEventsService } from "@maple/backend/services/product-events/ProductEventsService"
 
@@ -149,6 +158,7 @@ import { CloudSecurityReadService } from "@maple/backend/services/cloud-security
 import { SecurityAuditAccess } from "@maple/backend/services/security-audit/SecurityAuditAccess"
 import { CloudSecurityEventsService } from "@maple/backend/services/cloud-security/CloudSecurityEventsService"
 import { AwsEventsRateLimiter } from "@maple/backend/services/cloud-security/AwsEventsRateLimiter"
+import { GcpSecurityEventsService } from "@maple/backend/services/cloud-security/GcpSecurityEventsService"
 import { AuditDetectionsService } from "@maple/backend/services/audit-trail/AuditDetectionsService"
 import { IntegrationInventoryService } from "@maple/backend/services/integrations/IntegrationInventoryService"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
@@ -170,6 +180,7 @@ const ApiSecretsLive = Layer.mergeAll(
 	GithubAppClientSecret.layer,
 	GithubAppPrivateKey.layer,
 	GithubAppWebhookSecret.layer,
+	GoogleAdsConversionsPassword.layer,
 	LinearOAuthClientSecret.layer,
 	PlanetScaleOAuthClientSecret.layer,
 	PreviewSigninKey.layer,
@@ -219,6 +230,7 @@ export const HttpServicesLive = Layer.mergeAll(
 	AgentFeedbackService.layer,
 	SavedViewsService.layer,
 	LiveActivitiesService.layer,
+	MobilePushService.layer,
 	PlanetScaleWebhookQueue.layer,
 	CancellationReviewQueue.layer,
 	ScrapeTargetsService.layer,
@@ -236,6 +248,8 @@ export const HttpServicesLive = Layer.mergeAll(
 	PlanetScaleService.layer,
 	PlanetScaleWebhookService.layer,
 	IngestAttributeMappingService.layer,
+	// Needs the `SourceMapBucket` port, which only the deployed Worker binds.
+	SourceMapService.layer,
 	IngestRuleService.layer,
 	IngestRulePreviewService.layer,
 	AutumnClient.layer,
@@ -270,6 +284,7 @@ export const HttpServicesLive = Layer.mergeAll(
 	VercelCostSourceService.layer,
 	GcpCostSourceService.layer,
 	CostBudgetsService.layer,
+	CostServiceLinksService.layer,
 	ServiceMapWorldService.layer,
 	AuditLogService.layer,
 	AuditTrailService.layer,
@@ -277,6 +292,7 @@ export const HttpServicesLive = Layer.mergeAll(
 	SecurityAuditAccess.layer,
 	CloudSecurityEventsService.layer,
 	AwsEventsRateLimiter.layer,
+	GcpSecurityEventsService.layer,
 	AuditDetectionsService.layer,
 	IntegrationInventoryService.layer,
 	WarehouseQueryService.layer,
@@ -290,6 +306,7 @@ export const HttpServicesLive = Layer.mergeAll(
 	AlertDestinationsService.layer,
 	AlertReadModelsService.layer,
 	AlertIncidentAckService.layer,
+	AlertIncidentResolver.layer,
 	AlertIncidentPagesService.layer,
 	AlertRulesService.layer,
 	AlertSilencesService.layer,
@@ -303,8 +320,11 @@ export const HttpServicesLive = Layer.mergeAll(
 	ErrorActorsService.layer,
 	ErrorIssueWorkflowService.layer,
 	ErrorIssueMergeService.layer,
+	// "Why grouped" shows the frames the key was computed from, source-mapped like the tick's.
+	ErrorGroupingService.layer.pipe(Layer.provide(StackSymbolicator.layer)),
 	ErrorPolicyService.layer,
-	ErrorIssueReadModelsService.layer,
+	// Symbolicates the detail's latest stack through the org's source maps (needs `SourceMapReadBucket`).
+	ErrorIssueReadModelsService.layer.pipe(Layer.provide(StackSymbolicator.layer)),
 	ErrorsService.layer,
 	// The investigation gate's classifier, for the alert path that opens
 	// incidents from a request. Read optionally by `maybeEnqueueTriage`.
@@ -316,7 +336,9 @@ export const HttpServicesLive = Layer.mergeAll(
 	SessionReplayReadService.layer,
 	UsersReadService.layer,
 	McpReadService.layer,
-	AiSessionReadService.layer,
+	AiSessionReadService.layer.pipe(Layer.provide(OrganizationFeatureFlagsService.layer)),
+	AiEvaluationReadService.layer.pipe(Layer.provide(OrganizationFeatureFlagsService.layer)),
+	SessionCheckScoresService.layer.pipe(Layer.provide(OrganizationFeatureFlagsService.layer)),
 	DigestService.layer,
 	WebAnalyticsDigestService.layer,
 	DemoService.layer,

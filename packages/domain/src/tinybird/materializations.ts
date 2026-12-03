@@ -4,6 +4,8 @@ import {
 	chPattern,
 	chRedactChain,
 	CUSTOM_FINGERPRINT_ATTRIBUTE,
+	CUSTOM_FINGERPRINT_DEFAULT_PATTERN,
+	CUSTOM_FINGERPRINT_EXTENSION_REDACTIONS,
 	CUSTOM_FINGERPRINT_MAX_CHARS,
 	CUSTOM_FINGERPRINT_REDACTIONS,
 	EFFECT_SPAN_FRAME_MARKER,
@@ -55,6 +57,7 @@ import {
 	errorEventsByTime,
 	errorFingerprintsMinutely,
 	errorFingerprintLineage,
+	aiEvaluations,
 	aiTraceIndex,
 	aiCrawlerRequests,
 	scannerRequests,
@@ -101,6 +104,8 @@ import {
 	PRODUCT_EVENTS_TRACE_PROJECTION_SQL,
 } from "./product-event-attributes"
 import { DEPLOYMENT_ENV_SQL, MESSAGING_DESTINATION_SQL } from "./semconv-renames"
+import { evaluationColumnsSql } from "./gen-ai-evaluation-sql"
+import { GEN_AI_EVALUATION_EVENT } from "../gen-ai-evaluation"
 import {
 	HTTP_SERVER_SPAN_SQL,
 	HTTP_STATUS_CODE_SQL,
@@ -949,8 +954,11 @@ export const serviceExternalEdgesHourlyMv = defineMaterializedView("service_exte
  */
 export const servicePlatformsHourlyMv = defineMaterializedView("service_platforms_hourly_mv", {
 	description:
-		"Pre-aggregates per-service hosting-platform resource attributes (k8s.*, cloud.*, faas.*) into hourly buckets for the service map's runtime-icon resolver.",
+		"Pre-aggregates per-service hosting-platform resource attributes (k8s.*, cloud.*, faas.*), instrumentation scopes, SDK self-report and span-kind counts into hourly buckets for the service map's platform and service-identity resolvers.",
 	datasource: servicePlatformsHourly,
+	// Migration 0074 adds the service-identity columns. A rebuild would replay `traces` (30 days)
+	// into this 365-day target and drop the rest; `alter` adds them in place.
+	deploymentMethod: "alter",
 	nodes: [
 		node({
 			name: "service_platforms_hourly_mv_node",
@@ -971,7 +979,16 @@ export const servicePlatformsHourlyMv = defineMaterializedView("service_platform
           max(ResourceAttributes['faas.name']) AS FaasName,
           max(ResourceAttributes['maple.sdk.type']) AS MapleSdkType,
           max(ResourceAttributes['process.runtime.name']) AS ProcessRuntimeName,
-          count() AS SpanCount
+          count() AS SpanCount,
+          -- Scope names are code-defined, not data; 32 per insert bounds a pathological one (the read caps again).
+          groupUniqArray(32)(ScopeName) AS ScopeNames,
+          max(ResourceAttributes['telemetry.sdk.name']) AS TelemetrySdkName,
+          max(ResourceAttributes['telemetry.sdk.language']) AS TelemetrySdkLanguage,
+          max(ResourceAttributes['os.name']) AS OsName,
+          count() AS ClassifiedSpanCount,
+          countIf(SpanKind = 'Server') AS ServerSpanCount,
+          countIf(SpanKind = 'Consumer') AS ConsumerSpanCount,
+          countIf(ParentSpanId = '') AS RootSpanCount
         FROM traces
         WHERE ServiceName != ''
         GROUP BY OrgId, Hour, ServiceName, DeploymentEnv
@@ -1117,6 +1134,9 @@ const errorEventsWithSql = `
 			)},
             1, ${CUSTOM_FINGERPRINT_MAX_CHARS}
           ) AS _customFp,
+          -- A user key holding the default placeholder keeps the default grouping and adds the rest.
+          match(_customFp, ${chPattern(CUSTOM_FINGERPRINT_DEFAULT_PATTERN)}) AS _customExtends,
+          ${chRedactChain("_customFp", CUSTOM_FINGERPRINT_EXTENSION_REDACTIONS)} AS _customExtension,
           -- JSON detection for the message signature below.
           isValidJSON(_msgText) AS _isJson,
           _isJson AND JSONType(_msgText) = 'Object' AS _isJsonObj,
@@ -1170,15 +1190,19 @@ const errorEventsWithSql = `
           if(length(_topFrames) > 0, _topFrames[1], '') AS _topFrame,
           arrayStringConcat(_topFrames, '\\n') AS _fpFrames,
           arrayStringConcat(_prevTopFrames, '\\n') AS _prevFpFrames,
-          if(
-            _customFp != '',
+          multiIf(
+            _customExtends AND _customExtension != '',
+            cityHash64(OrgId, ServiceName, _exType, _fpFrames, _msgSig, ${chPattern(FINGERPRINT_HASH_SALT)}, ${chPattern(CUSTOM_FINGERPRINT_ATTRIBUTE)}, _customExtension),
+            _customFp != '' AND NOT _customExtends,
             cityHash64(OrgId, ServiceName, ${chPattern(CUSTOM_FINGERPRINT_ATTRIBUTE)}, _customFp),
             cityHash64(OrgId, ServiceName, _exType, _fpFrames, _msgSig, ${chPattern(FINGERPRINT_HASH_SALT)})
           ) AS _hash,
           -- A span-keyed error leaves a bucket that held every span: no previous hash.
-          if(
-            _customFp != '' OR _spanKeyed,
+          multiIf(
+            (_customFp != '' AND NOT _customExtends) OR _spanKeyed,
             _hash,
+            _customExtends AND _customExtension != '',
+            cityHash64(OrgId, ServiceName, _exType, _prevFpFrames, _prevMsgSig, ${chPattern(PREVIOUS_FINGERPRINT_HASH_SALT)}, ${chPattern(CUSTOM_FINGERPRINT_ATTRIBUTE)}, _customExtension),
             cityHash64(OrgId, ServiceName, _exType, _prevFpFrames, _prevMsgSig, ${chPattern(PREVIOUS_FINGERPRINT_HASH_SALT)})
           ) AS _prevHash,
           -- Display-only, best-effort human label (decoupled from the fingerprint:
@@ -1474,6 +1498,71 @@ export const aiTraceIndexMv = defineMaterializedView("ai_trace_index_mv", {
           ${GENAI_ERROR_FINGERPRINT_SQL} AS ErrorFingerprint
         FROM traces
         WHERE SpanAttributes['${MAPLE_AI_VENDOR_ID_ATTR}'] != ''
+      `,
+		}),
+	],
+})
+
+/**
+ * Populates `ai_evaluations` from OTLP log records named `gen_ai.evaluation.result`, the OTel
+ * spec's encoding of an evaluation. The ingest gateway copies the record's `event_name` into
+ * `LogAttributes['event.name']`; an emitter that sets the attribute itself lands here too. The
+ * record's span context is the evaluated span (the spec parents the event to it).
+ *
+ * Read by `ch/queries/ai-evaluations.ts` in the query engine: the evaluator summary, series, breakdown
+ * and score lists behind `/internal/ai-evaluations`, the Evals pages and the evaluation MCP tools.
+ * Raw logs cannot serve them: every read would scan 30 days of logs for one event name.
+ */
+export const aiEvaluationsMv = defineMaterializedView("ai_evaluations_mv", {
+	description:
+		"Populates ai_evaluations with OTLP log records named gen_ai.evaluation.result, one row per score, keyed to the span the record's context names.",
+	datasource: aiEvaluations,
+	nodes: [
+		node({
+			name: "ai_evaluations_mv_node",
+			sql: `
+        SELECT
+          OrgId,
+          Timestamp,${evaluationColumnsSql({ attrs: "LogAttributes", traceId: "TraceId", spanId: "SpanId", source: "otel" })},
+          ServiceName,
+          ${DEPLOYMENT_ENV_SQL} AS DeploymentEnv
+        FROM logs
+        WHERE LogAttributes['event.name'] = '${GEN_AI_EVALUATION_EVENT}'
+      `,
+		}),
+	],
+})
+
+/**
+ * Populates `ai_evaluations` from span events named `gen_ai.evaluation.result`: the encoding SDKs
+ * used before events moved to the Logs API (OTEP 4430), and what OpenLIT still emits. The span
+ * carrying the event is the evaluated span unless the event names a target. The row takes the carrying
+ * span's time and service, not the event's, so a scoped delete removes the scores with the span that
+ * sent them; a score is the evaluator's telemetry, like a log that names a trace.
+ *
+ * Read by the same evaluation queries as `ai_evaluations_mv`, so scores from either encoding meet in
+ * one table.
+ */
+export const aiEvaluationsSpanEventsMv = defineMaterializedView("ai_evaluations_span_events_mv", {
+	description:
+		"Populates ai_evaluations with span events named gen_ai.evaluation.result, one row per score at the event's own time, keyed to the span carrying the event.",
+	datasource: aiEvaluations,
+	nodes: [
+		node({
+			name: "ai_evaluations_span_events_mv_node",
+			sql: `
+        SELECT
+          OrgId,
+          EventTimestamp AS Timestamp,${evaluationColumnsSql({ attrs: "EventAttributes", traceId: "TraceId", spanId: "SpanId", source: "otel" })},
+          ServiceName,
+          ${DEPLOYMENT_ENV_SQL} AS DeploymentEnv
+        FROM traces
+        ARRAY JOIN
+          EventsName AS EventName,
+          EventsAttributes AS EventAttributes,
+          EventsTimestamp AS EventTimestamp
+        WHERE has(EventsName, '${GEN_AI_EVALUATION_EVENT}')
+          AND EventName = '${GEN_AI_EVALUATION_EVENT}'
       `,
 		}),
 	],

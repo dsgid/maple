@@ -20,7 +20,7 @@ import { describeWithChdb } from "./libchdb-test-support"
 import { run } from "./funnel-scenarios-support"
 
 const ORG = "org_props"
-const decode = decodeJsonEachRow(CH.personPropertyRowSchema)
+const decodeStates = decodeJsonEachRow(CH.personPropertyStateRowSchema)
 
 // Every literal below is plain text without quotes or backslashes.
 const quote = (value: string) => `'${value}'`
@@ -71,13 +71,18 @@ const insertSession = (
 		`INSERT INTO session_replays (OrgId, SessionId, StartTime, EndTime, Status, UserId, Version, VisitorId, GroupId, UserEmail, UserName, GroupName, UserTraits) VALUES (${quote(ORG)}, ${quote(session.id)}, ${quote(at(session.minute))}, ${session.endMinute === undefined ? "NULL" : quote(at(session.endMinute))}, 'ended', ${quote(session.userId)}, ${session.version}, 'v-${session.id}', ${quote(session.groupId ?? "")}, ${quote(session.email ?? "")}, ${quote(session.name ?? "")}, ${quote(session.groupName ?? "")}, ${mapLiteral(session.traits)})`,
 	)
 
+// The keys that hold a value: a key an unset cleared is left out.
 const props = (db: Chdb, kind: CH.PersonPropertyKind, ids: ReadonlyArray<string>) =>
 	Arr.map(
-		decode(
-			run(
-				db,
-				CH.compileUnsafe(CH.personPropertiesQuery({ kind, ids }), { orgId: OrgId.make(ORG) }).sql,
+		Arr.filter(
+			decodeStates(
+				run(
+					db,
+					CH.compileUnsafe(CH.personPropertyStatesQuery({ kind, ids }), { orgId: OrgId.make(ORG) })
+						.sql,
+				),
 			),
+			(row) => row.cleared === 0,
 		),
 		(row) => `${row.id} ${row.key}=${row.value}`,
 	)
@@ -307,6 +312,7 @@ describeWithChdb("person properties", () => {
 // before signing in, and the $identify that set a's plan also linked the device.
 const Q_ORG = "org_props_reads"
 const WINDOW = { orgId: OrgId.make(Q_ORG), startTime: "2026-11-20 00:00:00", endTime: "2026-11-21 00:00:00" }
+const decodeUserIds = decodeJsonEachRow(Schema.Struct({ userId: Schema.String }))
 const decodeNamed = decodeJsonEachRow(Schema.Struct({ name: Schema.String, value: CH.CHNumber }))
 const decodeSteps = decodeJsonEachRow(CH.productEventsFunnelRowSchema)
 const decodeGroups = decodeJsonEachRow(CH.productEventsFunnelBreakdownRowSchema)
@@ -335,6 +341,11 @@ describeWithChdb("reads by person and group property", () => {
 		})
 		insert({ minute: 0, userId: "b", attributes: { "$set.plan": "free" } })
 		insert({ minute: 0, userId: "c", attributes: { "$set.plan": "pro" } })
+		// a: a blank note and 5 seats; b: a note set then unset; c: seats as text.
+		insert({ minute: 0, userId: "a", attributes: { "$set.note": "", "$set.seats": "5" } })
+		insert({ minute: 0, userId: "b", attributes: { "$set.note": "renewal" } })
+		insert({ minute: 4, userId: "b", attributes: { "$unset.note": "" } })
+		insert({ minute: 0, userId: "c", attributes: { "$set.seats": "unlimited" } })
 		insert({ minute: 0, groupId: "acme", attributes: { "$group_set.tier": "gold" } })
 		insert({ minute: 0, groupId: "globex", attributes: { "$group_set.tier": "silver" } })
 		for (const [user, group] of [
@@ -572,5 +583,70 @@ describeWithChdb("reads by person and group property", () => {
 			),
 		)
 		expect(Arr.map(rows, (row) => row.key)).toEqual(["c"])
+	})
+
+	const directory = (filter: CH.UsersListFilter, bound?: CH.UsersListBound) => {
+		const scope: CH.UsersScope = { namespaces: [], services: [], serviceNamespaces: [], mcpServices: [] }
+		const rows = decodeUserIds(
+			run(db, CH.compileUnsafe(CH.usersListQuery(scope, filter, 10, bound), WINDOW).sql),
+		)
+		return Arr.sort(
+			Arr.map(rows, (row) => row.userId),
+			Str.Order,
+		)
+	}
+
+	test("the users directory keeps the users whose property matches", () => {
+		expect(directory({ userProperties: [{ key: "plan", mode: "equals", value: "pro" }] })).toEqual([
+			"a",
+			"c",
+		])
+		// Pushed down to the candidate rows, the page reads the same users.
+		expect(
+			directory(
+				{ userProperties: [{ key: "plan", mode: "equals", value: "pro" }] },
+				{ matching: true },
+			),
+		).toEqual(["a", "c"])
+	})
+
+	test("a negated directory filter keeps the users without the value, those with none included", () => {
+		expect(
+			directory({ userProperties: [{ key: "plan", mode: "equals", value: "pro", negated: true }] }),
+		).toEqual(["b", "d"])
+	})
+
+	test("directory property filters all hold, and combine with the search", () => {
+		expect(
+			directory({
+				userProperties: [
+					{ key: "plan", mode: "exists" },
+					{ key: "plan", mode: "equals", value: "free", negated: true },
+				],
+				search: "c",
+			}),
+		).toEqual(["c"])
+	})
+
+	test("a blank directory filter matches a blank value, not a cleared one", () => {
+		expect(directory({ userProperties: [{ key: "note", mode: "equals", value: "" }] })).toEqual(["a"])
+	})
+
+	test("a numeric directory filter skips a text value", () => {
+		expect(directory({ userProperties: [{ key: "seats", mode: "lt", value: "10" }] })).toEqual(["a"])
+	})
+
+	test("the profile's property states keep a cleared key, with when it was written", () => {
+		const rows = decodeStates(
+			run(db, CH.compileUnsafe(CH.personPropertyStatesQuery({ kind: "user", ids: ["b"] }), WINDOW).sql),
+		)
+		expect(Arr.map(rows, (row) => `${row.key}=${row.value} cleared=${row.cleared}`)).toEqual([
+			"note= cleared=1",
+			"plan=free cleared=0",
+		])
+		const note = Arr.findFirst(rows, (row) => row.key === "note")
+		expect(Option.map(note, (row) => row.writtenAtMs)).toEqual(
+			Option.some(Date.parse("2026-11-20T10:04:00Z")),
+		)
 	})
 })

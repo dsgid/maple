@@ -319,17 +319,21 @@ function histogramSampleSelect(
 		readonly buckets: HistogramBuckets
 	},
 ) {
-	// One partition per emitting series, fingerprinted like the counter query, plus the
-	// instrumentation scope: two libraries, or two versions of one, can record the same
-	// metric with the same labels.
+	// One partition per emitting series, plus the instrumentation scope: two libraries, or
+	// two versions of one, can record the same metric with the same labels. One UInt64 key
+	// sorts far faster than six columns (about 35% off the whole query on prd data).
 	const onePrecedingFrame = CH.windowSpec({
 		partitionBy: [
-			$.ServiceName,
-			$.MetricName,
-			$.ScopeName,
-			$.ScopeVersion,
-			CH.cityHash64(CH.mapKeys($.Attributes), CH.mapValues($.Attributes)),
-			CH.cityHash64(CH.mapKeys($.ResourceAttributes), CH.mapValues($.ResourceAttributes)),
+			CH.cityHash64(
+				$.ServiceName,
+				$.MetricName,
+				$.ScopeName,
+				$.ScopeVersion,
+				CH.mapKeys($.Attributes),
+				CH.mapValues($.Attributes),
+				CH.mapKeys($.ResourceAttributes),
+				CH.mapValues($.ResourceAttributes),
+			),
 		],
 		orderBy: [[$.TimeUnix, "asc"]],
 		frame: CH.rowsBetween(CH.preceding(1), CH.currentRow),
@@ -1165,17 +1169,12 @@ function metricsTimeseriesRateFromSpanMetricsCallsHourly(
 		param.int("bucketSeconds"),
 	)
 	const previousBucket = CH.intervalSub(bucket, param.int("bucketSeconds"))
-	const endBucket = CH.toStartOfInterval(
-		CH.toDateTime(utcSecondsParam("endTime")),
-		param.int("bucketSeconds"),
-	)
-	// The same bounds for the CTE columns below, which decode as `DateTime.Utc`.
+	// Only hours that end by endTime: an hour's value is its last sample, which can lie past a
+	// mid-hour endTime. The read and the divisor below both stop here.
+	const rangeEnd = CH.toStartOfHour(CH.toDateTime(utcSecondsParam("endTime")))
+	// The same start bound for the CTE columns below, which decode as `DateTime.Utc`.
 	const bucketUtc = CH.toStartOfInterval(
 		CH.toDateTime(utcSecondsParam("startTime")),
-		param.int("bucketSeconds"),
-	)
-	const endBucketUtc = CH.toStartOfInterval(
-		CH.toDateTime(utcSecondsParam("endTime")),
 		param.int("bucketSeconds"),
 	)
 
@@ -1188,13 +1187,14 @@ function metricsTimeseriesRateFromSpanMetricsCallsHourly(
 			AttrFingerprint: $.AttrFingerprint,
 			ResourceFingerprint: $.ResourceFingerprint,
 			StartTimeUnix: $.StartTimeUnix,
-			Value: CH.argMaxMerge($.LastValue),
+			// The merged state is a Float64 (`argMax, Float64`); the column type does not say so.
+			Value: CH.rawExpr("argMaxMerge(span_metrics_calls_hourly.LastValue)", T.float64),
 		}))
 		.where(($) => [
 			$.OrgId.eq(orgIdParam),
 			$.MetricName.eq(param.string("metricName")),
 			$.Hour.gte(previousBucket),
-			$.Hour.lte(endBucket),
+			$.Hour.lt(rangeEnd),
 			CH.when(opts.serviceName, (v: string) => $.ServiceName.eq(v)),
 			CH.when(spanKindEqualsValue(opts.attributeFilters), (v: string) => $.SpanKind.eq(v)),
 		])
@@ -1208,44 +1208,32 @@ function metricsTimeseriesRateFromSpanMetricsCallsHourly(
 			"StartTimeUnix",
 		)
 
-	const hourlyValues = table("hourly_values", {
-		external: true,
-		columns: {
-			Hour: T.dateTime,
-			ServiceName: T.string,
-			MetricName: T.string,
-			SpanKind: T.string,
-			AttrFingerprint: T.uint64,
-			ResourceFingerprint: T.uint64,
-			StartTimeUnix: T.dateTime64,
-			Value: T.float64,
-		},
-	})
-
-	const deltasQuery = from(hourlyValues)
-		.select(($) => {
-			const onePrecedingFrame = CH.windowSpec({
-				partitionBy: [
-					$.ServiceName,
-					$.MetricName,
-					$.SpanKind,
-					$.AttrFingerprint,
-					$.ResourceFingerprint,
-					$.StartTimeUnix,
-				],
-				orderBy: [[$.Hour, "asc"]],
-				frame: CH.rowsBetween(CH.preceding(1), CH.currentRow),
-			})
-
-			return {
-				Hour: $.Hour,
-				ServiceName: $.ServiceName,
-				SpanKind: $.SpanKind,
-				series: CH.cityHash64($.ServiceName, $.SpanKind, $.AttrFingerprint, $.ResourceFingerprint),
-				delta: $.Value.sub(CH.over(CH.lagInFrame($.Value, 1, $.Value), onePrecedingFrame)),
-			}
+	// A subquery, not a CTE: a row-filtered warehouse token cannot resolve a CTE read
+	// from another CTE ("Unable to resolve resources in query").
+	const deltasQuery = fromQuery(hourlyQuery, "hourly_values").select(($) => {
+		const onePrecedingFrame = CH.windowSpec({
+			partitionBy: [
+				$.ServiceName,
+				$.MetricName,
+				$.SpanKind,
+				$.AttrFingerprint,
+				$.ResourceFingerprint,
+				$.StartTimeUnix,
+			],
+			orderBy: [[$.Hour, "asc"]],
+			frame: CH.rowsBetween(CH.preceding(1), CH.currentRow),
 		})
-		.where(($) => [$.Hour.gte(bucketUtc)])
+
+		return {
+			Hour: $.Hour,
+			ServiceName: $.ServiceName,
+			SpanKind: $.SpanKind,
+			series: CH.cityHash64($.ServiceName, $.SpanKind, $.AttrFingerprint, $.ResourceFingerprint),
+			delta: $.Value.sub(CH.over(CH.lagInFrame($.Value, 1, $.Value), onePrecedingFrame)),
+		}
+	})
+	// No Hour filter here: WHERE runs before the window, and the previous bucket's
+	// rows must reach `lagInFrame`. The outer query drops them.
 
 	const deltas = table("with_deltas", {
 		external: true,
@@ -1259,10 +1247,8 @@ function metricsTimeseriesRateFromSpanMetricsCallsHourly(
 	})
 
 	const q = from(deltas)
-		// Passed as queries, not compiled SQL: `compile` then derives each CTE's
-		// scope (and `with_deltas` inherits `hourly_values`'s, which is what
-		// confines the outer query) instead of taking a caller's word for it.
-		.withCTE("hourly_values", hourlyQuery)
+		// Passed as a query, not compiled SQL: `compile` then derives the CTE's scope
+		// (which confines the outer query) instead of taking a caller's word for it.
 		.withCTE("with_deltas", deltasQuery)
 		.select(($) => {
 			const parts: CH.Expr<string>[] = []
@@ -1280,18 +1266,25 @@ function metricsTimeseriesRateFromSpanMetricsCallsHourly(
 								" \u00b7 ",
 							)
 			const increase = CH.sumIf($.delta, $.delta.gte(0))
+			const bucketStart = CH.toStartOfInterval($.Hour, param.int("bucketSeconds"))
+			// Whole hours are read from the bucket start up to the last whole hour before
+			// endTime, so the last bucket covers only that: divide by it, not the full width.
+			const coveredSeconds = CH.least_(
+				CH.toUnixTimestamp(bucketStart).add(param.int("bucketSeconds")),
+				CH.toUnixTimestamp(rangeEnd),
+			).sub(CH.toUnixTimestamp(bucketStart))
 			return {
-				bucket: CH.toStartOfInterval($.Hour, param.int("bucketSeconds")),
+				bucket: bucketStart,
 				groupName,
 				value:
 					(opts.metric ?? "rate") === "rate"
-						? finiteOrZero(increase.div(param.int("bucketSeconds")))
+						? finiteOrZero(increase.div(CH.min_(coveredSeconds)))
 						: increase,
 				dataPointCount: CH.count(),
 				seriesCount: CH.uniqExact($.series),
 			}
 		})
-		.where(($) => [$.Hour.gte(bucketUtc), $.Hour.lte(endBucketUtc)])
+		.where(($) => [$.Hour.gte(bucketUtc), $.Hour.lt(rangeEnd)])
 
 	const inner = q.groupBy("bucket", "groupName").orderBy(["bucket", "asc"])
 

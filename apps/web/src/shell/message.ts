@@ -115,6 +115,9 @@ export const Message = defineMessageUnion({
 	FailedOpenCustomerPortal: { message: Schema.String },
 	ClickedDismissQuotaBanner: {},
 	CompletedDismissQuotaBanner: {},
+	/** The sidebar's iPhone app card, closed by the signed-in user. */
+	ClickedDismissIosPrompt: { userId: Schema.String },
+	CompletedSaveIosPromptDismissed: {},
 	/** The sidebar's Search row. */
 	ClickedSearch: {},
 	/** Mod+K, anywhere: opens the palette (a no-op while it is open). */
@@ -124,6 +127,9 @@ export const Message = defineMessageUnion({
 	PressedThemeKey: {},
 	PressedFocusSearchKey: {},
 	CompletedFocusShortcutSearch: {},
+	/** Mod+S while the page shows a save bar. */
+	PressedSaveShortcut: {},
+	CompletedSaveShortcut: {},
 	GotPaletteMessage: { message: Palette.Message },
 	GotShortcutsDialogMessage: { message: Dialog.Message },
 	MeasuredShortcutsPanel: {},

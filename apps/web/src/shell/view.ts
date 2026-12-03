@@ -16,6 +16,7 @@ import * as Tooltip from "@maple/views/ui/tooltip"
 import { typography } from "@maple/views/ui/typography"
 import { placementOf, popupIdOf, triggerIdOf } from "./menus"
 import { billingBanners } from "./billing-banners"
+import { getNoCardTrial } from "../page/kit/billing/plan-gating"
 import * as SupportChannelView from "./support-channel-view"
 import { Message } from "./message"
 import { type Model, type ShellClerk, shellAudience } from "./model"
@@ -68,7 +69,7 @@ const railTipTitles = (model: Model, clerk: ShellClerk | null): ReadonlyArray<st
 		"Search",
 		...Arr.flatMap(shellNavGroups(clerk), (group) => Arr.map(group.items, (item) => item.title)),
 		...(isPillShown(onCall) ? [onCallDetail(onCall)] : []),
-		...(shellAudience(clerk) === "analyst" ? [] : ["Sources", "Settings"]),
+		...(shellAudience(clerk) === "operator" ? ["Sources", "Settings"] : []),
 	]
 }
 
@@ -149,15 +150,9 @@ const appUpdatePill = (h: HtmlBuilder<Message>): Html =>
 		},
 		[
 			typography(h, { size: "sm", tone: "soft" }, ["Maple was updated"]),
-			button(
-				h,
-				{
-					size: "xs",
-					className: "rounded-full before:rounded-full",
-					attributes: [h.OnClick(Message.ClickedReload())],
-				},
-				["Reload"],
-			),
+			button(h, { shape: "pill", size: "xs", attributes: [h.OnClick(Message.ClickedReload())] }, [
+				"Reload",
+			]),
 		],
 	)
 
@@ -196,8 +191,11 @@ export const frameView = Submodel.defineView<Model, Message, FrameInputs>((model
 						inputs.topbarActions(),
 						railTriggers,
 						!hidesTopbarConnect(inputs.currentPath) &&
-							shellAudience(inputs.clerk ?? null) !== "analyst",
+							shellAudience(inputs.clerk ?? null) === "operator",
 						inputs.sourceLink ?? null,
+						inputs.clerk === undefined || inputs.clerk === null
+							? null
+							: getNoCardTrial(inputs.clerk.customer, inputs.clerk.customerReadAtMs),
 					),
 					...(inputs.clerk === undefined || inputs.clerk === null
 						? []
@@ -205,6 +203,7 @@ export const frameView = Submodel.defineView<Model, Message, FrameInputs>((model
 								h,
 								Option.fromNullishOr(inputs.clerk.customer),
 								model.isQuotaApproachingDismissed,
+								inputs.clerk.customerReadAtMs,
 							)),
 					page.body,
 				]),

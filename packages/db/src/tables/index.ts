@@ -28,11 +28,14 @@ import { CloudflareZoneSettings } from "./cloudflare-zone-settings"
 import { DashboardShares } from "./dashboard-shares"
 import { Dashboards, DashboardVersions } from "./dashboards"
 import { DeviceCredentials, DeviceProofReplays } from "./device-credentials"
+import { AiEvaluationRuns } from "./ai-evaluation-runs"
 import { DigestSubscriptions } from "./digest"
 import {
 	Actors,
 	ErrorIssues,
 	ErrorFingerprintCandidates,
+	ErrorGroupingKeys,
+	ErrorGroupingConfigs,
 	ErrorIssueFingerprints,
 	ErrorIssueEvents,
 	ErrorIssueStates,
@@ -49,6 +52,7 @@ import { OnCallOverrides, OnCallSchedules } from "./oncall-schedules"
 import { AwsConnections } from "./aws-connections"
 import { CloudSecurityFindings, CloudSecurityServiceStates } from "./cloud-security"
 import { CostSources } from "./cost-sources"
+import { CostServiceLinks } from "./cost-service-links"
 import { GcpConnectors } from "./gcp-connectors"
 import { GcpCostExports } from "./gcp-cost-exports"
 import { GcpResources } from "./gcp-resources"
@@ -66,6 +70,7 @@ import { OrgIngestAttributeMappings } from "./org-ingest-attribute-mappings"
 import { OrgIngestRules, OrgIngestRuleSettings, OrgIngestRuleStats } from "./org-ingest-rules"
 import { OrgIngestKeys } from "./org-ingest-keys"
 import { OrgIngestSamplingPolicies } from "./org-ingest-sampling-policies"
+import { OrgRetentionPolicies } from "./org-retention-policies"
 import { Sources } from "./sources"
 import { ExternalDataSources, ExternalDataSourceCatalogEntries } from "./external-data-sources"
 import { OrgRecommendationIssues } from "./org-recommendation-issues"
@@ -77,7 +82,7 @@ import {
 	PlanetscaleIssueReceipts,
 } from "./planetscale-inventory"
 import { CostConnections } from "./cost-connections"
-import { MorphSpendReadings } from "./morph-spend-readings"
+import { AdClickErasures, AdConversions } from "./ad-conversions"
 import { CookielessSalts, CookielessVisits } from "./cookieless-visitors"
 import { FeatureRequests } from "./feature-requests"
 import { DevicePolicyFindings, DeviceVulnerabilityFindings } from "./device-findings"
@@ -91,6 +96,7 @@ import { SavedViews } from "./saved-views"
 import { ScrapeTargets, ScrapeTargetChecks } from "./scrape-targets"
 import { SearchConsoleSites } from "./search-console-sites"
 import { ServiceMapWorldEntities } from "./service-map-world"
+import { SourceMapFiles } from "./source-maps"
 import {
 	SecurityAuditEvents,
 	SecurityAuditFindings,
@@ -151,6 +157,7 @@ export * from "./dashboard-shares"
 export * from "./dashboards"
 export * from "./device-credentials"
 export * from "./digest"
+export * from "./ai-evaluation-runs"
 export * from "./errors"
 export * from "./external-data-sources"
 export * from "./escalations"
@@ -158,7 +165,8 @@ export * from "./escalation-chains"
 export * from "./oncall-schedules"
 export * from "./aws-connections"
 export * from "./cost-sources"
-export * from "./morph-spend-readings"
+export * from "./cost-service-links"
+export * from "./ad-conversions"
 export * from "./cookieless-visitors"
 export * from "./gcp-connectors"
 export * from "./gcp-cost-exports"
@@ -177,6 +185,7 @@ export * from "./org-ingest-attribute-mappings"
 export * from "./org-ingest-rules"
 export * from "./org-ingest-keys"
 export * from "./org-ingest-sampling-policies"
+export * from "./org-retention-policies"
 export * from "./org-recommendation-issues"
 export * from "./planetscale-connections"
 export * from "./planetscale-inventory"
@@ -194,6 +203,7 @@ export * from "./scrape-targets"
 export * from "./search-console-sites"
 export * from "./security-audit"
 export * from "./service-map-world"
+export * from "./source-maps"
 export * from "./sources"
 export * from "./status-pages"
 export * from "./supabase"
@@ -236,9 +246,12 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	DeviceCredentials,
 	DeviceProofReplays,
 	DigestSubscriptions,
+	AiEvaluationRuns,
 	Actors,
 	ErrorIssues,
 	ErrorFingerprintCandidates,
+	ErrorGroupingKeys,
+	ErrorGroupingConfigs,
 	ErrorIssueFingerprints,
 	ErrorIssueEvents,
 	ErrorIssueStates,
@@ -262,6 +275,7 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	CloudSecurityFindings,
 	CloudSecurityServiceStates,
 	CostSources,
+	CostServiceLinks,
 	Investigations,
 	LinearFeatureSettings,
 	LiveActivities,
@@ -281,9 +295,11 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	OrgIngestRuleStats,
 	OrgIngestKeys,
 	OrgIngestSamplingPolicies,
+	OrgRetentionPolicies,
 	OpenRouterCostConnections,
 	CostConnections,
-	MorphSpendReadings,
+	AdConversions,
+	AdClickErasures,
 	CookielessSalts,
 	CookielessVisits,
 	FeatureRequests,
@@ -312,6 +328,7 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	ServiceMapWorldEntities,
 	ScrapeTargetChecks,
 	SearchConsoleSites,
+	SourceMapFiles,
 	SecurityAuditTargets,
 	SecurityAuditRuns,
 	SecurityAuditUnits,

@@ -5,6 +5,7 @@ import { Array as Arr, Console, Duration, Effect, Exit, Option, Ref, Schema, Str
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http"
 import { encodeJson } from "@maple/local-server/json"
 import { HANDOFF_SPENT_MESSAGE, handoffLogin } from "../src/commands/auth"
+import { isExpectedFailure } from "../src/core/outcomes"
 import {
 	describeReport,
 	isTransientSearchFailure,
@@ -18,6 +19,7 @@ import { V2OnboardingAgentRun } from "@maple/domain/http/v2"
 import { MapleConfig, type MapleConfigValues } from "../src/core/config"
 import {
 	appUrlFor,
+	fetchRun,
 	ingestEndpointFor,
 	onboardingKeys,
 	reportProgress,
@@ -176,6 +178,8 @@ describe("handoff login", () => {
 		assert.ok(Exit.hasFails(exit))
 		const error = Option.getOrUndefined(Arr.findFirst(exit.cause.reasons, (r) => r._tag === "Fail"))
 		assert.equal(error?._tag === "Fail" ? error.error.message : undefined, HANDOFF_SPENT_MESSAGE)
+		// A spent code is the person's to replace, so the run closes `Ok`.
+		assert.ok(error?._tag === "Fail" && isExpectedFailure(error.error))
 		assert.ok(!Arr.some(printed, Str.includes(HANDOFF)))
 		assert.deepEqual(saved, [])
 	})
@@ -230,6 +234,42 @@ describe("onboarding report", () => {
 	it("returns the run after a report", async () => {
 		const outcome = await report({ status: 200, body: RUN })
 		assert.equal(outcome._tag === "reported" ? outcome.run.status : undefined, "in_progress")
+	})
+})
+
+const readRun = async (routes: Readonly<Record<string, Route>>) => {
+	const sent: Array<Sent> = []
+	const run = await Effect.runPromise(
+		fetchRun(TARGET).pipe(Effect.provideService(HttpClient.HttpClient, fakeApi(routes, sent))),
+	)
+	return { run, paths: Arr.map(sent, (r) => r.path) }
+}
+
+describe("fetchRun", () => {
+	it("reads /latest, where no run yet is a 200 with run: null", async () => {
+		const none = await readRun({
+			"GET /v2/onboarding/agent_run/latest": {
+				status: 200,
+				body: { object: "onboarding_agent_run_lookup", run: null },
+			},
+		})
+		assert.ok(Option.isNone(none.run))
+		assert.deepEqual(none.paths, ["/v2/onboarding/agent_run/latest"])
+		const some = await readRun({
+			"GET /v2/onboarding/agent_run/latest": {
+				status: 200,
+				body: { object: "onboarding_agent_run_lookup", run: RUN },
+			},
+		})
+		assert.equal(Option.getOrThrow(some.run).status, "in_progress")
+	})
+
+	it("falls back to the plain read on an API without /latest", async () => {
+		const old = await readRun({ "GET /v2/onboarding/agent_run": { status: 200, body: RUN } })
+		assert.equal(Option.getOrThrow(old.run).status, "in_progress")
+		assert.deepEqual(old.paths, ["/v2/onboarding/agent_run/latest", "/v2/onboarding/agent_run"])
+		const oldNone = await readRun({})
+		assert.ok(Option.isNone(oldNone.run))
 	})
 })
 

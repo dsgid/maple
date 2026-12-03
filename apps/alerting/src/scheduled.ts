@@ -12,6 +12,8 @@ import { AnomalyAlertSource } from "@maple/backend/services/alerts/anomaly/Anoma
 import { CloudflareAnalyticsService } from "@maple/backend/services/integrations/CloudflareAnalyticsService"
 import { DigestService } from "@maple/backend/services/digest/DigestService"
 import { FirstDataSweepService } from "@maple/backend/services/org/FirstDataSweepService"
+import { OrganizationFeatureFlagsService } from "@maple/backend/services/org/OrganizationFeatureFlagsService"
+import { SessionCheckScoresService } from "@maple/backend/services/ai-evaluations/SessionCheckScoresService"
 import { ProductEventsService } from "@maple/backend/services/product-events/ProductEventsService"
 import { WebAnalyticsDigestService } from "@maple/backend/services/digest/WebAnalyticsDigestService"
 import { EdgeCacheServiceLive } from "@maple/backend/platform/CacheBackendLive"
@@ -44,6 +46,7 @@ import { SearchConsoleImportService } from "@maple/backend/services/integrations
 import { AwsConnectionService } from "@maple/backend/services/integrations/AwsConnectionService"
 import { CostSyncService } from "@maple/backend/services/cost/CostSyncService"
 import { AwsSecurityFindingsService } from "@maple/backend/services/cloud-security/AwsSecurityFindingsService"
+import { GcpSecurityFindingsService } from "@maple/backend/services/cloud-security/GcpSecurityFindingsService"
 import { FleetAuditService } from "@maple/backend/services/integrations/FleetAuditService"
 import { FleetFindingsService } from "@maple/backend/services/integrations/FleetFindingsService"
 import { SecretResealService } from "@maple/backend/services/secrets/SecretResealService"
@@ -62,7 +65,16 @@ import {
 import { layerMapleDbConnection } from "@maple/backend/platform/pg-connection-source"
 import { summarizeCause } from "@maple/backend/platform/describe-cause"
 import { withPgConnectionScope } from "@maple/backend/platform/pg-connection-scope"
-import { EmailSender, type EmailSenderClient } from "@maple/backend/platform/bindings"
+import {
+	EmailSender,
+	type EmailSenderClient,
+	type ObjectStore,
+	SourceMapReadBucket,
+} from "@maple/backend/platform/bindings"
+import {
+	StackSymbolicator,
+	type StackSymbolicatorApi,
+} from "@maple/backend/services/sourcemaps/StackSymbolicator"
 import { type ChatSessionNamespace, chatSessionsLayerIfBound } from "@maple/backend/platform/chat-sessions"
 import { envPorts } from "@maple/backend/platform/env-ports"
 import { Cause, Clock, Effect, Layer, Option, Array as Arr, Record as Rec } from "effect"
@@ -84,6 +96,33 @@ const statusPagesLayerIfBound = (bindings: Option.Option<StatusPageBindings>) =>
 				),
 				StatusPageCustomDomainsService.layer,
 			),
+	})
+
+/**
+ * The symbolicator over the read-only source map bucket, built once per isolate by the shell
+ * (`worker.ts`) so its caches outlive a tick. Its database holds only the connection string;
+ * each execute uses the running lane's connection scope.
+ */
+export const makeStackSymbolicator = (
+	env: AlertingWorkerEnv,
+	bucket: ObjectStore,
+): Effect.Effect<StackSymbolicatorApi> =>
+	Effect.service(StackSymbolicator).pipe(
+		// oxlint-disable-next-line effecttsgo/strict-effect-provide
+		Effect.provide(
+			StackSymbolicator.layer.pipe(
+				Layer.provide(Layer.succeed(SourceMapReadBucket, bucket)),
+				Layer.provide(DatabasePgLive),
+				Layer.provide(layerMapleDbConnection(env)),
+			),
+		),
+	)
+
+/** Source-mapped grouping keys, only where the shell bound the source map bucket. */
+const stackSymbolicatorIfBound = (symbolicator: Option.Option<StackSymbolicatorApi>) =>
+	Option.match(symbolicator, {
+		onNone: () => Layer.empty,
+		onSome: (api) => Layer.succeed(StackSymbolicator, api),
 	})
 
 /** The secrets the ticks' services read. Unbound here, a secret reads as absent (`resources/env.ts`). */
@@ -114,6 +153,7 @@ export const layerTick = (
 	email: Option.Option<EmailSenderClient> = Option.none(),
 	chatSessions?: ChatSessionNamespace,
 	statusPages: Option.Option<StatusPageBindings> = Option.none(),
+	symbolicator: Option.Option<StackSymbolicatorApi> = Option.none(),
 ) =>
 	Layer.mergeAll(
 		AlertsService.layer,
@@ -130,6 +170,7 @@ export const layerTick = (
 		AwsConnectionService.layer,
 		CostSyncService.layer,
 		AwsSecurityFindingsService.layer,
+		GcpSecurityFindingsService.layer,
 		FleetAuditService.layer,
 		FleetFindingsService.layer,
 		SecretResealService.layer,
@@ -139,7 +180,8 @@ export const layerTick = (
 		DigestService.layer,
 		WebAnalyticsDigestService.layer,
 		FirstDataSweepService.layer,
-		ErrorsService.layer,
+		SessionCheckScoresService.layer.pipe(Layer.provide(OrganizationFeatureFlagsService.layer)),
+		ErrorsService.layer.pipe(Layer.provide(stackSymbolicatorIfBound(symbolicator))),
 		FixVerificationTickService.layer,
 		EscalationService.layer,
 		ServiceMapRollupService.layer,
@@ -479,6 +521,20 @@ const costSyncTick = makeTick(
 			: undefined,
 )
 
+const gcpSecurityTick = makeTick(
+	GcpSecurityFindingsService.use((security) => security.pollAll),
+	"gcp_security",
+	(result) =>
+		result.connectors > 0
+			? {
+					connectors: result.connectors,
+					failedConnectors: result.failedConnectors,
+					findings: result.findings,
+					resolved: result.resolved,
+				}
+			: undefined,
+)
+
 const awsSecurityTick = makeTick(
 	AwsSecurityFindingsService.use((security) => security.pollAll),
 	"aws_security",
@@ -541,6 +597,20 @@ const firstDataTick = makeTick(
 	(result) =>
 		result.candidates > 0
 			? { candidates: result.candidates, stamped: result.stamped, failures: result.failures }
+			: undefined,
+)
+
+const sessionChecksTick = makeTick(
+	SessionCheckScoresService.use((scores) => scores.runTick()),
+	"session_checks",
+	(result) =>
+		result.orgs > 0
+			? {
+					orgs: result.orgs,
+					sessionsScored: result.sessionsScored,
+					orgsFailed: result.orgsFailed,
+					orgsDeferred: result.orgsDeferred,
+				}
 			: undefined,
 )
 
@@ -681,6 +751,7 @@ const scheduledTicks = {
 	anomaly: anomalyTick,
 	awsConnections: awsConnectionsTick,
 	awsSecurity: awsSecurityTick,
+	gcpSecurity: gcpSecurityTick,
 	cloudflareAnalytics: cloudflareAnalyticsTick,
 	costSync: costSyncTick,
 	digest: digestTick,
@@ -699,6 +770,7 @@ const scheduledTicks = {
 	searchConsole: searchConsoleTick,
 	secretReseal: secretResealTick,
 	serviceMapRollup: serviceMapRollupTick,
+	sessionChecks: sessionChecksTick,
 	statusPages: statusPagesTick,
 	supabaseDiscovery: supabaseDiscoveryTick,
 	supabaseLogs: supabaseLogsTick,
@@ -749,9 +821,11 @@ const LANE_TICKS = {
 	supabase_insights: ["supabaseInsights"],
 	maintenance_windows: ["maintenanceWindows"],
 	search_console: ["searchConsole"],
+	session_checks: ["sessionChecks"],
 	first_data: ["firstData"],
 	cost_sync: ["costSync"],
 	aws_security: ["awsSecurity"],
+	gcp_security: ["gcpSecurity"],
 	fleet: ["fleet"],
 	fleet_findings: ["fleetFindings"],
 	vercel: ["vercel"],
@@ -807,10 +881,11 @@ export const runScheduled = (
 	email: Option.Option<EmailSenderClient>,
 	chatSessions: ChatSessionNamespace,
 	statusPages: Option.Option<StatusPageBindings>,
+	symbolicator: Option.Option<StackSymbolicatorApi> = Option.none(),
 ) =>
 	withPgConnectionScope(selectLaneProgram<ScheduledServices>(cron, lane, scheduledTicks)).pipe(
 		// One lane is one application run: the layer is built here and released
 		// with it, as the async entry's ManagedRuntime was.
 		// oxlint-disable-next-line effecttsgo/strict-effect-provide
-		Effect.provide(layerTick(env, email, chatSessions, statusPages)),
+		Effect.provide(layerTick(env, email, chatSessions, statusPages, symbolicator)),
 	)
