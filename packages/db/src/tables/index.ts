@@ -71,6 +71,8 @@ import { OrgIngestRules, OrgIngestRuleSettings, OrgIngestRuleStats } from "./org
 import { OrgIngestKeys } from "./org-ingest-keys"
 import { OrgIngestSamplingPolicies } from "./org-ingest-sampling-policies"
 import { OrgRetentionPolicies } from "./org-retention-policies"
+import { IngestStorageLedger } from "./ingest-storage-ledger"
+import { StorageBillingRuns } from "./storage-billing-runs"
 import { Sources } from "./sources"
 import { ExternalDataSources, ExternalDataSourceCatalogEntries } from "./external-data-sources"
 import { OrgRecommendationIssues } from "./org-recommendation-issues"
@@ -107,7 +109,9 @@ import {
 	SecurityAuditTargets,
 	SecurityAuditUnits,
 } from "./security-audit"
+import { SecurityFindingPolicies, SecurityFindingTracking } from "./security-findings"
 import { DependencyFindings, DependencyScanMatches, DependencyScans } from "./dependency-scan"
+import { RepoScanFindings, RepoScans } from "./repo-scan"
 import { SupabaseConnections, SupabaseProjectInsights, SupabaseProjects } from "./supabase"
 import { OrgSupportChannels } from "./support-channels"
 import {
@@ -145,6 +149,7 @@ export * from "./billing-links"
 export * from "./cancellation-reviews"
 export * from "./cloud-security"
 export * from "./dependency-scan"
+export * from "./repo-scan"
 export * from "./chat-identities"
 export * from "./chat-workspaces"
 export * from "./cli-device-authorizations"
@@ -186,6 +191,8 @@ export * from "./org-ingest-rules"
 export * from "./org-ingest-keys"
 export * from "./org-ingest-sampling-policies"
 export * from "./org-retention-policies"
+export * from "./ingest-storage-ledger"
+export * from "./storage-billing-runs"
 export * from "./org-recommendation-issues"
 export * from "./planetscale-connections"
 export * from "./planetscale-inventory"
@@ -202,6 +209,7 @@ export * from "./saved-views"
 export * from "./scrape-targets"
 export * from "./search-console-sites"
 export * from "./security-audit"
+export * from "./security-findings"
 export * from "./service-map-world"
 export * from "./source-maps"
 export * from "./sources"
@@ -296,6 +304,8 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	OrgIngestKeys,
 	OrgIngestSamplingPolicies,
 	OrgRetentionPolicies,
+	IngestStorageLedger,
+	StorageBillingRuns,
 	OpenRouterCostConnections,
 	CostConnections,
 	AdConversions,
@@ -337,9 +347,13 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	SecurityAuditEvents,
 	SecurityAuditOrgReservations,
 	SecurityAuditOrgSettings,
+	SecurityFindingTracking,
+	SecurityFindingPolicies,
 	DependencyScans,
 	DependencyScanMatches,
 	DependencyFindings,
+	RepoScans,
+	RepoScanFindings,
 	SupabaseConnections,
 	SupabaseProjects,
 	SupabaseProjectInsights,

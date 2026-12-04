@@ -180,7 +180,7 @@ export const WarehouseDateTime = Schema.String.pipe(
 	title: "WarehouseDateTime",
 	description: "UTC warehouse DateTime literal, `YYYY-MM-DD HH:mm:ss` (e.g. `2026-08-25 08:47:52`).",
 })
-export type WarehouseDateTime = Schema.Schema.Type<typeof WarehouseDateTime>
+export type WarehouseDateTime = typeof WarehouseDateTime.Type
 
 /**
  * A warehouse `DateTime64(3)` literal: `YYYY-MM-DD HH:mm:ss.SSS`, UTC, no zone.
@@ -200,7 +200,7 @@ export const WarehouseDateTime64 = Schema.String.pipe(
 	description:
 		"UTC warehouse DateTime64(3) literal, `YYYY-MM-DD HH:mm:ss.SSS` (e.g. `2026-08-25 08:47:52.041`).",
 })
-export type WarehouseDateTime64 = Schema.Schema.Type<typeof WarehouseDateTime64>
+export type WarehouseDateTime64 = typeof WarehouseDateTime64.Type
 
 /**
  * Format epoch milliseconds as a {@link WarehouseDateTime64} — the one
@@ -707,7 +707,7 @@ export interface ResolveTimeRangeWindowOptions {
 	 * `true`; pass `false` on an explicit reload so the window actually advances
 	 * to "now".
 	 */
-	readonly snap?: boolean
+	readonly snap?: boolean | undefined
 	/** Injectable clock for tests. */
 	readonly nowMs?: number
 	/** The zone day-aligned presets ("today", "7d") start their day in; the runtime's local zone by default. */

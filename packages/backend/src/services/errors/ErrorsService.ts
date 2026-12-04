@@ -114,7 +114,7 @@ const ErrorNotificationOutboxPayload = Schema.Struct({
 	threshold: Schema.Number,
 	count: Schema.Number,
 })
-type ErrorNotificationOutboxPayload = Schema.Schema.Type<typeof ErrorNotificationOutboxPayload>
+type ErrorNotificationOutboxPayload = typeof ErrorNotificationOutboxPayload.Type
 const decodeErrorNotificationOutboxPayload = Schema.decodeUnknownOption(ErrorNotificationOutboxPayload)
 
 const TICK_MINUTE_MS = 60_000
@@ -506,8 +506,8 @@ const make: Effect.Effect<
 			}
 
 			const updated = yield* applyTransition(orgId, actorId, current, toState, {
-				note: opts?.note,
-				snoozeUntilMs,
+				...(opts?.note === undefined ? undefined : { note: opts.note }),
+				...(snoozeUntilMs === undefined ? undefined : { snoozeUntilMs }),
 				timestamp,
 			})
 

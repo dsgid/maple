@@ -20,8 +20,6 @@ const DisabledByDefaultFeatureFlag = Schema.Unknown.pipe(
  */
 export const OrganizationFeatureFlags = Schema.Struct({
 	aiAutoTriage: DisabledByDefaultFeatureFlag,
-	/** Gates cloud security findings: the AWS connection's `security` module and the Cloud findings tab. */
-	cloudSecurity: DisabledByDefaultFeatureFlag,
 	/**
 	 * Gates external data sources: the Settings tab, the v2 API, and the agent tools and prompt
 	 * section that read them.
@@ -40,29 +38,34 @@ export const OrganizationFeatureFlags = Schema.Struct({
 	profiling: DisabledByDefaultFeatureFlag,
 	/** Gates the scheduled security audit API; internal-only while it is built out. */
 	securityAudit: DisabledByDefaultFeatureFlag,
+	/**
+	 * Gates the security posture surfaces: All findings, owners and due dates, finding tickets,
+	 * repository scans and Compliance.
+	 */
+	securityPosture: DisabledByDefaultFeatureFlag,
 }).pipe(
 	Schema.encodeKeys({
 		aiAutoTriage: "aiautotriage",
-		cloudSecurity: "cloudsecurity",
 		dataSources: "datasources",
 		llmEvals: "llmevals",
 		profiling: "profiling",
 		securityAudit: "securityaudit",
+		securityPosture: "securityposture",
 	}),
 )
 
-export type OrganizationFeatureFlags = Schema.Schema.Type<typeof OrganizationFeatureFlags>
+export type OrganizationFeatureFlags = typeof OrganizationFeatureFlags.Type
 
 const decodeOrganizationFeatureFlags = Schema.decodeUnknownOption(OrganizationFeatureFlags)
 
 /** Every rollout off: the value for malformed metadata, and for the pre-load window. */
 export const DISABLED_ORGANIZATION_FEATURE_FLAGS: OrganizationFeatureFlags = {
 	aiAutoTriage: false,
-	cloudSecurity: false,
 	dataSources: false,
 	llmEvals: false,
 	profiling: false,
 	securityAudit: false,
+	securityPosture: false,
 }
 
 /**
@@ -72,11 +75,11 @@ export const DISABLED_ORGANIZATION_FEATURE_FLAGS: OrganizationFeatureFlags = {
  */
 export const ENABLED_ORGANIZATION_FEATURE_FLAGS: OrganizationFeatureFlags = {
 	aiAutoTriage: true,
-	cloudSecurity: true,
 	dataSources: true,
 	llmEvals: true,
 	profiling: true,
 	securityAudit: true,
+	securityPosture: true,
 }
 
 /** Decode Clerk metadata, falling back to every rollout disabled for non-object input. */

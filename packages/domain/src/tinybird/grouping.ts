@@ -83,7 +83,7 @@ export const GroupingRule = Schema.Literals([
 	"source-mapped",
 	"source-mapped-function",
 ]).annotate({ identifier: "@maple/GroupingRule", title: "Grouping Rule" })
-export type GroupingRule = Schema.Schema.Type<typeof GroupingRule>
+export type GroupingRule = typeof GroupingRule.Type
 
 export interface GroupingParts {
 	readonly rule: GroupingRule
@@ -96,8 +96,8 @@ export interface GroupingSample {
 	readonly exceptionType: string
 	readonly exceptionStacktrace: string
 	readonly statusMessage: string
-	readonly customFingerprint?: string
-	readonly span?: { readonly kind: string; readonly name: string }
+	readonly customFingerprint?: string | undefined
+	readonly span?: { readonly kind: string; readonly name: string } | undefined
 	/** The stack mapped through the org's source maps, when the tick could look it up. */
 	readonly symbolicatedStack?: SymbolicatedStack
 }

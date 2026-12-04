@@ -7,6 +7,7 @@ import {
 	HashMap,
 	Option,
 	Ref,
+	Result,
 	Schedule,
 	Schema,
 	Array as Arr,
@@ -92,7 +93,7 @@ const CLIENT_CACHE_TTL_MS = 30_000
 const CAPABILITIES_CACHE_TTL_MS = 60 * 60_000
 const CAPABILITIES_INSPECTION_TIMEOUT = Duration.seconds(2)
 const WarehouseCapabilityMetadataTarget = Schema.Literals(["version", "indexes", "columns", "settings"])
-type WarehouseCapabilityMetadataTarget = Schema.Schema.Type<typeof WarehouseCapabilityMetadataTarget>
+type WarehouseCapabilityMetadataTarget = typeof WarehouseCapabilityMetadataTarget.Type
 
 /** SQL that reached the executor still carrying a `__PARAM_…__` placeholder. */
 class UnresolvedQueryParamError extends Schema.TaggedError<UnresolvedQueryParamError>()(
@@ -624,6 +625,10 @@ WHERE name = 'enable_full_text_index'`,
 		)
 		const attemptTimeoutMs = clientTimeoutMs(options?.profile, settings?.maxExecutionTime)
 		const retryAttempts = yield* Ref.make(0)
+		const isBudgetedLimit = <E>(
+			error: E | WarehouseResponseLimitError,
+		): error is WarehouseResponseLimitError =>
+			responseLimits !== undefined && Schema.is(WarehouseResponseLimitError)(error)
 		// A caller-supplied budget wins: a trusted query that knows its own response
 		// can blow the Worker heap (session replay's rrweb payloads) opts in
 		// explicitly. Raw SQL keeps its standing caps.
@@ -712,7 +717,8 @@ WHERE name = 'enable_full_text_index'`,
 					yield* Effect.annotateCurrentSpan("db.total_duration_ms", totalElapsedMs)
 					yield* Effect.annotateCurrentSpan("db.retry.attempts", attempts)
 					yield* Effect.annotateCurrentSpan(warehouseFailureAttributes(error))
-					yield* Effect.logError("WarehouseQueryService.executeSql failed", {
+					const log = isBudgetedLimit(error) ? Effect.logWarning : Effect.logError
+					yield* log("WarehouseQueryService.executeSql failed", {
 						pipe,
 						context: options?.context,
 						orgId: tenant.orgId,
@@ -729,7 +735,15 @@ WHERE name = 'enable_full_text_index'`,
 					})
 				}),
 			),
+			// A bounded read's caller set the budget and handles going over it (pages
+			// smaller, or reports too large), so the span ends Ok and `executeSqlOnce` fails.
+			// Without a caller budget the client's per-row ceiling is our own failure: stays Error.
+			Effect.catchIf(isBudgetedLimit, Effect.succeed),
 		)
+		if (Schema.is(WarehouseResponseLimitError)(result)) {
+			yield* Effect.annotateCurrentSpan("maple.warehouse.response_limit", result.kind)
+			return Result.fail(result)
+		}
 
 		yield* Effect.annotateCurrentSpan("result.rowCount", result.data.length)
 		yield* Effect.annotateCurrentSpan("db.response.returned_rows", result.data.length)
@@ -738,7 +752,7 @@ WHERE name = 'enable_full_text_index'`,
 		yield* Effect.annotateCurrentSpan("db.total_duration_ms", completedAtMs - startedAtMs)
 		const attempts = yield* Ref.get(retryAttempts)
 		yield* Effect.annotateCurrentSpan("db.retry.attempts", attempts)
-		return result.data
+		return Result.succeed(result.data)
 	})
 
 	function executeSqlOnce(
@@ -781,7 +795,9 @@ WHERE name = 'enable_full_text_index'`,
 		execution: SqlExecution,
 		responseLimits?: WarehouseResponseLimits,
 	): Effect.Effect<ReadonlyArray<Record<string, unknown>>, BoundedTrustedSqlError | RawSqlError> {
-		return executeSqlOnceEffect(tenant, sql, pipe, options, execution, responseLimits)
+		return executeSqlOnceEffect(tenant, sql, pipe, options, execution, responseLimits).pipe(
+			Effect.flatMap(Effect.fromResult),
+		)
 	}
 
 	/**
@@ -1097,6 +1113,7 @@ WHERE name = 'enable_full_text_index'`,
 			? // The capability-aware form is only reachable from the two methods that
 				// resolve capabilities first. Baseline is the conservative stand-in — it
 				// generates the widest SQL — if a caller ever reaches here without them.
+				// oxlint-disable-next-line maple/no-effect-or-die -- the executor is the seam that decides a compile failure is a defect
 				Effect.orDie(compiled(capabilities ?? baselineWarehouseCapabilities()))
 			: resolveCompiledQuery(compiled)
 

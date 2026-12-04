@@ -1,3 +1,4 @@
+import { OrgProductService } from "@maple/backend/services/org/OrgProductService"
 import {
 	alertDeliveryRetryDelayMs,
 	canRetryAlertDelivery,
@@ -120,6 +121,7 @@ import {
 	Stream,
 	Context,
 	String as Str,
+	Struct,
 } from "effect"
 import { HttpClient } from "effect/http"
 import * as AlertingMetrics from "@maple/backend/observability/AlertingMetrics"
@@ -254,6 +256,7 @@ import {
 import { mapSignalUnit, resolveSignalDisplay } from "./alert-signal-display"
 import { StoredDeliveryPayloadSchema, type StoredDeliveryPayload } from "./delivery/stored-payload"
 import { incidentAcknowledgedBy } from "./delivery/transports/chat"
+import type { WithinLease } from "./delivery/Transport"
 import { summarizeCause } from "@maple/backend/platform/describe-cause"
 import { AlertMemberNotifier } from "./AlertMemberNotifier"
 
@@ -523,6 +526,8 @@ const TRIAGE_START_CONCURRENCY = 8
  */
 const LIVE_ACTIVITY_CHECK_HISTORY = 30
 const DELIVERY_LEASE_TTL_MS = 30_000
+/** How long before its claim ends a worker stops sending: clock skew between workers, and the abort. */
+const DELIVERY_LEASE_STOP_MARGIN_MS = 5_000
 
 const decodeAlertRuleIdSync = Schema.decodeUnknownSync(AlertRuleDocument.fields.id)
 const decodeAlertIncidentIdSync = Schema.decodeUnknownSync(AlertIncidentDocument.fields.id)
@@ -806,6 +811,7 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 				email,
 				postChatAlert: chatAlertPoster.post,
 				linear: yield* LinearIssueTracker,
+				orgProduct: yield* OrgProductService,
 			})
 			const {
 				hydrateDestination,
@@ -1486,38 +1492,6 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 						.onConflictDoNothing(),
 				)
 
-			const insertDeliveryEvent = Effect.fn("AlertsService.insertDeliveryEvent")(function* (
-				orgId: OrgId,
-				incidentId: AlertIncidentId | null,
-				ruleId: AlertRuleId,
-				destinationId: AlertDestinationId,
-				eventType: AlertEventTypeValue,
-				payload: Record<string, unknown>,
-				scheduledAt: number,
-				deliveryKey: string,
-				attemptNumber: number,
-			) {
-				yield* Effect.annotateCurrentSpan({
-					orgId,
-					"maple.alert.rule_id": ruleId,
-					"maple.alert.destination_id": destinationId,
-				})
-				yield* dbExecute((db) =>
-					insertDeliveryEventRecord(
-						db,
-						orgId,
-						incidentId,
-						ruleId,
-						destinationId,
-						eventType,
-						payload,
-						scheduledAt,
-						deliveryKey,
-						attemptNumber,
-					),
-				)
-			})
-
 			const resolveNotificationLinkUrl = (
 				rule: Pick<NormalizedRule, "serviceNames" | "groupBy">,
 				groupKey: string | null,
@@ -1534,7 +1508,12 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 			): DeliveryAttemptFailure => ({
 				message: error.message,
 				kind: error.error.code,
-				retryable: error.error.retryable,
+				// Credentials Maple cannot read are usually a deploy or key rotation in flight, so they
+				// take the bounded retries rather than dropping the page on its first attempt.
+				retryable:
+					error.error.retryable ||
+					error._tag === "@maple/http/errors/AlertDestinationDecryptionError" ||
+					error._tag === "@maple/http/errors/AlertDestinationStoredConfigInvalidError",
 			})
 
 			/**
@@ -2552,9 +2531,10 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 								? tickHasData(bucketMs)
 									? // Groups reported this tick: the empty-result incident resolves.
 										{
-											...applyEvaluationLogic(skipGapsRule, NO_DATA),
+											...Struct.omit(applyEvaluationLogic(skipGapsRule, NO_DATA), [
+												"skipReason",
+											]),
 											status: "healthy",
-											skipReason: undefined,
 										}
 									: applyEvaluationLogic(normalized, NO_DATA)
 								: groupedAlert && !buckets.has(bucketMs)
@@ -2730,7 +2710,10 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 
 			// Held while a claimed delivery is being worked: a slow provider (email goes to each member
 			// in turn) must not outlast the lease and let another worker send it again.
-			const keepDeliveryLease = (deliveryEventId: AlertDeliveryEventRow["id"]) =>
+			const keepDeliveryLease = (
+				deliveryEventId: AlertDeliveryEventRow["id"],
+				leaseUntil: Ref.Ref<number>,
+			) =>
 				Effect.gen(function* () {
 					const renewedAt = yield* now
 					const rows = yield* dbExecute((db) =>
@@ -2745,13 +2728,42 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 								.returning("id"),
 						),
 					)
+					if (rows.length > 0) yield* Ref.set(leaseUntil, renewedAt + DELIVERY_LEASE_TTL_MS)
 					return rows.length > 0
 				}).pipe(
 					// A failed renewal is tried again; only a lost or finished claim ends the loop.
+					// It does not extend `leaseUntil`, so `withinDeliveryLease` stops the send in time.
 					Effect.orElseSucceed(() => true),
 					Effect.delay(Duration.millis(DELIVERY_LEASE_TTL_MS / 3)),
 					Effect.repeat({ while: (held) => held }),
 				)
+
+			// A send step runs only while this worker's last confirmed lease has more than the margin
+			// left, and is interrupted when it no longer has: from the lease's end another worker can
+			// claim the row and send it too. A stopped step is a retryable failure, so it is retried.
+			const withinDeliveryLease =
+				(leaseUntil: Ref.Ref<number>): WithinLease =>
+				(effect) => {
+					const remaining = Effect.map(
+						Effect.all([Ref.get(leaseUntil), now]),
+						([until, time]) => until - DELIVERY_LEASE_STOP_MARGIN_MS - time,
+					)
+					const leaseLost = new AlertDeliveryError({
+						message: "Stopped before the send: this worker could not renew its delivery claim",
+					})
+					const lapsed = remaining.pipe(
+						Effect.flatMap((left) =>
+							left <= 0
+								? Effect.succeed(true)
+								: Effect.as(Effect.sleep(Duration.millis(left)), false),
+						),
+						Effect.repeat({ while: (done) => !done }),
+						Effect.andThen(Effect.fail(leaseLost)),
+					)
+					return Effect.flatMap(remaining, (left) =>
+						left <= 0 ? Effect.fail(leaseLost) : Effect.raceFirst(effect, lapsed),
+					)
+				}
 
 			/**
 			 * A page that reached the pager after someone acknowledged the incident (its first attempts
@@ -3244,7 +3256,8 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 					const claimTime = yield* now
 					const claimed = yield* claimDeliveryEvent(row.id, claimTime)
 					if (claimed.length === 0) return
-					yield* Effect.forkScoped(keepDeliveryLease(row.id))
+					const leaseUntil = yield* Ref.make(claimTime + DELIVERY_LEASE_TTL_MS)
+					yield* Effect.forkScoped(keepDeliveryLease(row.id, leaseUntil))
 
 					yield* Ref.update(processedCount, (count) => count + 1)
 					yield* Metric.update(AlertingMetrics.deliveriesAttemptedTotal, 1)
@@ -3428,6 +3441,7 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 							sentAtMs: deliveryStart,
 						},
 						payloadJson,
+						withinDeliveryLease(leaseUntil),
 					)
 					const deliveryEnd = yield* now
 					yield* Metric.update(
@@ -3536,6 +3550,57 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 					)
 				}
 
+				/** The next attempt of `row`, failed at `failedAt`: its payload, event type and due time. */
+				const prepareRetry = Effect.fnUntraced(function* (
+					row: AlertDeliveryEventRow,
+					failedAt: number,
+				) {
+					// Carry the original delivery payload through the retry. Empty
+					// payloads here would force the next attempt to fall back on
+					// rule-row defaults, losing observed value, sample count,
+					// dedupe context, and links.
+					const retryPayload = yield* parseDeliveryPayload(row.payloadJson).pipe(
+						// Validate known fields, but retain the original object so additive
+						// payload fields (including the CloudEvent) survive every retry.
+						// An unreadable one still retries, on rule-row defaults, and says so.
+						Effect.catch((error) =>
+							Effect.logWarning(
+								"Alert delivery retry payload unreadable, retrying without it",
+							).pipe(
+								Effect.annotateLogs({
+									deliveryId: row.id,
+									deliveryKey: row.deliveryKey,
+									ruleId: row.ruleId,
+									errorMessage: error.message,
+								}),
+								Effect.as({}),
+							),
+						),
+					)
+					// An all-clear whose rule went while it was on its way out still carries links
+					// to what is gone; its retry points at the alerts list, as a kept one does.
+					// A failed lookup keeps the links rather than losing the retry.
+					const ruleStillThere =
+						row.eventType !== "resolve"
+							? null
+							: yield* dbExecute((db) =>
+									db.run(
+										PG.from(AlertRules)
+											.select("id")
+											.where(($) => [$.orgId.eq(row.orgId), $.id.eq(row.ruleId)])
+											.limit(1),
+									),
+								).pipe(Effect.orElseSucceed(() => null))
+					const outlivedRule = ruleStillThere !== null && ruleStillThere.length === 0
+					return {
+						eventType: decodeAlertEventTypeSync(row.eventType),
+						payload: outlivedRule
+							? Option.getOrElse(relinkedToAlertsList(retryPayload), () => retryPayload)
+							: retryPayload,
+						scheduledAt: failedAt + (yield* computeRetryDelayMs(row.attemptNumber)),
+					}
+				})
+
 				const recordFailedAttempt = Effect.fnUntraced(function* (
 					row: AlertDeliveryEventRow,
 					failure: DeliveryAttemptFailure,
@@ -3547,64 +3612,62 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 					const failedAt = yield* now
 					yield* Ref.update(failureCount, (count) => count + 1)
 					yield* Metric.update(AlertingMetrics.deliveriesFailedTotal, 1)
-					const held = yield* finalizeClaimedDelivery(row.id, failedAt, {
-						status: "failed",
-						attemptedAt: failedAt,
-						errorMessage: failure.message,
-					})
-					// Another worker reclaimed the row and owns its retry; queueing one here would send it again.
-					if (!held) return
-
 					const willRetry = canRetryAlertDelivery(row.attemptNumber, failure.retryable)
-					if (willRetry) {
-						// Carry the original delivery payload through the retry. Empty
-						// payloads here would force the next attempt to fall back on
-						// rule-row defaults, losing observed value, sample count,
-						// dedupe context, and links.
-						const retryPayload = yield* parseDeliveryPayload(row.payloadJson).pipe(
-							// Validate known fields, but retain the original object so additive
-							// payload fields (including the CloudEvent) survive every retry.
-							// An unreadable one still retries, on rule-row defaults, and says so.
-							Effect.catch((error) =>
-								Effect.logWarning(
-									"Alert delivery retry payload unreadable, retrying without it",
-								).pipe(
-									Effect.annotateLogs({
-										deliveryId: row.id,
-										deliveryKey: row.deliveryKey,
-										ruleId: row.ruleId,
-										errorMessage: error.message,
-									}),
-									Effect.as({}),
-								),
-							),
-						)
-						// An all-clear whose rule went while it was on its way out still carries links
-						// to what is gone; its retry points at the alerts list, as a kept one does.
-						const ruleStillThere =
-							row.eventType !== "resolve"
-								? null
-								: yield* dbExecute((db) =>
-										db.run(
-											PG.from(AlertRules)
-												.select("id")
-												.where(($) => [$.orgId.eq(row.orgId), $.id.eq(row.ruleId)])
-												.limit(1),
-										),
+					// Prepared before the write, so the failed mark and its retry commit together: a blip
+					// between them used to leave the row terminal with no retry, losing the page.
+					const retry = willRetry ? yield* Effect.exit(prepareRetry(row, failedAt)) : null
+					const held = yield* dbExecute((db) =>
+						db.transaction(
+							Effect.gen(function* () {
+								const finalized = yield* db.run(
+									PG.update(AlertDeliveryEvents)
+										.set({
+											status: "failed",
+											attemptedAt: failedAt,
+											errorMessage: failure.message,
+											claimedAt: null,
+											claimExpiresAt: null,
+											claimedBy: null,
+											updatedAt: failedAt,
+										})
+										.where(($) => [
+											$.id.eq(row.id),
+											$.status.eq("processing"),
+											$.claimedBy.eq(workerId),
+										])
+										.returning("id"),
+								)
+								if (finalized.length === 0) return false
+								if (retry !== null && Exit.isSuccess(retry)) {
+									yield* insertDeliveryEventRecord(
+										db,
+										row.orgId,
+										row.incidentId,
+										row.ruleId,
+										row.destinationId,
+										retry.value.eventType,
+										retry.value.payload,
+										retry.value.scheduledAt,
+										row.deliveryKey,
+										row.attemptNumber + 1,
 									)
-						const outlivedRule = ruleStillThere !== null && ruleStillThere.length === 0
-						yield* insertDeliveryEvent(
-							row.orgId,
-							row.incidentId,
-							row.ruleId,
-							row.destinationId,
-							decodeAlertEventTypeSync(row.eventType),
-							outlivedRule
-								? Option.getOrElse(relinkedToAlertsList(retryPayload), () => retryPayload)
-								: retryPayload,
-							failedAt + (yield* computeRetryDelayMs(row.attemptNumber)),
-							row.deliveryKey,
-							row.attemptNumber + 1,
+								}
+								return true
+							}),
+						),
+					)
+					// Another worker reclaimed the row and owns its retry; queueing one here would send it again.
+					if (!held) {
+						yield* Effect.annotateCurrentSpan("maple.delivery.claim_lost", true)
+						return
+					}
+					if (retry !== null && Exit.isFailure(retry)) {
+						yield* Effect.logError("Alert delivery retry could not be prepared").pipe(
+							Effect.annotateLogs({
+								deliveryKey: row.deliveryKey,
+								attemptNumber: row.attemptNumber,
+								cause: summarizeCause(retry.cause),
+							}),
 						)
 					}
 
@@ -3646,6 +3709,7 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 									Effect.map(Option.getOrNull),
 								)
 					const groupKey = incident?.groupKey ?? payloadRule?.groupKey ?? null
+					const signalType = ruleRow?.signalType ?? incident?.signalType ?? payloadRule?.signalType
 					return {
 						ruleName: ruleRow?.name ?? payloadRule?.name ?? "Alert",
 						eventType: row.eventType,
@@ -3654,7 +3718,7 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 						),
 						groupKey,
 						groupLabel: payloadRule?.groupLabel ?? incident?.groupLabel ?? null,
-						signalType: ruleRow?.signalType ?? incident?.signalType ?? payloadRule?.signalType,
+						...(signalType === undefined ? undefined : { signalType }),
 						linkUrl: resolveNotificationLinkUrl(
 							{
 								serviceNames: storedRule?.serviceNames ?? [],
@@ -6904,7 +6968,8 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 																	quotaSetting: error.setting,
 																}
 															: undefined),
-														...(hasUpstreamStatus(error)
+														...(hasUpstreamStatus(error) &&
+														error.upstreamStatus !== undefined
 															? {
 																	upstreamStatus: error.upstreamStatus,
 																}
@@ -7504,6 +7569,7 @@ export class AlertsService extends Context.Service<AlertsService, AlertsServiceA
 			Layer.mergeAll(
 				InvestigationStarter.layer,
 				AlertMemberNotifier.layer,
+				OrgProductService.layer,
 				OrgMembersService.layer,
 				ChatAlertPoster.layer,
 				LinearIssueTracker.layer,

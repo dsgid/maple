@@ -34,6 +34,8 @@ export const AuditResources = {
 	anomaly_incident: { prefix: PublicIdPrefixes.anomalyIncident, verbs: ["resolved"] },
 	/** Org-singleton settings, no resource id. */
 	anomaly_settings: { verbs: ["updated"] },
+	/** The organization's retention, or one source's (`source_updated`, the source id in `metadata`). */
+	retention: { verbs: ["updated", "source_updated"] },
 	/** Refused requests, recorded by the auth layers; the route is in `metadata`. */
 	api: { verbs: ["request"] },
 	api_key: { prefix: PublicIdPrefixes.apiKey, verbs: ["created", "rolled", "revoked"] },
@@ -241,10 +243,19 @@ export const AuditResources = {
 	},
 	/** A person's triage of a security audit finding; target, fingerprint, status and reason in `metadata`. */
 	security_audit_finding: { verbs: ["triaged"] },
+	/**
+	 * A person's triage of a repository scan finding (a secret or an infrastructure misconfiguration);
+	 * the finding, its repository, the status before and after and the reason in `metadata`.
+	 */
+	repo_scan_finding: { verbs: ["triaged"] },
 	/** An admin stopping an in-progress security audit run; target and run id in `metadata`. */
 	security_audit_run: { verbs: ["cancelled"] },
 	/** An admin changing the org's audit spend limit or default models; the new values in `metadata`. */
 	security_audit_settings: { verbs: ["updated"] },
+	/** A finding's owner or due date set by hand, or its issue filed; details in `metadata`. */
+	security_finding: { verbs: ["triaged", "ticket_created", "ticket_unlinked"] },
+	/** The org's finding due-date policy and overdue notice destinations; new values in `metadata`. */
+	security_finding_policy: { verbs: ["updated"] },
 	/**
 	 * Reads of recorded browser sessions, the surface most likely to carry
 	 * end-user data. Recorded by the auth layers from the `AuditedRead` annotation.
@@ -293,6 +304,7 @@ export const AuditResourceLabels = {
 	alert_maintenance_window: "Maintenance window",
 	anomaly_incident: "Anomaly",
 	anomaly_settings: "Anomaly detection",
+	retention: "Retention",
 	api: "API",
 	api_key: "API key",
 	attribute_mapping: "Attribute mapping",
@@ -331,7 +343,10 @@ export const AuditResourceLabels = {
 	status_page_incident: "Status page incident",
 	security_audit_finding: "Security audit finding",
 	security_audit_run: "Security audit run",
+	repo_scan_finding: "Repository scan finding",
 	security_audit_settings: "Security audit settings",
+	security_finding: "Security finding",
+	security_finding_policy: "Security finding due-date policy",
 	source: "Source",
 	session_replay: "Session replay",
 	support_channel: "Support channel",
@@ -388,6 +403,8 @@ export const AuditActionLabels = {
 	"alert_maintenance_window.deleted": "Deleted maintenance window",
 	"anomaly_incident.resolved": "Resolved anomaly",
 	"anomaly_settings.updated": "Updated anomaly detection",
+	"retention.updated": "Changed retention",
+	"retention.source_updated": "Changed a source's retention",
 	"api.request": "Made API request",
 	"api_key.created": "Created API key",
 	"api_key.rolled": "Rolled API key",
@@ -528,7 +545,12 @@ export const AuditActionLabels = {
 	"status_page_incident.update_posted": "Posted status page update",
 	"security_audit_finding.triaged": "Triaged security audit finding",
 	"security_audit_run.cancelled": "Cancelled security audit run",
+	"repo_scan_finding.triaged": "Triaged repository scan finding",
 	"security_audit_settings.updated": "Updated security audit spend limit and models",
+	"security_finding.triaged": "Set a security finding's owner or due date",
+	"security_finding.ticket_created": "Filed a Linear issue for a security finding",
+	"security_finding.ticket_unlinked": "Unlinked a security finding's Linear issue",
+	"security_finding_policy.updated": "Updated security finding due dates",
 	"session_replay.read": "Viewed session replay",
 	"support_channel.created": "Created support channel",
 	"support_channel.invite_sent": "Sent support channel invite",

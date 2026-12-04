@@ -177,7 +177,7 @@ const decodeAlertDeliveryStatusSync = Schema.decodeUnknownSync(AlertDeliveryStat
 // An unknown source (a newer writer) reads as none rather than failing the page.
 const decodeAlertIncidentAckSource = Schema.decodeUnknownOption(AlertIncidentAckSource)
 
-type IsoDateTimeValue = Schema.Schema.Type<typeof AlertDestinationDocument.fields.createdAt>
+type IsoDateTimeValue = typeof AlertDestinationDocument.fields.createdAt.Type
 
 const toIso = (value: number | null | undefined): IsoDateTimeValue | null =>
 	value == null ? null : decodeIsoDateTimeStringSync(new Date(value).toISOString())
@@ -429,13 +429,15 @@ export class AlertReadModelsService extends Context.Service<
 					CH.compile(
 						CH.listRuleChecksQuery({
 							limit,
-							groupKey: hasGroupKey ? options.groupKey : undefined,
-							status: options.status,
+							...(hasGroupKey && options.groupKey != null
+								? { groupKey: options.groupKey }
+								: undefined),
+							...(options.status === undefined ? undefined : { status: options.status }),
 							since,
-							until: until ?? undefined,
-							beforeTimestamp: beforeTimestamp ?? undefined,
-							beforeGroupKey:
-								beforeTimestamp != null ? (options.beforeGroupKey ?? "") : undefined,
+							...(until == null ? undefined : { until }),
+							...(beforeTimestamp == null
+								? undefined
+								: { beforeTimestamp, beforeGroupKey: options.beforeGroupKey ?? "" }),
 						}),
 						{
 							orgId,
