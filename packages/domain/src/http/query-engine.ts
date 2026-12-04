@@ -1609,7 +1609,7 @@ const ReleaseRow = Schema.Struct({
 	p99LatencyMs: Schema.Number,
 	apdexScore: Schema.Number,
 })
-export type ReleaseRow = Schema.Schema.Type<typeof ReleaseRow>
+export type ReleaseRow = typeof ReleaseRow.Type
 
 /**
  * One deploy's first minutes against the same minutes just before it on the
@@ -1627,7 +1627,7 @@ const DeployVerificationRow = Schema.Struct({
 	beforeErrors: Schema.Number,
 	beforeP95Ms: Schema.Number,
 })
-export type DeployVerificationRow = Schema.Schema.Type<typeof DeployVerificationRow>
+export type DeployVerificationRow = typeof DeployVerificationRow.Type
 
 /** One service's deploys in the window, or with `commitSha` one commit across the services it reached. */
 export class ServiceDeploysRequest extends Schema.Class<ServiceDeploysRequest>("ServiceDeploysRequest")(
@@ -1640,7 +1640,10 @@ export class ServiceDeploysRequest extends Schema.Class<ServiceDeploysRequest>("
 	}).check(
 		// Neither would read every service's minutes across the org.
 		Schema.makeFilter(
-			(request: { readonly serviceName?: string; readonly commitSha?: string }) =>
+			(request: {
+				readonly serviceName?: string | undefined
+				readonly commitSha?: string | undefined
+			}) =>
 				request.serviceName !== undefined ||
 				request.commitSha !== undefined ||
 				"a serviceName or a commitSha is required",
@@ -1691,7 +1694,7 @@ const UptimePhaseTimingsPoint = Schema.Struct({
 	ttfbMs: Schema.Number,
 	transferMs: Schema.Number,
 })
-export type UptimePhaseTimingsPoint = Schema.Schema.Type<typeof UptimePhaseTimingsPoint>
+export type UptimePhaseTimingsPoint = typeof UptimePhaseTimingsPoint.Type
 
 export class UptimePhaseTimingsResponse extends Schema.Class<UptimePhaseTimingsResponse>(
 	"UptimePhaseTimingsResponse",
@@ -1729,7 +1732,7 @@ const UptimeCheck = Schema.Struct({
 	/** Null when the check recorded none: TCP and DNS checks, older checks, no response. */
 	phases: Schema.NullOr(UptimeCheckPhases),
 })
-export type UptimeCheck = Schema.Schema.Type<typeof UptimeCheck>
+export type UptimeCheck = typeof UptimeCheck.Type
 
 export class UptimeChecksResponse extends Schema.Class<UptimeChecksResponse>("UptimeChecksResponse")({
 	/** Newest first. */

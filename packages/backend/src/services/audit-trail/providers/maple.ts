@@ -20,6 +20,7 @@ const CATEGORY_BY_RESOURCE = {
 	alert_maintenance_window: "configuration",
 	anomaly_incident: "resource",
 	anomaly_settings: "configuration",
+	retention: "configuration",
 	// The only `api` action is a request refused for a scope or role the credential lacks.
 	api: "permission",
 	api_key: "credential",
@@ -66,7 +67,10 @@ const CATEGORY_BY_RESOURCE = {
 	status_page_incident: "resource",
 	security_audit_finding: "resource",
 	security_audit_run: "resource",
+	repo_scan_finding: "resource",
 	security_audit_settings: "configuration",
+	security_finding: "resource",
+	security_finding_policy: "configuration",
 	session_replay: "data_access",
 	support_channel: "configuration",
 	telemetry: "data_access",

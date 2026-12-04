@@ -77,13 +77,8 @@ import {
 	type WarehouseCapabilities,
 } from "../capabilities"
 import { makeExecuteRawSql, RAW_SQL_ROW_CAP_MESSAGE } from "./raw-sql"
-import {
-	logsCount,
-	logsQueryOptions,
-	logsTimeseries,
-	toLogsCountInput,
-	toLogsTimeseriesInput,
-} from "../registry/logs"
+import { logsQueryOptions } from "../logs-filters"
+import { logsCount, logsTimeseries, toLogsCountInput, toLogsTimeseriesInput } from "../registry/logs"
 import {
 	productEventsBreakdown,
 	productEventsList,
@@ -1002,7 +997,7 @@ const executeMetricsTimeseriesRows = Effect.fnUntraced(function* <T extends Quer
 		readonly startTime: string
 		readonly endTime: string
 		readonly bucketSeconds: number
-		readonly wholeRange?: boolean
+		readonly wholeRange?: boolean | undefined
 		readonly lookbackSeconds?: number
 	},
 	contexts: { readonly value: string; readonly rate: string },

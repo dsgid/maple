@@ -73,6 +73,12 @@ export const TRIAL_SIGNAL_GB = 100
 /** The base plan a card buys; the no-card trial's days carry over to it. */
 export const STARTUP_PLAN_ID = "startup"
 
+/**
+ * The boolean feature that marks a plan as selling the security product on its own. An org holding
+ * such a plan gets the Security hub without the `securityPosture` rollout (`SecurityProductAccess`).
+ */
+export const SECURITY_PRODUCT_FEATURE_ID = "security_product"
+
 const DAY_MS = 24 * 60 * 60 * 1000
 
 /** A subscription row as the trial helpers read it. */
@@ -193,7 +199,7 @@ export const isPricingCardFeature = (featureId: string | null | undefined): feat
 	featureId !== null && featureId !== undefined && pricingCardFeatureIds.has(featureId)
 
 /** Billed features not yet advertised: kept off the public pricing page and the onboarding plan cards. */
-const UNADVERTISED_FEATURE_IDS: ReadonlySet<string> = new Set(["profiles"])
+const UNADVERTISED_FEATURE_IDS: ReadonlySet<string> = new Set(["profiles", "ai_credits"])
 
 /** A pricing card feature the public pricing surfaces list; the billing page lists every card feature. */
 export const isAdvertisedPricingFeature = (featureId: string | null | undefined): featureId is string =>

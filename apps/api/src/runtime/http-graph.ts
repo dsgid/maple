@@ -45,7 +45,10 @@ import { HttpAuditTrailLive } from "@/routes/internal/audit-trail.http"
 import { HttpCloudSecurityLive } from "@/routes/internal/cloud-security.http"
 import { HttpSecurityAuditReadsLive } from "@maple/backend/http/security-audit-reads"
 import { HttpDeviceSecurityLive } from "@/routes/internal/device-security.http"
+import { HttpComplianceLive } from "@/routes/internal/compliance.http"
+import { HttpSecurityFindingsLive } from "@/routes/internal/security-findings.http"
 import { HttpDependencyScanLive } from "@/routes/internal/dependency-scan.http"
+import { HttpRepoScanLive } from "@/routes/internal/repo-scan.http"
 import { HttpErrorsLive } from "@/routes/internal/errors.http"
 import { HttpIntegrationsLive } from "@/routes/internal/integrations.http"
 import { IntegrationsCallbackRouter } from "@/routes/integrations-callback.http"
@@ -83,6 +86,7 @@ import { HttpV2AttributeMappingsLive } from "@/routes/v2/attribute-mappings.http
 import { HttpV2SourceMapsLive } from "@/routes/v2/source-maps.http"
 import { HttpV2DataSourcesLive } from "@/routes/v2/data-sources.http"
 import { HttpV2IngestRulesLive } from "@/routes/v2/ingest-rules.http"
+import { HttpV2RetentionLive } from "@/routes/v2/retention.http"
 import { HttpV2DashboardsLive } from "@/routes/v2/dashboards.http"
 import { V2TransportErrorBoundaryLive } from "@/routes/v2/error-envelope"
 import { HttpV2ErrorIssuesLive } from "@/routes/v2/error-issues.http"
@@ -200,7 +204,10 @@ const ApiInternalRoutes = HttpApiBuilder.layer(MapleInternalApi).pipe(
 			HttpCloudSecurityLive,
 			HttpSecurityAuditReadsLive,
 			HttpDeviceSecurityLive,
+			HttpComplianceLive,
+			HttpSecurityFindingsLive,
 			HttpDependencyScanLive,
+			HttpRepoScanLive,
 			HttpDigestLive,
 			HttpSavedViewsLive,
 			// Provided here, like the Clerk webhook's revocation sweep: it needs the audit log, which
@@ -261,6 +268,7 @@ const ApiV2Routes = HttpApiBuilder.layer(MapleApiV2).pipe(
 			HttpV2SourceMapsLive,
 			HttpV2DataSourcesLive,
 			HttpV2IngestRulesLive,
+			HttpV2RetentionLive,
 			HttpV2AuditLogLive,
 			HttpV2ScrapeTargetsLive,
 			HttpV2UptimeMonitorsLive,

@@ -227,8 +227,9 @@ const STATEMENT_TYPES: ReadonlyMap<string, string> = new Map([
 
 const STATEMENT_CODES: ReadonlySet<string> = new Set(STATEMENT_TYPES.values())
 
-/** UNSUPPORTED_METHOD also covers server-side limits; only this analyzer complaint is the statement's. */
-const QUALIFIED_MATCHER = /Qualified matcher .* found a non-compound expression/i
+/** UNSUPPORTED_METHOD also covers server-side limits; only these analyzer complaints are the statement's. */
+const CALLER_UNSUPPORTED_METHOD =
+	/Qualified matcher .* found a non-compound expression|Function '\w+' is supported only if second argument is constant or table expression/i
 
 /**
  * The database parsed a caller's statement and refused it: a statement-level exception type, or
@@ -237,7 +238,7 @@ const QUALIFIED_MATCHER = /Qualified matcher .* found a non-compound expression/
  */
 const refusedStatement = ({ code, ruleType, rawMessage }: DatabaseAnswer): boolean =>
 	ruleType === "UNSUPPORTED_METHOD"
-		? QUALIFIED_MATCHER.test(rawMessage)
+		? CALLER_UNSUPPORTED_METHOD.test(rawMessage)
 		: ruleType !== undefined
 			? STATEMENT_TYPES.has(ruleType)
 			: code !== undefined && STATEMENT_CODES.has(code)
@@ -363,11 +364,12 @@ const CLASSIFICATION_RULES: ReadonlyArray<ClassificationRule> = [
 			"BAD_ARGUMENTS",
 		]),
 		// Some Tinybird messages name no exception type at all, so they match by wording:
-		// a nested aggregate (`median(median(x))`) and an IP function fed an empty string.
+		// a nested aggregate (`median(median(x))`), an IP function fed an empty string, and a
+		// rollup's state column read without its -Merge combinator.
 		// `modifiers FINAL`: `FROM t FINAL` on Tinybird, whose tenant filter makes every table a
 		// subquery. Matched by message: its UNSUPPORTED_METHOD type also covers server-side limits.
 		pattern:
-			/There is no supertype|Illegal type .* of argument|Number of arguments doesn't match|Syntax error|Array does not start with '\['|Unknown (?:aggregate )?function|is not under aggregate function|modifiers FINAL are not supported|inside another aggregate function|Neither IPv4 nor IPv6 address/i,
+			/There is no supertype|Illegal type .* of argument|Number of arguments doesn't match|Syntax error|Array does not start with '\['|Unknown (?:aggregate )?function|is not under aggregate function|modifiers FINAL are not supported|inside another aggregate function|Neither IPv4 nor IPv6 address|need to be aggregated by using the -Merge suffix/i,
 		make: (base) => new WarehouseInvalidSqlError(base),
 	},
 	{
@@ -417,7 +419,7 @@ const CLASSIFICATION_RULES: ReadonlyArray<ClassificationRule> = [
 			"THERE_IS_NO_COLUMN",
 			"NOT_FOUND_COLUMN_IN_BLOCK",
 		]),
-		// Newer ClickHouse says `Unknown expression identifier`, which the drift rule's pattern misses.
+		// Newer ClickHouse says `Unknown expression identifier`; the drift rule below matches it too.
 		pattern:
 			/Unknown (?:expression (?:or function )?)?identifier|Missing columns|There is no column|No such column/i,
 		make: (base) => new WarehouseInvalidSqlError(base),
@@ -439,8 +441,9 @@ const CLASSIFICATION_RULES: ReadonlyArray<ClassificationRule> = [
 			"THERE_IS_NO_COLUMN",
 			"NOT_FOUND_COLUMN_IN_BLOCK",
 		]),
+		// Untyped (Tinybird) errors reach here by message alone, newer ClickHouse's wording included.
 		pattern:
-			/Unknown (?:expression or function )?identifier|Missing columns|There is no column|No such column/i,
+			/Unknown (?:expression (?:or function )?)?identifier|Missing columns|There is no column|No such column/i,
 		make: (base) => new WarehouseSchemaDriftError(base),
 	},
 ]

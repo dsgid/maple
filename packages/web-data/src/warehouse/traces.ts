@@ -519,11 +519,24 @@ const GetSpanHierarchyInputSchema = Schema.Struct({
 	timestamp: Schema.optional(Schema.String),
 })
 
-export type GetSpanHierarchyInput = Schema.Schema.Type<typeof GetSpanHierarchyInputSchema>
+export type GetSpanHierarchyInput = typeof GetSpanHierarchyInputSchema.Type
 
 export function getSpanHierarchy({ data }: { data: GetSpanHierarchyInput }) {
 	return getSpanHierarchyEffect({ data })
 }
+
+/** The earliest span's `startTime` as written, each start parsed once. */
+export const earliestStartTime = (spans: ReadonlyArray<Pick<Span, "startTime">>): string | undefined =>
+	Arr.reduce(
+		spans,
+		{ startTime: undefined, epochMs: Number.POSITIVE_INFINITY },
+		(earliest: { startTime: string | undefined; epochMs: number }, span) => {
+			const epochMs = new Date(span.startTime).getTime()
+			return earliest.startTime === undefined || epochMs < earliest.epochMs
+				? { startTime: span.startTime, epochMs }
+				: earliest
+		},
+	).startTime
 
 const getSpanHierarchyEffect = Effect.fn("QueryEngine.getSpanHierarchy")(function* ({
 	data,
@@ -550,14 +563,14 @@ const getSpanHierarchyEffect = Effect.fn("QueryEngine.getSpanHierarchy")(functio
 		}),
 	)
 
+	// A 5k-span trace is a long build: yield between phases so the scheduler can slice it.
+	yield* Effect.yieldNow
 	const spans = dedupeBySpanId(Arr.map(result.data, (raw) => transformSpan(raw as SpanHierarchyRow)))
+	yield* Effect.yieldNow
 	const rootSpans = buildSpanTree(spans)
+	yield* Effect.yieldNow
 	const totalDurationMs = traceWallClockMs(spans)
-	const traceStartTime = !Arr.isReadonlyArrayNonEmpty(spans)
-		? undefined
-		: Arr.reduce(spans, Arr.headNonEmpty(spans), (earliest, candidate) =>
-				new Date(candidate.startTime) < new Date(earliest.startTime) ? candidate : earliest,
-			).startTime
+	const traceStartTime = earliestStartTime(spans)
 
 	return {
 		traceId: input.traceId,
@@ -580,7 +593,7 @@ const GetSpanDetailInputSchema = Schema.Struct({
 	timestamp: Schema.optional(Schema.String),
 })
 
-export type GetSpanDetailInput = Schema.Schema.Type<typeof GetSpanDetailInputSchema>
+export type GetSpanDetailInput = typeof GetSpanDetailInputSchema.Type
 
 export interface SpanDetailResult {
 	spanAttributes: Record<string, string>
@@ -784,7 +797,7 @@ const GetTraceSpanEventsInputSchema = Schema.Struct({
 	totalDurationMs: Schema.Number,
 })
 
-export type GetTraceSpanEventsInput = Schema.Schema.Type<typeof GetTraceSpanEventsInputSchema>
+export type GetTraceSpanEventsInput = typeof GetTraceSpanEventsInputSchema.Type
 
 export function getTraceSpanEvents({ data }: { data: GetTraceSpanEventsInput }) {
 	return getTraceSpanEventsEffect({ data })
@@ -893,7 +906,7 @@ const GetSpanAttributeKeysInputSchema = Schema.Struct({
 	endTime: Schema.optional(WarehouseDateTimeString),
 })
 
-export type GetSpanAttributeKeysInput = Schema.Schema.Type<typeof GetSpanAttributeKeysInputSchema>
+export type GetSpanAttributeKeysInput = typeof GetSpanAttributeKeysInputSchema.Type
 
 export function getSpanAttributeKeys({ data }: { data: GetSpanAttributeKeysInput }) {
 	return getSpanAttributeKeysEffect({ data })
@@ -937,7 +950,7 @@ const GetSpanAttributeValuesInputSchema = Schema.Struct({
 	attributeKey: Schema.String,
 })
 
-export type GetSpanAttributeValuesInput = Schema.Schema.Type<typeof GetSpanAttributeValuesInputSchema>
+export type GetSpanAttributeValuesInput = typeof GetSpanAttributeValuesInputSchema.Type
 
 export function getSpanAttributeValues({ data }: { data: GetSpanAttributeValuesInput }) {
 	return getSpanAttributeValuesEffect({ data })
@@ -985,7 +998,7 @@ const GetResourceAttributeKeysInputSchema = Schema.Struct({
 	endTime: Schema.optional(WarehouseDateTimeString),
 })
 
-export type GetResourceAttributeKeysInput = Schema.Schema.Type<typeof GetResourceAttributeKeysInputSchema>
+export type GetResourceAttributeKeysInput = typeof GetResourceAttributeKeysInputSchema.Type
 
 export function getResourceAttributeKeys({ data }: { data: GetResourceAttributeKeysInput }) {
 	return getResourceAttributeKeysEffect({ data })
@@ -1026,7 +1039,7 @@ const GetResourceAttributeValuesInputSchema = Schema.Struct({
 	attributeKey: Schema.String,
 })
 
-export type GetResourceAttributeValuesInput = Schema.Schema.Type<typeof GetResourceAttributeValuesInputSchema>
+export type GetResourceAttributeValuesInput = typeof GetResourceAttributeValuesInputSchema.Type
 
 export function getResourceAttributeValues({ data }: { data: GetResourceAttributeValuesInput }) {
 	return getResourceAttributeValuesEffect({ data })

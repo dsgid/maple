@@ -68,7 +68,7 @@ const Row = Schema.Struct({
 	count: Schema.optional(Schema.Union([Schema.Number, Schema.NumberFromString])),
 	fingerprintHash: Schema.optional(Schema.String),
 })
-type Row = Schema.Schema.Type<typeof Row>
+type Row = typeof Row.Type
 const decodeRows = Schema.decodeUnknownSync(Schema.Array(Row))
 const decodeEnvelope = Schema.decodeUnknownSync(Schema.Struct({ rows: Schema.Array(Schema.Unknown) }))
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown))
@@ -130,8 +130,8 @@ if (hashed.length > 0) {
 }
 
 const groupBy = <K>(items: ReadonlyArray<Keyed>, key: (k: Keyed) => K) => {
-	const map = new Map<K, Array<Keyed>>()
-	for (const item of items) map.set(key(item), [...(map.get(key(item)) ?? []), item])
+	const map = new Map<K, Arr.NonEmptyArray<Keyed>>()
+	for (const item of items) map.set(key(item), Arr.append(map.get(key(item)) ?? [], item))
 	return map
 }
 

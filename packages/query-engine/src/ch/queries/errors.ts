@@ -3,7 +3,7 @@
 // DSL-based query definitions for error aggregation and timeseries.
 
 import { finiteOrZero } from "./format"
-import { edgeCondition, utcInteriorConditions } from "./rollup-splice"
+import { edgeCondition, hourGrain, utcInteriorConditions } from "./rollup-splice"
 import * as CH from "@maple-dev/effect-orm/expr"
 // From the root, not `/expr`: these overloads take a `CHQuery`, keeping the
 // subquery's params, table names and column types checked.
@@ -43,7 +43,7 @@ import { CHNumber } from "../schema"
 import { DateTimeUtcFromWarehouse } from "../../datetime"
 
 function errorEventsTableForRecentScan(opts: {
-	fingerprintHashes?: readonly string[]
+	fingerprintHashes?: readonly string[] | undefined
 }): typeof Datasources.errorEvents | typeof Datasources.errorEventsByTime {
 	// Fingerprint-filtered lookups align with error_events' key
 	// (OrgId, FingerprintHash, Timestamp). Broad recent-window scans align with
@@ -89,14 +89,14 @@ const fingerprintHashIn = (expr: CH.Expr<number>, hashes: readonly string[]) => 
  * columns on the error-events tables, so they lower to a straight IN list.
  */
 export interface ErrorsSharedFilters {
-	services?: readonly string[]
-	deploymentEnvs?: readonly string[]
-	errorLabels?: readonly string[]
-	serviceVersions?: readonly string[]
-	excludedServices?: readonly string[]
-	excludedDeploymentEnvs?: readonly string[]
-	excludedErrorLabels?: readonly string[]
-	excludedServiceVersions?: readonly string[]
+	services?: readonly string[] | undefined
+	deploymentEnvs?: readonly string[] | undefined
+	errorLabels?: readonly string[] | undefined
+	serviceVersions?: readonly string[] | undefined
+	excludedServices?: readonly string[] | undefined
+	excludedDeploymentEnvs?: readonly string[] | undefined
+	excludedErrorLabels?: readonly string[] | undefined
+	excludedServiceVersions?: readonly string[] | undefined
 }
 
 /**
@@ -179,10 +179,10 @@ export const UNEXPECTED_IDENTITY_MARKERS: readonly string[] = [
 ]
 
 export interface ErrorsByTypeOpts extends ErrorsSharedFilters {
-	rootOnly?: boolean
-	fingerprintHashes?: readonly string[]
-	unexpectedIdentity?: UnexpectedIdentityFilter
-	limit?: number
+	rootOnly?: boolean | undefined
+	fingerprintHashes?: readonly string[] | undefined
+	unexpectedIdentity?: UnexpectedIdentityFilter | undefined
+	limit?: number | undefined
 }
 
 export interface ErrorsByTypeOutput {
@@ -240,7 +240,7 @@ const likeLiteral = (value: string): string => Str.replace(/[\\%_]/g, "\\$&")(va
 
 export interface ErrorsTimeseriesOpts {
 	fingerprintHash: string
-	services?: readonly string[]
+	services?: readonly string[] | undefined
 }
 
 export interface ErrorsTimeseriesOutput {
@@ -287,7 +287,7 @@ export const ErrorsSparkOutputSchema = Schema.Struct({
 	bucket: DateTimeUtcFromWarehouse,
 	count: CHNumber,
 })
-export type ErrorsSparkOutput = Schema.Schema.Type<typeof ErrorsSparkOutputSchema>
+export type ErrorsSparkOutput = typeof ErrorsSparkOutputSchema.Type
 
 export function errorsSparkQuery(opts: ErrorsSparkOpts) {
 	return from(Datasources.errorEvents)
@@ -380,7 +380,7 @@ export const SPAN_HIERARCHY_MAX_SPANS = 5_000
 
 export interface SpanHierarchyOpts {
 	traceId: string
-	spanId?: string
+	spanId?: string | undefined
 	/** Override the default cap for callers that fetch one sentinel row. */
 	limit?: number
 	/**
@@ -663,31 +663,33 @@ export function recentTraceTimeProbeQuery(opts: { traceId: string; endBounded?: 
 // the whole window through the same union.
 
 export interface TracesDurationStatsOpts {
-	serviceName?: string
-	spanName?: string
-	hasError?: boolean
-	minDurationMs?: number
-	maxDurationMs?: number
-	httpMethod?: string
-	httpStatusCode?: string
-	deploymentEnv?: string
+	serviceName?: string | undefined
+	spanName?: string | undefined
+	hasError?: boolean | undefined
+	minDurationMs?: number | undefined
+	maxDurationMs?: number | undefined
+	httpMethod?: string | undefined
+	httpStatusCode?: string | undefined
+	deploymentEnv?: string | undefined
 	namespace?: string
 	/**
 	 * Multi-value spellings, compiled to `IN (...)` against trace_list_mv's
 	 * pre-extracted columns. Each wins over its scalar counterpart when non-empty.
 	 */
-	serviceNames?: readonly string[]
-	spanNames?: readonly string[]
-	httpMethods?: readonly string[]
-	httpStatusCodes?: readonly string[]
-	deploymentEnvs?: readonly string[]
-	namespaces?: readonly string[]
-	matchModes?: {
-		serviceName?: "contains"
-		spanName?: "contains"
-		deploymentEnv?: "contains"
-		serviceNamespace?: "contains"
-	}
+	serviceNames?: readonly string[] | undefined
+	spanNames?: readonly string[] | undefined
+	httpMethods?: readonly string[] | undefined
+	httpStatusCodes?: readonly string[] | undefined
+	deploymentEnvs?: readonly string[] | undefined
+	namespaces?: readonly string[] | undefined
+	matchModes?:
+		| {
+				serviceName?: "contains" | undefined
+				spanName?: "contains" | undefined
+				deploymentEnv?: "contains" | undefined
+				serviceNamespace?: "contains" | undefined
+		  }
+		| undefined
 	/** Read only `trace_list_mv`: for clusters that have not applied migration 0034. */
 	rawOnly?: boolean
 }
@@ -741,8 +743,8 @@ function traceFacetDimensionConditions(
  */
 export function canUseTraceFacetsRollup(
 	opts: TracesDurationStatsOpts & {
-		readonly attributeFilterKey?: string
-		readonly resourceFilterKey?: string
+		readonly attributeFilterKey?: string | undefined
+		readonly resourceFilterKey?: string | undefined
 	},
 ): boolean {
 	return (
@@ -753,6 +755,16 @@ export function canUseTraceFacetsRollup(
 		!opts.resourceFilterKey
 	)
 }
+
+/**
+ * The first hour `trace_facets_hourly` answers: the window's first whole hour, or the oldest
+ * day the rollup's TTL surely still holds, whichever is later. Epoch arithmetic keeps it in UTC.
+ */
+const TRACE_FACETS_ROLLUP_START = `greatest(${hourGrain.firstFullBucket}, toDateTime(intDiv(toUnixTimestamp(now()), 86400) * 86400 - ${(Datasources.TRACE_FACETS_HOURLY_RETENTION_DAYS - 1) * 86400}))`
+
+/** `trace_list_mv` rows the rollup does not answer: its expired hours and the partial end hours. */
+const traceFacetsRawEdgeCondition = (): CH.Condition =>
+	CH.rawCond(`(Timestamp < ${TRACE_FACETS_ROLLUP_START} OR Timestamp >= ${hourGrain.endFloor})`)
 
 /** `trace_list_mv` rows in the window, narrowed to the partial end hours when the rollup has the rest. */
 function traceListWindowConditions(
@@ -766,7 +778,7 @@ function traceListWindowConditions(
 		...traceFacetDimensionConditions($, opts),
 		CH.when(opts.minDurationMs, (v: number) => $.Duration.gte(v * 1000000)),
 		CH.when(opts.maxDurationMs, (v: number) => $.Duration.lte(v * 1000000)),
-		CH.whenTrue(canUseTraceFacetsRollup(opts), () => edgeCondition("Timestamp")),
+		CH.whenTrue(canUseTraceFacetsRollup(opts), traceFacetsRawEdgeCondition),
 	]
 }
 
@@ -776,7 +788,9 @@ function traceFacetsHourlyInteriorConditions(
 ) {
 	return [
 		$.OrgId.eq(orgIdParam),
-		...utcInteriorConditions($.Hour),
+		// The exact complement of `traceFacetsRawEdgeCondition`.
+		$.Hour.gte(CH.rawExpr(TRACE_FACETS_ROLLUP_START, T.dateTime)),
+		$.Hour.lt(CH.rawExpr(hourGrain.endFloor, T.dateTime)),
 		...traceFacetDimensionConditions($, opts),
 	]
 }
@@ -838,14 +852,14 @@ export type TracesFacetDimension =
 	| "serviceNamespace"
 
 export interface TracesFacetsOpts extends TracesDurationStatsOpts {
-	attributeFilterKey?: string
-	attributeFilterValue?: string
-	attributeFilterValueMatchMode?: "contains"
-	resourceFilterKey?: string
-	resourceFilterValue?: string
-	resourceFilterValueMatchMode?: "contains"
+	attributeFilterKey?: string | undefined
+	attributeFilterValue?: string | undefined
+	attributeFilterValueMatchMode?: "contains" | undefined
+	resourceFilterKey?: string | undefined
+	resourceFilterValue?: string | undefined
+	resourceFilterValueMatchMode?: "contains" | undefined
 	/** When set, compile only this dimension's UNION branch (single-list consumers). */
-	facet?: TracesFacetDimension
+	facet?: TracesFacetDimension | undefined
 }
 
 export type TracesFacetsOutput = FacetOutput
@@ -995,8 +1009,8 @@ export function tracesFacetsQuery(opts: TracesFacetsOpts): CHUnionQuery<TracesFa
 }
 
 export interface ErrorsFacetsOpts extends ErrorsSharedFilters {
-	rootOnly?: boolean
-	fingerprintHashes?: readonly string[]
+	rootOnly?: boolean | undefined
+	fingerprintHashes?: readonly string[] | undefined
 }
 
 export type ErrorsFacetsOutput = FacetOutput
@@ -1078,8 +1092,8 @@ export function errorsFacetsQuery(opts: ErrorsFacetsOpts): CHUnionQuery<ErrorsFa
 }
 
 export interface ErrorsSummaryOpts extends ErrorsSharedFilters {
-	rootOnly?: boolean
-	fingerprintHashes?: readonly string[]
+	rootOnly?: boolean | undefined
+	fingerprintHashes?: readonly string[] | undefined
 }
 
 export interface ErrorsSummaryOutput {
@@ -1196,10 +1210,10 @@ export function errorsSummaryQuery(opts: ErrorsSummaryOpts) {
 }
 
 export interface ErrorIssuesOpts {
-	services?: readonly string[]
-	deploymentEnvs?: readonly string[]
-	fingerprintHashes?: readonly string[]
-	exceptionTypes?: readonly string[]
+	services?: readonly string[] | undefined
+	deploymentEnvs?: readonly string[] | undefined
+	fingerprintHashes?: readonly string[] | undefined
+	exceptionTypes?: readonly string[] | undefined
 	limit?: number
 }
 
@@ -1506,7 +1520,7 @@ export const ErrorIssueVersionsSinceOutputSchema = Schema.Struct({
 	serviceVersion: Schema.String,
 	count: CHNumber,
 })
-export type ErrorIssueVersionsSinceOutput = Schema.Schema.Type<typeof ErrorIssueVersionsSinceOutputSchema>
+export type ErrorIssueVersionsSinceOutput = typeof ErrorIssueVersionsSinceOutputSchema.Type
 
 export function errorIssueVersionsSinceQuery(opts: IssueFingerprintsOpts & { limit?: number }) {
 	return (
@@ -1556,10 +1570,10 @@ const httpStatusOf = (current: CH.Expr<string>, legacy: CH.Expr<string>) =>
 
 export interface ErrorDetailTracesOpts {
 	fingerprintHash: string
-	rootOnly?: boolean
-	services?: readonly string[]
+	rootOnly?: boolean | undefined
+	services?: readonly string[] | undefined
 	deploymentEnvs?: readonly string[]
-	limit?: number
+	limit?: number | undefined
 }
 
 export interface ErrorDetailTracesOutput {
@@ -1679,7 +1693,7 @@ export function errorDetailTracesQuery(opts: ErrorDetailTracesOpts) {
 
 export interface ErrorFingerprintSummaryOpts {
 	fingerprintHash: string
-	services?: readonly string[]
+	services?: readonly string[] | undefined
 }
 
 export function errorFingerprintSummaryQuery(opts: ErrorFingerprintSummaryOpts) {

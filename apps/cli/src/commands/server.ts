@@ -26,7 +26,7 @@ import {
 	storeMarkerPath,
 	UNVERSIONED_STORE,
 } from "@maple/local-server/store-version"
-import { durableWrite } from "@maple/local-server/durable-files"
+import { durableJson } from "@maple/local-server/durable-files"
 import {
 	abandonLocalStoreMigration,
 	localMigrationIsIncomplete,
@@ -122,7 +122,6 @@ import {
 	isLoopbackHostname,
 	optionalEnvString,
 } from "@maple/local-server/local-address"
-import { encodeJsonPretty } from "@maple/local-server/json"
 
 const remoteUiUrl = (): Effect.Effect<string, ServerOptionError> =>
 	Effect.flatMap(configuredLocalUiUrl, (configured) =>
@@ -508,7 +507,7 @@ const ensureInitialCheckpoint = (
 	hadLiveData: boolean,
 ): Effect.Effect<Option.Option<number>> =>
 	Effect.gen(function* () {
-		const availability = yield* Effect.promise(() => checkpointAvailability(target.dataDir))
+		const availability = yield* checkpointAvailability(target.dataDir)
 		if (!needsInitialCheckpoint(availability, hadLiveData)) return Option.none<number>()
 
 		yield* Effect.sync(() =>
@@ -643,30 +642,32 @@ const checkpointRefreshLoop = (
 	Effect.gen(function* () {
 		let lastTakenAtMs = Option.getOrUndefined(initialTakenAtMs)
 		const statusUrl = serverUrl(target.host, target.port)
-		while (true) {
-			const backoff = yield* checkpointRefreshBackoff(target.dataDir, interval)
-			const note = formatCheckpointRefreshBackoff(
-				backoff,
-				mapleCommand(
-					"checkpoint",
-					commandScope({ dataDir: target.dataDir, port: target.port, host: target.host }),
-				),
-			)
-			if (note !== null) yield* Effect.sync(() => process.stderr.write(dim(`◌ ${note}\n`)))
-			yield* Effect.sleep(backoff.delay)
-			if (lastTakenAtMs !== undefined) {
-				const status = yield* fetchLocalStatus(statusUrl, "5 seconds")
-				if (!storeChangedSince(Option.getOrUndefined(status), lastTakenAtMs)) {
-					debugLog(
-						"checkpoint refresh skipped",
-						"nothing ingested or deleted since the last checkpoint",
-					)
-					continue
+		return yield* Effect.forever(
+			Effect.gen(function* () {
+				const backoff = yield* checkpointRefreshBackoff(target.dataDir, interval)
+				const note = formatCheckpointRefreshBackoff(
+					backoff,
+					mapleCommand(
+						"checkpoint",
+						commandScope({ dataDir: target.dataDir, port: target.port, host: target.host }),
+					),
+				)
+				if (note !== null) yield* Effect.sync(() => process.stderr.write(dim(`◌ ${note}\n`)))
+				yield* Effect.sleep(backoff.delay)
+				if (lastTakenAtMs !== undefined) {
+					const status = yield* fetchLocalStatus(statusUrl, "5 seconds")
+					if (!storeChangedSince(Option.getOrUndefined(status), lastTakenAtMs)) {
+						debugLog(
+							"checkpoint refresh skipped",
+							"nothing ingested or deleted since the last checkpoint",
+						)
+						return
+					}
 				}
-			}
-			const startedAt = yield* Clock.currentTimeMillis
-			if (yield* takeCheckpointQuietly(target, "refresh")) lastTakenAtMs = startedAt
-		}
+				const startedAt = yield* Clock.currentTimeMillis
+				if (yield* takeCheckpointQuietly(target, "refresh")) lastTakenAtMs = startedAt
+			}),
+		)
 	})
 
 const fileSize = (path: string): number =>
@@ -791,41 +792,50 @@ const startDetached = (options: DetachedStart) =>
 		// One span for the whole readiness wait, never one per probe.
 		const readiness = yield* Effect.gen(function* () {
 			const startedAt = yield* Clock.currentTimeMillis
-			let noticed = false
-			for (
-				let attempt = 1;
-				(yield* Clock.currentTimeMillis) - startedAt < BACKGROUND_READY_TIMEOUT_MS;
-				attempt++
-			) {
-				yield* Effect.sleep(`${BACKGROUND_READY_POLL_MS} millis`)
-				if (!childRunning()) {
-					yield* Effect.annotateCurrentSpan({
-						"maple.server.probe_attempt": attempt,
-						"maple.server.exited_early": true,
-					})
-					return { kind: "exited" } satisfies ChildReadiness
-				}
-				const status = yield* fetchLocalStatus(probeAddr)
-				// Fallback for a server without `/local/status`: the discovery file
-				// is only written once the child is listening.
-				const discovery: Option.Option<ServerDiscovery> = Option.isSome(status)
-					? Option.none()
-					: yield* readDiscovery(serverDiscoveryPath(options.dataDir))
-				if (
-					(Option.isSome(status) && status.value.pid === child.pid) ||
-					(Option.isSome(discovery) && discovery.value.pid === child.pid)
-				) {
-					yield* Effect.annotateCurrentSpan({ "maple.server.probe_attempt": attempt })
-					return { kind: "ready" } satisfies ChildReadiness
-				}
-				if (!noticed && (yield* Clock.currentTimeMillis) - startedAt > BACKGROUND_SLOW_NOTICE_MS) {
-					noticed = true
-					yield* Effect.sync(() =>
-						process.stderr.write(dim("◌ still opening the store (large stores take longer)…\n")),
-					)
-				}
-			}
-			return { kind: "timeout" } satisfies ChildReadiness
+			// Recursion depth is bounded by the readiness timeout over the poll interval.
+			const probe = (
+				attempt: number,
+				noticed: boolean,
+			): Effect.Effect<ChildReadiness, never, HttpClient.HttpClient> =>
+				Effect.gen(function* () {
+					if ((yield* Clock.currentTimeMillis) - startedAt >= BACKGROUND_READY_TIMEOUT_MS) {
+						return { kind: "timeout" } satisfies ChildReadiness
+					}
+					yield* Effect.sleep(`${BACKGROUND_READY_POLL_MS} millis`)
+					if (!childRunning()) {
+						yield* Effect.annotateCurrentSpan({
+							"maple.server.probe_attempt": attempt,
+							"maple.server.exited_early": true,
+						})
+						return { kind: "exited" } satisfies ChildReadiness
+					}
+					const status = yield* fetchLocalStatus(probeAddr)
+					// Fallback for a server without `/local/status`: the discovery file
+					// is only written once the child is listening.
+					const discovery: Option.Option<ServerDiscovery> = Option.isSome(status)
+						? Option.none()
+						: yield* readDiscovery(serverDiscoveryPath(options.dataDir))
+					if (
+						(Option.isSome(status) && status.value.pid === child.pid) ||
+						(Option.isSome(discovery) && discovery.value.pid === child.pid)
+					) {
+						yield* Effect.annotateCurrentSpan({ "maple.server.probe_attempt": attempt })
+						return { kind: "ready" } satisfies ChildReadiness
+					}
+					if (
+						!noticed &&
+						(yield* Clock.currentTimeMillis) - startedAt > BACKGROUND_SLOW_NOTICE_MS
+					) {
+						yield* Effect.sync(() =>
+							process.stderr.write(
+								dim("◌ still opening the store (large stores take longer)…\n"),
+							),
+						)
+						return yield* probe(attempt + 1, true)
+					}
+					return yield* probe(attempt + 1, noticed)
+				})
+			return yield* probe(1, false)
 		}).pipe(Effect.withSpan("server.wait_ready", { attributes: { "server.address": probeAddr } }))
 
 		if (readiness.kind === "exited") {
@@ -1063,15 +1073,16 @@ export const start = Command.make("start", {
 					// before reset, compatibility, dirty-store, or directory creation logic.
 					yield* reconcileCheckpointRecovery(dataDir)
 
-					const migrationIncomplete = yield* Effect.tryPromise({
-						try: () => localMigrationIsIncomplete(dataDir),
-						catch: (error) =>
-							new LocalStoreMigrationError({
-								dataDir,
-								phase: "read-journal",
-								message: `cannot read the local migration journal: ${describeError(error)}`,
-							}),
-					})
+					const migrationIncomplete = yield* localMigrationIsIncomplete(dataDir).pipe(
+						Effect.mapError(
+							(error) =>
+								new LocalStoreMigrationError({
+									dataDir,
+									phase: "read-journal",
+									message: `cannot read the local migration journal: ${describeError(error)}`,
+								}),
+						),
+					)
 					if (migrationIncomplete && !a.reset) {
 						return yield* new LocalStoreMigrationError({
 							dataDir,
@@ -1085,15 +1096,16 @@ export const start = Command.make("start", {
 						})
 					}
 					if (migrationIncomplete) {
-						yield* Effect.tryPromise({
-							try: () => abandonLocalStoreMigration(dataDir),
-							catch: (error) =>
-								new LocalStoreMigrationError({
-									dataDir,
-									phase: "preserve",
-									message: `could not preserve the unfinished migration before reset: ${describeError(error)}`,
-								}),
-						})
+						yield* abandonLocalStoreMigration(dataDir).pipe(
+							Effect.mapError(
+								(error) =>
+									new LocalStoreMigrationError({
+										dataDir,
+										phase: "preserve",
+										message: `could not preserve the unfinished migration before reset: ${describeError(error)}`,
+									}),
+							),
+						)
 					}
 
 					if (a.reset) {
@@ -1147,9 +1159,7 @@ export const start = Command.make("start", {
 												: ""),
 									})
 								case "dirty": {
-									const availability = yield* Effect.promise(() =>
-										checkpointAvailability(dataDir),
-									)
+									const availability = yield* checkpointAvailability(dataDir)
 									return yield* new LocalStoreDirtyError({
 										dataDir,
 										policy: "fail",
@@ -1182,7 +1192,7 @@ export const start = Command.make("start", {
 					const blocker = yield* storeBlocker(dataDir)
 					if (blocker?.kind === "dirty" && onDirtyStore !== "fail") {
 						if (onDirtyStore === "restore-checkpoint") {
-							const availability = yield* Effect.promise(() => checkpointAvailability(dataDir))
+							const availability = yield* checkpointAvailability(dataDir)
 							if (!availability.available) {
 								return yield* new LocalStoreDirtyError({
 									dataDir,
@@ -1251,13 +1261,17 @@ export const start = Command.make("start", {
 							),
 						),
 						// None when offline: only the same-origin bundled UI is trusted.
-						corsOrigin: hostedUiUrl === undefined ? undefined : hostedUiOrigin(hostedUiUrl),
+						...(hostedUiUrl === undefined
+							? undefined
+							: { corsOrigin: hostedUiOrigin(hostedUiUrl) }),
 						advertiseHost,
 						port: a.port,
 						dataDir,
-						configFile: chdbConfigFile,
-						minimumRawTelemetryRetentionDays: requestedRetentionDays,
-						assets,
+						...(chdbConfigFile === undefined ? undefined : { configFile: chdbConfigFile }),
+						...(requestedRetentionDays === undefined
+							? undefined
+							: { minimumRawTelemetryRetentionDays: requestedRetentionDays }),
+						...(assets === undefined ? undefined : { assets }),
 						auth,
 						projectors,
 						telemetryLayer: TelemetryLayer,
@@ -1278,19 +1292,13 @@ export const start = Command.make("start", {
 					}
 					const startedAt = yield* Effect.map(DateTime.now, DateTime.formatIso)
 					yield* Effect.acquireRelease(
-						Effect.tryPromise({
-							try: () =>
-								durableWrite(
-									discoveryPath,
-									`${encodeJsonPretty({
-										pid: process.pid,
-										url: probeAddr,
-										dataDir,
-										startedAt,
-									} satisfies ServerDiscovery)}\n`,
-								),
-							catch: stateFileError(discoveryPath, "write"),
-						}).pipe(
+						durableJson(discoveryPath, {
+							pid: process.pid,
+							url: probeAddr,
+							dataDir,
+							startedAt,
+						} satisfies ServerDiscovery).pipe(
+							Effect.mapError(stateFileError(discoveryPath, "write")),
 							Effect.catch((error) =>
 								Effect.sync(() => process.stderr.write(dim(`◌ ${error.message}\n`))),
 							),
@@ -1374,11 +1382,13 @@ const statusConfirmsPid = (
 			...(Option.isSome(discovery) && discovery.value.pid === pid ? [discovery.value.url] : []),
 			serverProbeUrl(probeHost, scope.port ?? DEFAULT_LOCAL_PORT),
 		]
-		for (const url of urls) {
-			const status = yield* fetchLocalStatus(url, "1 second")
-			if (Option.isSome(status) && status.value.pid === pid) return true
-		}
-		return false
+		const match = yield* Effect.findFirst(urls, (url) =>
+			Effect.map(
+				fetchLocalStatus(url, "1 second"),
+				(status) => Option.isSome(status) && status.value.pid === pid,
+			),
+		)
+		return Option.isSome(match)
 	})
 
 export const stop = Command.make("stop", { dataDir: dataDirFlag }).pipe(
@@ -1441,37 +1451,49 @@ export const stop = Command.make("stop", { dataDir: dataDirFlag }).pipe(
 				),
 			)
 
-			let waitingNoted = checkpointRunning
-			// The ordinary budget restarts once a running checkpoint releases the lock.
-			let deadline = STOP_TIMEOUT_MS
-			for (let elapsed = 0; signalled; elapsed += STOP_POLL_MS) {
-				yield* Effect.sleep(`${STOP_POLL_MS} millis`)
-				if (!isProcessAlive(pid)) break
-				// One dot per half-second regardless of the poll rate.
-				if (elapsed % 500 === 0) yield* Effect.sync(() => process.stderr.write(dim(".")))
-				const busy = maintenanceInProgress(dataDir)
-				if (busy) deadline = elapsed + STOP_TIMEOUT_MS
-				if (busy && !waitingNoted) {
-					waitingNoted = true
-					yield* Effect.sync(() =>
-						process.stderr.write(
-							dim("\n◌ a checkpoint is in progress, waiting for it to finish"),
-						),
-					)
-				}
-				if (elapsed >= Math.min(deadline, STOP_CHECKPOINT_TIMEOUT_MS)) {
-					yield* Effect.sync(() => process.stderr.write("\n"))
-					return yield* new ServerStopTimeoutError({
-						pid,
-						timeoutMs: busy ? STOP_CHECKPOINT_TIMEOUT_MS : STOP_TIMEOUT_MS,
-						message: busy
-							? `maple (PID ${pid}) is still finishing a checkpoint and exits once it completes; ` +
-								`run \`${mapleCommand("stop", scope)}\` again to keep waiting.`
-							: `maple did not stop within ${STOP_TIMEOUT_MS / 1000}s. As a last resort, ` +
-								`\`kill -9 ${pid}\`; the next start will then find the store not cleanly closed.`,
-					})
-				}
+			interface StopWait {
+				readonly elapsed: number
+				readonly deadline: number
+				readonly waitingNoted: boolean
 			}
+			// Tail recursion through flatMap keeps a long checkpoint wait stack-flat.
+			const waitForExit = (wait: StopWait): Effect.Effect<void, ServerStopTimeoutError> =>
+				Effect.gen(function* () {
+					const { elapsed } = wait
+					yield* Effect.sleep(`${STOP_POLL_MS} millis`)
+					if (!isProcessAlive(pid)) return Option.none<StopWait>()
+					// One dot per half-second regardless of the poll rate.
+					if (elapsed % 500 === 0) yield* Effect.sync(() => process.stderr.write(dim(".")))
+					const busy = maintenanceInProgress(dataDir)
+					// The ordinary budget restarts once a running checkpoint releases the lock.
+					const deadline = busy ? elapsed + STOP_TIMEOUT_MS : wait.deadline
+					if (busy && !wait.waitingNoted) {
+						yield* Effect.sync(() =>
+							process.stderr.write(
+								dim("\n◌ a checkpoint is in progress, waiting for it to finish"),
+							),
+						)
+					}
+					if (elapsed >= Math.min(deadline, STOP_CHECKPOINT_TIMEOUT_MS)) {
+						yield* Effect.sync(() => process.stderr.write("\n"))
+						return yield* new ServerStopTimeoutError({
+							pid,
+							timeoutMs: busy ? STOP_CHECKPOINT_TIMEOUT_MS : STOP_TIMEOUT_MS,
+							message: busy
+								? `maple (PID ${pid}) is still finishing a checkpoint and exits once it completes; ` +
+									`run \`${mapleCommand("stop", scope)}\` again to keep waiting.`
+								: `maple did not stop within ${STOP_TIMEOUT_MS / 1000}s. As a last resort, ` +
+									`\`kill -9 ${pid}\`; the next start will then find the store not cleanly closed.`,
+						})
+					}
+					return Option.some({
+						elapsed: elapsed + STOP_POLL_MS,
+						deadline,
+						waitingNoted: wait.waitingNoted || busy,
+					})
+				}).pipe(Effect.flatMap(Option.match({ onNone: () => Effect.void, onSome: waitForExit })))
+			if (signalled)
+				yield* waitForExit({ elapsed: 0, deadline: STOP_TIMEOUT_MS, waitingNoted: checkpointRunning })
 
 			const current = yield* readPidSnapshot(pidPath)
 			if (Option.isSome(current) && current.value.pid === pid)
@@ -1512,15 +1534,16 @@ export const reset = Command.make("reset", { dataDir: dataDirFlag, yes: yesFlag 
 						claimPidFileExclusive(serverPidPath(dataDir), { busy: runningRefusal(scope) }),
 						() => releasePidFile(serverPidPath(dataDir)),
 					)
-					const abandonedMigration = yield* Effect.tryPromise({
-						try: () => abandonLocalStoreMigration(dataDir),
-						catch: (error) =>
-							new LocalStoreMigrationError({
-								dataDir,
-								phase: "preserve",
-								message: `could not preserve the unfinished migration before reset: ${describeError(error)}`,
-							}),
-					})
+					const abandonedMigration = yield* abandonLocalStoreMigration(dataDir).pipe(
+						Effect.mapError(
+							(error) =>
+								new LocalStoreMigrationError({
+									dataDir,
+									phase: "preserve",
+									message: `could not preserve the unfinished migration before reset: ${describeError(error)}`,
+								}),
+						),
+					)
 					const { preserved } = yield* resetLiveStorePreservingCheckpoints(dataDir)
 					yield* Effect.sync(() =>
 						process.stderr.write(
@@ -1643,7 +1666,7 @@ export const restore = Command.make("restore", {
 					yield* reconcileCheckpointRecovery(dataDir)
 
 					// Fail fast, and legibly, when there is nothing to restore.
-					const availability = yield* Effect.promise(() => checkpointAvailability(dataDir))
+					const availability = yield* checkpointAvailability(dataDir)
 					if (!availability.available) {
 						return yield* new CheckpointUnavailableError({
 							dataDir,
