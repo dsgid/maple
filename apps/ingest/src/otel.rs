@@ -16,6 +16,17 @@ pub struct ResourceConfig {
     pub host_attributes: Vec<KeyValue>,
 }
 
+/// DSG: lets a deployment name Maple's own ingest telemetry (for example
+/// `maple-ingest-prod`, like the dashboards' `<app>-<tier>-<env>`) without a
+/// rebuild. Unset keeps the upstream value; a set but empty value is kept as
+/// empty, which drops the namespace. Read once at startup.
+pub fn identity_override(var: &str, default: &'static str) -> &'static str {
+    match env::var(var) {
+        Ok(value) => Box::leak(value.trim().to_owned().into_boxed_str()),
+        Err(_) => default,
+    }
+}
+
 pub fn build_resource(cfg: ResourceConfig) -> Resource {
     let mut attrs = vec![
         KeyValue::new("service.name", cfg.service_name),
