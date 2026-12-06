@@ -60,6 +60,7 @@ use maple_ingest::host_identity;
 use maple_ingest::ingest_rules::{self, IngestSignal, RuleStats};
 use maple_ingest::metrics;
 use maple_ingest::otel::{
+    identity_override,
     accept_internal_span, auth_internal_span, build_resource, decode_internal_span,
     entitlement_internal_span, forward_client_span, grpc_server_span, parse_internal_span,
     record_stage_error, rejection_loses_data, resolve_config_internal_span, ResourceConfig,
@@ -2953,8 +2954,8 @@ fn init_tracing(
     }
 
     let resource = build_resource(ResourceConfig {
-        service_name: "ingest",
-        service_namespace: "core",
+        service_name: identity_override("MAPLE_INGEST_SERVICE_NAME", "ingest"),
+        service_namespace: identity_override("MAPLE_INGEST_SERVICE_NAMESPACE", "core"),
         service_version: env!("CARGO_PKG_VERSION"),
         service_instance_id: service_instance_id.to_owned(),
         deployment_env,
@@ -3121,8 +3122,8 @@ fn init_metrics(
     }
 
     let resource = build_resource(ResourceConfig {
-        service_name: "ingest",
-        service_namespace: "core",
+        service_name: identity_override("MAPLE_INGEST_SERVICE_NAME", "ingest"),
+        service_namespace: identity_override("MAPLE_INGEST_SERVICE_NAMESPACE", "core"),
         service_version: env!("CARGO_PKG_VERSION"),
         service_instance_id: service_instance_id.to_owned(),
         deployment_env,
@@ -3186,8 +3187,8 @@ fn init_usage_metrics(
     }
 
     let resource = build_resource(ResourceConfig {
-        service_name: "ingest",
-        service_namespace: "core",
+        service_name: identity_override("MAPLE_INGEST_SERVICE_NAME", "ingest"),
+        service_namespace: identity_override("MAPLE_INGEST_SERVICE_NAMESPACE", "core"),
         service_version: env!("CARGO_PKG_VERSION"),
         service_instance_id: service_instance_id.to_owned(),
         deployment_env,
