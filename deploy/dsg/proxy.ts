@@ -16,7 +16,6 @@ const serveWeb = async (pathname: string): Promise<Response> => {
 	return new Response(Bun.file(`${webDist}/index.html`), { headers: { "cache-control": "no-cache" } })
 }
 // Routes are "host/prefix" -> port. The longest prefix wins and is stripped before forwarding.
-const hasRoute = (host: string, path: string) => lookup(host, path) !== undefined
 const lookup = (host: string, path: string): { port: number; path: string } | undefined => {
 	const routes: Record<string, number> = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}
 	let best: { port: number; prefix: string } | undefined
@@ -30,14 +29,25 @@ const lookup = (host: string, path: string): { port: number; path: string } | un
 	}
 	return best && { port: best.port, path: path.slice(best.prefix.length) || "/" }
 }
+// `/mcp` and the chat paths belong to maple-ai, but the routes file only knows `/api` (alchemy
+// registers ai under its own dev host). api forwards these paths to ai over its service binding,
+// so send them to api with the path intact instead of falling through to the web client.
+const AI_PATH = /^\/(?:mcp(?:\/|$)|api\/chat\/|internal\/chat\/|internal\/mcp\/)/
+const aiForward = (host: string, pathname: string): { port: number; path: string } | undefined => {
+	if (!AI_PATH.test(pathname)) return undefined
+	const api = lookup(host, "/api")
+	return api && { port: api.port, path: pathname }
+}
 type WsData = { target: string; protocols: string[]; upstream?: WebSocket; queue: (string | Buffer)[] }
 Bun.serve<WsData>({
 	port: Number(process.env.PROXY_PORT ?? 8088),
 	async fetch(req, server) {
 		const url = new URL(req.url)
-		if (webDist && url.hostname === webHost && req.headers.get("upgrade") === null && !hasRoute(url.hostname, url.pathname)) return serveWeb(url.pathname)
-		const route = lookup(url.hostname, url.pathname)
-		if (!route) return new Response(`no route for ${url.hostname}${url.pathname}`, { status: 502 })
+		const route = lookup(url.hostname, url.pathname) ?? aiForward(url.hostname, url.pathname)
+		if (!route) {
+			if (webDist && url.hostname === webHost && req.headers.get("upgrade") === null) return serveWeb(url.pathname)
+			return new Response(`no route for ${url.hostname}${url.pathname}`, { status: 502 })
+		}
 		const { port } = route
 		if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
 			const protocols = (req.headers.get("sec-websocket-protocol") ?? "").split(",").map((s) => s.trim()).filter(Boolean)
