@@ -1,14 +1,12 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
+import { Component } from "effect/ui"
 import { toLoadFailure } from "@maple/views/data/load-failure"
-import { Array as Arr, Effect, String as Str } from "effect"
-import { defineNativePage } from "../../native/island"
-import { metricsBrowsePageSpec } from "../../native/pages/metrics"
-import { CATALOG, fixtureSparklines, MANY, metricRow, SUMMARY } from "../../native/pages/metrics/fixture-data"
-import { type MetricsBrowseAnswers, metricsBrowseIslandLayers } from "../../native/pages/metrics/fixtures"
-import { MetricsBrowsePageNoDeps } from "../../native/pages/metrics/MetricsBrowsePage"
-import type { MetricRow } from "../../native/pages/metrics/shared"
+import { Number as Num, Array as Arr, Effect, String as Str } from "effect"
+import { defineNativePage } from "../../island"
+import { metricsBrowsePageSpec } from "../../pages/metrics"
+import { CATALOG, fixtureSparklines, MANY, metricRow, SUMMARY } from "../../pages/metrics/fixture-data"
+import { type MetricsBrowseAnswers, metricsBrowseIslandLayers } from "../../pages/metrics/fixtures"
+import { MetricsBrowsePageNoDeps } from "../../pages/metrics/MetricsBrowsePage"
+import type { MetricRow } from "../../pages/metrics/shared"
 import { AppRoute } from "../../route"
 import type { MetricsSearch } from "../../route/search"
 import type { LabData } from "../lab-state"
@@ -44,12 +42,12 @@ const SEARCH = {
 const WORST: ReadonlyArray<MetricRow> = Arr.map(Arr.range(1, 40), (index) =>
 	metricRow(
 		`k8s.container.ephemeral_storage.request.utilization.by_namespace_and_workload_${index}`,
-		index % 3 === 0 ? "sum" : index % 3 === 1 ? "gauge" : "histogram",
+		Num.remainder(index, 3) === 0 ? "sum" : Num.remainder(index, 3) === 1 ? "gauge" : "histogram",
 		{
 			serviceName: `payments-reconciliation-worker-eu-central-${index}`,
 			metricDescription:
 				"The share of the requested ephemeral storage each container uses, reported by the kubelet stats receiver every 30 seconds.",
-			dataPointCount: 98_765_432 * index,
+			dataPointCount: Num.multiply(98_765_432, index),
 		},
 	),
 )

@@ -1,5 +1,5 @@
 import * as PG from "@maple-dev/effect-orm/postgres"
-import { OrgSupportChannels, type OrgSupportChannelRow } from "@maple/db/tables"
+import { OrgSupportChannels } from "@maple/db/tables"
 import type { OrgId, UserId, TenantContext } from "@maple/domain/http"
 import {
 	SupportChannelBusyError,
@@ -8,6 +8,7 @@ import {
 	SupportChannelUnavailableError,
 } from "@maple/domain/support-channel"
 import {
+	Number as Num,
 	Array as Arr,
 	Clock,
 	Context,
@@ -24,6 +25,12 @@ import { Database } from "@maple/backend/platform/DatabaseLive"
 import { makeDbExecute } from "@maple/backend/platform/db-execute"
 import { OrgMembersService } from "@maple/backend/services/org/OrgMembersService"
 import { OrganizationService } from "@maple/backend/services/org/OrganizationService"
+import {
+	makeSupportChannelReads,
+	persistenceError,
+	type SupportChannelView,
+	toActive,
+} from "./SupportChannelReads"
 import { SupportSlackClient } from "./SupportSlackClient"
 
 /** Slack reads `<…>` as a mention or link and `&` as an entity, so a customer's text is escaped. */
@@ -50,15 +57,15 @@ export const supportChannelName = (orgName: string | null, orgId: string, attemp
 		),
 	)
 	const base = `maple-${slug.length > 0 ? slug : Str.replace(/[^a-z0-9_-]+/g, "")(Str.toLowerCase(orgId))}`
-	const suffix = attempt === 0 ? "" : `-${attempt + 1}`
-	return `${Str.replace(/-$/, "")(Str.slice(0, 80 - suffix.length)(base))}${suffix}`
+	const suffix = attempt === 0 ? "" : `-${Num.increment(attempt)}`
+	return `${Str.replace(/-$/, "")(Str.slice(0, Num.subtract(80, suffix.length))(base))}${suffix}`
 }
 
 /** How long a creation may sit unfinished before another request may take it over. */
-export const CREATE_LEASE_MS = 2 * 60 * 1000
+export const CREATE_LEASE_MS = Num.multiply(Num.multiply(2, 60), 1000)
 
 /** Upper bound on the Slack side of creation; must stay well under the lease. */
-const CREATE_TIMEOUT_MS = 60 * 1000
+const CREATE_TIMEOUT_MS = Num.multiply(60, 1000)
 
 /** `name_taken` retries before giving up; each adds a numeric suffix. */
 const MAX_NAME_ATTEMPTS = 5
@@ -79,15 +86,7 @@ interface SlackChannelRef {
 	readonly name: string
 }
 
-export type SupportChannelView =
-	| { readonly status: "unavailable" }
-	| { readonly status: "not_created" }
-	| {
-			readonly status: "active"
-			readonly channelId: string
-			readonly channelName: string
-			readonly createdAtMs: number
-	  }
+export type { SupportChannelView } from "./SupportChannelReads"
 
 export type ActiveSupportChannel = Extract<SupportChannelView, { status: "active" }>
 
@@ -122,23 +121,6 @@ export interface SupportChannelServiceApi {
 	) => Effect.Effect<void, SupportChannelUnavailableError>
 }
 
-const toActive = (row: OrgSupportChannelRow): SupportChannelView =>
-	row.slackChannelId !== null && row.slackChannelName !== null
-		? {
-				status: "active",
-				channelId: row.slackChannelId,
-				channelName: row.slackChannelName,
-				createdAtMs: row.createdAt,
-			}
-		: { status: "not_created" }
-
-const persistenceError = (operation: string) => (cause: unknown) =>
-	new SupportChannelUnavailableError({
-		message: "Support channel persistence failed",
-		operation,
-		cause,
-	})
-
 const make = Effect.gen(function* () {
 	const database = yield* Database
 	const dbExecute = (operation: string) =>
@@ -148,23 +130,7 @@ const make = Effect.gen(function* () {
 	const organizations = yield* OrganizationService
 	const random = yield* SecureRandom.SecureRandom
 
-	const findRow = (orgId: OrgId) =>
-		dbExecute("find")((db) =>
-			db.run(
-				PG.from(OrgSupportChannels)
-					.select()
-					.where(($) => [$.orgId.eq(orgId)]),
-			),
-		).pipe(Effect.map((rows) => Option.fromNullishOr(rows[0])))
-
-	const retrieve = Effect.fn("SupportChannelService.retrieve")(function* (orgId: OrgId) {
-		if (!slack.configured) return { status: "unavailable" } satisfies SupportChannelView
-		const row = yield* findRow(orgId)
-		return Option.match(row, {
-			onNone: (): SupportChannelView => ({ status: "not_created" }),
-			onSome: toActive,
-		})
-	})
+	const { find, retrieve } = makeSupportChannelReads(database, slack.configured)
 
 	/**
 	 * Insert the reservation row, or take over a stale one. Answers the reservation id this call
@@ -201,7 +167,7 @@ const make = Effect.gen(function* () {
 					.where(($) => [
 						$.orgId.eq(orgId),
 						$.slackChannelId.isNull(),
-						PG.or($.reservedAt.isNull(), $.reservedAt.lt(now - CREATE_LEASE_MS)),
+						PG.or($.reservedAt.isNull(), $.reservedAt.lt(Num.subtract(now, CREATE_LEASE_MS))),
 					])
 					.returning("orgId"),
 			),
@@ -256,10 +222,11 @@ const make = Effect.gen(function* () {
 						(channel) => channel.name === name && channel.creator === botUserId,
 					)
 					const next = response.response_metadata?.next_cursor ?? ""
-					const more = Option.isNone(found) && next !== "" && page + 1 < MAX_CHANNEL_PAGES
+					const more =
+						Option.isNone(found) && next !== "" && Num.increment(page) < MAX_CHANNEL_PAGES
 					return [
 						Option.toArray(found),
-						more ? Option.some({ page: page + 1, cursor: next }) : Option.none(),
+						more ? Option.some({ page: Num.increment(page), cursor: next }) : Option.none(),
 					] as const
 				}),
 			)
@@ -360,18 +327,13 @@ const make = Effect.gen(function* () {
 		orgId: OrgId,
 		userId: UserId,
 	) {
-		const existing = yield* findRow(orgId)
-		if (Option.isSome(existing)) {
-			const view = toActive(existing.value)
-			if (view.status === "active") return { view, created: false }
-		}
+		const existing = yield* find(orgId)
+		if (existing.status === "active") return { view: existing, created: false }
 		const reservation = yield* reserve(orgId, userId)
 		if (Option.isNone(reservation)) {
 			// Lost the race: the winner may have finished between our read and our insert.
-			const row = yield* findRow(orgId)
-			const view = Option.map(row, toActive)
-			if (Option.isSome(view) && view.value.status === "active")
-				return { view: view.value, created: false }
+			const view = yield* find(orgId)
+			if (view.status === "active") return { view, created: false }
 			return yield* new SupportChannelBusyError({
 				message: `Support channel for ${orgId} is being created`,
 			})

@@ -1,13 +1,11 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { alertDialogMediaStyles } from "../ui/alert-dialog.styles"
+import { alertDialogMediaStyles } from "./alert-dialog.styles"
 import {
 	confirmDialogIconDestructiveStyles,
 	confirmDialogMediaDestructiveStyles,
-} from "../ui/confirm-dialog.styles"
+} from "./confirm-dialog.styles"
 import { Button } from "./Button"
 import { Dialog } from "./Dialog"
 import { DialogDescription, DialogFooter, DialogHeader, DialogPortal, DialogTitle } from "./DialogView"

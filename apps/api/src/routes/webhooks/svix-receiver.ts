@@ -1,4 +1,4 @@
-import { Clock, Effect, Option, Redacted, Result } from "effect"
+import { Number as Num, Clock, Effect, Option, Redacted, Result } from "effect"
 import { HttpServerResponse, type HttpServerRequest } from "effect/http"
 import { readBoundedText } from "@maple/backend/http/bounded-body"
 import {
@@ -6,6 +6,7 @@ import {
 	readSvixHeaders,
 	verifySvixSignature,
 } from "@maple/backend/services/product-events/svix"
+import { textResponse } from "./responses"
 
 /**
  * Shared receive step for Svix-delivered webhooks (Clerk, Autumn); authenticity is the Svix
@@ -14,13 +15,11 @@ import {
  */
 
 /** Clerk and Autumn events are a few KB; anything this large is not one of them. */
-export const SVIX_WEBHOOK_MAX_BYTES = 1024 * 1024
+export const SVIX_WEBHOOK_MAX_BYTES = Num.multiply(1024, 1024)
 
 export type SvixReceiveOutcome =
 	| { readonly _tag: "verified"; readonly body: string; readonly messageId: string }
 	| { readonly _tag: "rejected"; readonly response: HttpServerResponse.HttpServerResponse }
-
-const textResponse = (body: string, status: number) => HttpServerResponse.text(body, { status })
 
 export const receiveSvixWebhook = (options: {
 	readonly provider: "clerk" | "autumn"

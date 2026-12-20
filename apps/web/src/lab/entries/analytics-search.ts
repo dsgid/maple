@@ -1,15 +1,13 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
+import { Component } from "effect/ui"
 import { type LoadFailure, toLoadFailure } from "@maple/views/data/load-failure"
-import { Array as Arr, Effect, Option, Order } from "effect"
-import { defineNativePage } from "../../native/island"
-import { analyticsPageSpec } from "../../native/pages/analytics"
-import { AnalyticsPageNoDeps } from "../../native/pages/analytics/AnalyticsPage"
-import { analyticsIslandLayers } from "../../native/pages/analytics/fixtures"
-import type { Search } from "../../native/pages/analytics/reads"
-import type { SearchMetrics } from "../../native/pages/analytics/search-metrics"
-import type { AnalyticsSlot } from "../../native/queries/analytics"
+import { Number as Num, Array as Arr, Effect, Option, Order } from "effect"
+import { defineNativePage } from "../../island"
+import { analyticsPageSpec } from "../../pages/analytics"
+import { AnalyticsPageNoDeps } from "../../pages/analytics/AnalyticsPage"
+import { analyticsIslandLayers } from "../../pages/analytics/fixtures"
+import type { Search } from "../../pages/analytics/reads"
+import type { SearchMetrics } from "../../pages/analytics/search-metrics"
+import type { AnalyticsSlot } from "../../queries/analytics"
 import { AppRoute } from "../../route"
 import {
 	OVERVIEW_BREAKDOWNS,
@@ -158,7 +156,7 @@ const answerOf =
 								conversions:
 									args["conversionEvent"] === undefined
 										? null
-										: Math.round(row.sessions * 0.06),
+										: Num.round(Num.multiply(row.sessions, 0.06), 0),
 							})),
 				)
 			default:

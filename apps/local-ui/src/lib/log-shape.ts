@@ -4,10 +4,10 @@
 // list rows and the detail drawer share one decoded, identity-stable value.
 
 import { SpanId, TraceId } from "@maple/domain"
-import { warehouseDateTimeToIso } from "@maple/query-engine"
+import { warehouseDateTimeToIso } from "@maple/query-client"
 import type { LogsListOutput } from "@maple/query-engine/ch"
 import { parseAttributes } from "@maple/ui/lib/span-tree"
-import type { LogRecord } from "@maple/views/ui/logs/log-row-view"
+import type { LogRecord } from "@maple/views/kit/logs/log-row-view"
 import { Option, Schema } from "effect"
 
 /** One log row, attribute maps already decoded. */
@@ -20,6 +20,8 @@ export const LocalLog = Schema.Struct({
 	body: Schema.String,
 	traceId: Schema.String,
 	spanId: Schema.String,
+	scopeName: Schema.String,
+	scopeVersion: Schema.String,
 	recordIdentity: Schema.String,
 	logAttributes: Schema.Record(Schema.String, Schema.String),
 	resourceAttributes: Schema.Record(Schema.String, Schema.String),
@@ -35,6 +37,8 @@ export function normalizeLog(row: LogsListOutput): LocalLog {
 		body: row.body,
 		traceId: row.traceId,
 		spanId: row.spanId,
+		scopeName: row.scopeName,
+		scopeVersion: row.scopeVersion,
 		recordIdentity: row.recordIdentity,
 		logAttributes: parseAttributes(row.logAttributes),
 		resourceAttributes: parseAttributes(row.resourceAttributes),
@@ -60,6 +64,8 @@ export const toLogRecord = (log: LocalLog): LogRecord => ({
 	body: log.body,
 	traceId: Option.getOrUndefined(decodeTraceId(log.traceId)),
 	spanId: Option.getOrUndefined(decodeSpanId(log.spanId)),
+	scopeName: log.scopeName,
+	scopeVersion: log.scopeVersion,
 	logAttributes: log.logAttributes,
 	resourceAttributes: log.resourceAttributes,
 })

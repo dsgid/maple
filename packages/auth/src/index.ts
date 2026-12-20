@@ -10,22 +10,22 @@
 import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto"
 import { type ClerkClient, createClerkClient } from "@clerk/backend"
 import * as Clerk from "@distilled.cloud/clerk"
+import { AuthMode, OrgId, RoleName, UserId } from "@maple/primitives"
 import {
-	AuthMode,
 	AuthorizationUnavailableError,
 	OrganizationAccessDeniedError,
-	OrgId,
-	RoleName,
-	SelfHostedAuthDisabledError,
-	SelfHostedInvalidPasswordError,
-	SelfHostedLoginResponse,
 	type SessionImpersonation,
 	type TenantContext,
 	UnauthorizedError,
-	UserId,
-} from "@maple/domain/http"
+} from "@maple/domain/http/tenant"
+import {
+	SelfHostedAuthDisabledError,
+	SelfHostedInvalidPasswordError,
+	SelfHostedLoginResponse,
+} from "@maple/domain/http/auth"
 import * as Policy from "@maple/domain/policy"
 import {
+	Number as Num,
 	Cache,
 	Clock,
 	Duration,
@@ -33,12 +33,14 @@ import {
 	Exit,
 	Option,
 	Redacted,
+	Result,
 	Schema,
 	SchemaGetter,
 	Array as Arr,
 	Record as Rec,
 	String as Str,
 } from "effect"
+import { parseAuthMode } from "./auth-mode"
 import { type ClerkApi, clerkApiFor } from "./clerk-api"
 
 /**
@@ -58,8 +60,11 @@ import { type ClerkApi, clerkApiFor } from "./clerk-api"
  * with no absolute cap is indistinguishable from the non-expiring token this
  * replaced.
  */
-export const SELF_HOSTED_SESSION_TTL_SECONDS = 12 * 60 * 60
-export const SELF_HOSTED_SESSION_MAX_LIFETIME_SECONDS = 7 * 24 * 60 * 60
+export const SELF_HOSTED_SESSION_TTL_SECONDS = Num.multiply(Num.multiply(12, 60), 60)
+export const SELF_HOSTED_SESSION_MAX_LIFETIME_SECONDS = Num.multiply(
+	Num.multiply(Num.multiply(7, 24), 60),
+	60,
+)
 
 // Minting and verification normally share one clock (one deployment verifying
 // what it just signed), but a multi-instance self-hosted install can skew by a
@@ -209,8 +214,8 @@ const toRequest = (headers: HeaderRecord): Request => {
 
 const decodeBase64Url = (input: string): string => {
 	const normalized = Str.replace(/_/g, "/")(Str.replace(/-/g, "+")(input))
-	const padding = normalized.length % 4
-	const padded = padding === 0 ? normalized : normalized + Str.repeat(4 - padding)("=")
+	const padding = Num.remainder(normalized.length, 4)
+	const padded = padding === 0 ? normalized : `${normalized}${Str.repeat(Num.subtract(4, padding))("=")}`
 	return Buffer.from(padded, "base64").toString("utf8")
 }
 
@@ -221,23 +226,32 @@ const encodeBase64Url = (value: unknown): string => Buffer.from(encodeJson(value
 /** HKDF `info` for the session MAC key; bump the version to invalidate every session. */
 const SESSION_KEY_INFO = "maple/self-hosted-session-mac/v1"
 
+type SelfHostedSessionKeyEnv = Pick<AuthEnv, "MAPLE_ROOT_PASSWORD" | "MAPLE_SESSION_SIGNING_SECRET">
+
+const selfHostedSessionKeys = new WeakMap<SelfHostedSessionKeyEnv, Buffer>()
+
 /**
  * The HMAC key self-hosted sessions are signed with. With `MAPLE_SESSION_SIGNING_SECRET` set it is
  * HKDF-SHA256 over that secret (salted with the root password, so rotating either revokes every
  * session) and a captured token reveals nothing about the password. Without it the key is derived
  * from the password alone, which is only as strong as the password.
+ *
+ * Cached per `env` instance (matching `clerkVerifierFor`) so HKDF is not recomputed on every request.
  */
-const selfHostedSessionKey = (
-	env: Pick<AuthEnv, "MAPLE_ROOT_PASSWORD" | "MAPLE_SESSION_SIGNING_SECRET">,
-): Effect.Effect<Buffer> =>
-	Effect.map(requireSecret(env.MAPLE_ROOT_PASSWORD, "MAPLE_ROOT_PASSWORD"), (rootPassword) => {
+const selfHostedSessionKey = (env: SelfHostedSessionKeyEnv): Effect.Effect<Buffer> => {
+	const cached = selfHostedSessionKeys.get(env)
+	if (cached !== undefined) return Effect.succeed(cached)
+	return Effect.map(requireSecret(env.MAPLE_ROOT_PASSWORD, "MAPLE_ROOT_PASSWORD"), (rootPassword) => {
 		const signingSecret = getOptionalSecret(env.MAPLE_SESSION_SIGNING_SECRET ?? Option.none())
-		return Buffer.from(
+		const derived = Buffer.from(
 			signingSecret === undefined
 				? hkdfSync("sha256", rootPassword, "", SESSION_KEY_INFO, 32)
 				: hkdfSync("sha256", signingSecret, rootPassword, SESSION_KEY_INFO, 32),
 		)
+		selfHostedSessionKeys.set(env, derived)
+		return derived
 	})
+}
 
 const verifySelfHostedSessionToken = Effect.fn("AuthService.verifySelfHostedSessionToken")(function* (
 	token: string,
@@ -272,7 +286,8 @@ const verifySelfHostedSessionToken = Effect.fn("AuthService.verifySelfHostedSess
 		decodeBase64Url(encodedPayload),
 	).pipe(Effect.mapError(() => unauthorized("Invalid self-hosted session token")))
 	// JWT exp/nbf are in seconds since epoch (RFC 7519); divide Clock millis.
-	const now = Math.floor((yield* Clock.currentTimeMillis) / 1000)
+	const currentTimeMs = yield* Clock.currentTimeMillis
+	const now = Math.floor(Num.divideUnsafe(currentTimeMs, 1000))
 
 	// Presence, not truthiness: `exp: 0` is a token that expired at the epoch, and
 	// a truthiness guard silently turned it into a token that never expires.
@@ -285,7 +300,7 @@ const verifySelfHostedSessionToken = Effect.fn("AuthService.verifySelfHostedSess
 	// An `iat` ahead of now is either a skewed minter or a forged claim buying
 	// itself extra life under the max-age rule below. Only the first is worth
 	// tolerating, and only by seconds.
-	if (claims.iat > now + CLOCK_SKEW_LEEWAY_SECONDS) {
+	if (claims.iat > Num.sum(now, CLOCK_SKEW_LEEWAY_SECONDS)) {
 		return yield* unauthorized("JWT was issued in the future")
 	}
 
@@ -304,7 +319,7 @@ const verifySelfHostedSessionToken = Effect.fn("AuthService.verifySelfHostedSess
 	// token (`exp` is at most SELF_HOSTED_SESSION_TTL_SECONDS out and the session
 	// deadline is capped at the same horizon), so it costs nothing to keep
 	// afterwards as a floor under any future minting bug.
-	if (now - claims.iat >= SELF_HOSTED_SESSION_MAX_LIFETIME_SECONDS) {
+	if (Num.subtract(now, claims.iat) >= SELF_HOSTED_SESSION_MAX_LIFETIME_SECONDS) {
 		return yield* unauthorized("JWT has expired")
 	}
 
@@ -344,7 +359,10 @@ const mintSelfHostedSessionToken = (
 	sessionExpiresAt: number,
 	key: Buffer,
 ): { readonly token: string; readonly expiresAt: number } => {
-	const expiresAt = Math.min(nowSeconds + SELF_HOSTED_SESSION_TTL_SECONDS, sessionExpiresAt)
+	const expiresAt = Num.ReducerMin.combine(
+		Num.sum(nowSeconds, SELF_HOSTED_SESSION_TTL_SECONDS),
+		sessionExpiresAt,
+	)
 	const token = signHs256Jwt(
 		{
 			sub: tenant.userId,
@@ -363,7 +381,7 @@ const mintSelfHostedSessionToken = (
 const constantTimeEquals = (left: string, right: string): boolean => {
 	const leftBuffer = Buffer.from(left)
 	const rightBuffer = Buffer.from(right)
-	const size = Math.max(leftBuffer.length, rightBuffer.length, 1)
+	const size = Num.ReducerMax.combineAll([leftBuffer.length, rightBuffer.length, 1])
 	const normalizedLeft = Buffer.alloc(size)
 	const normalizedRight = Buffer.alloc(size)
 
@@ -373,7 +391,28 @@ const constantTimeEquals = (left: string, right: string): boolean => {
 	return leftBuffer.length === rightBuffer.length && timingSafeEqual(normalizedLeft, normalizedRight)
 }
 
-const getAuthMode = (mode: string): AuthMode => (Str.toLowerCase(mode) === "clerk" ? "clerk" : "self_hosted")
+/**
+ * An unrecognised `MAPLE_AUTH_MODE` that bypassed boot-time config validation.
+ * Misconfigured deployment, not a request that could be answered differently.
+ */
+export class InvalidAuthModeError extends Schema.TaggedError<InvalidAuthModeError>()(
+	"@maple/auth/InvalidAuthModeError",
+	{ value: Schema.String, message: Schema.String },
+) {}
+
+const getAuthMode = (mode: string): AuthMode => {
+	const parsed = parseAuthMode(mode)
+	if (Result.isSuccess(parsed)) return parsed.success
+	throw new InvalidAuthModeError({ value: Str.trim(mode), message: parsed.failure })
+}
+
+const requireAuthMode = (mode: string): Effect.Effect<AuthMode> =>
+	Result.match(parseAuthMode(mode), {
+		onSuccess: (authMode) => Effect.succeed(authMode),
+		onFailure: (message) =>
+			// oxlint-disable-next-line maple/no-effect-die -- an invalid auth mode is a misconfigured deployment
+			Effect.die(new InvalidAuthModeError({ value: Str.trim(mode), message })),
+	})
 
 const makeSelfHostedTenant = (defaultOrgId: string): TenantContext => ({
 	orgId: decodeOrgIdSync(defaultOrgId),
@@ -443,6 +482,7 @@ export interface AuthEnv {
 	readonly CLERK_JWT_KEY: Option.Option<Redacted.Redacted>
 }
 
+export { DEFAULT_AUTH_MODE, parseAuthMode } from "./auth-mode"
 export { MIN_ROOT_PASSWORD_LENGTH, rootPasswordProblem } from "./root-password"
 
 const getOptionalString = <A>(option: Option.Option<A>): A | undefined => Option.getOrUndefined(option)
@@ -519,7 +559,7 @@ export const makeLoginSelfHosted = (
 		SelfHostedLoginResponse,
 		SelfHostedAuthDisabledError | SelfHostedInvalidPasswordError
 	> {
-		if (getAuthMode(env.MAPLE_AUTH_MODE) !== "self_hosted") {
+		if ((yield* requireAuthMode(env.MAPLE_AUTH_MODE)) !== "self_hosted") {
 			return yield* new SelfHostedAuthDisabledError({
 				message: "Self-hosted password login is disabled",
 			})
@@ -534,10 +574,11 @@ export const makeLoginSelfHosted = (
 		}
 
 		const tenant = makeSelfHostedTenant(env.MAPLE_DEFAULT_ORG_ID)
-		const now = Math.floor((yield* Clock.currentTimeMillis) / 1000)
+		const currentTimeMs = yield* Clock.currentTimeMillis
+		const now = Math.floor(Num.divideUnsafe(currentTimeMs, 1000))
 		// Entering the root password is what starts the absolute clock. Renewal
 		// never restarts it: only another login does.
-		const sessionExpiresAt = now + SELF_HOSTED_SESSION_MAX_LIFETIME_SECONDS
+		const sessionExpiresAt = Num.sum(now, SELF_HOSTED_SESSION_MAX_LIFETIME_SECONDS)
 		const sessionKey = yield* selfHostedSessionKey(env)
 		const { token, expiresAt } = mintSelfHostedSessionToken(tenant, now, sessionExpiresAt, sessionKey)
 
@@ -545,8 +586,8 @@ export const makeLoginSelfHosted = (
 			token,
 			orgId: tenant.orgId,
 			userId: tenant.userId,
-			expiresAt: expiresAt * 1000,
-			sessionExpiresAt: sessionExpiresAt * 1000,
+			expiresAt: Num.multiply(expiresAt, 1000),
+			sessionExpiresAt: Num.multiply(sessionExpiresAt, 1000),
 		})
 	})
 
@@ -565,7 +606,7 @@ export const makeRefreshSelfHostedSession = (
 	Effect.fn("AuthService.refreshSelfHostedSession")(function* (
 		token: string,
 	): Effect.fn.Return<SelfHostedLoginResponse, SelfHostedAuthDisabledError | UnauthorizedError> {
-		if (getAuthMode(env.MAPLE_AUTH_MODE) !== "self_hosted") {
+		if ((yield* requireAuthMode(env.MAPLE_AUTH_MODE)) !== "self_hosted") {
 			return yield* new SelfHostedAuthDisabledError({
 				message: "Self-hosted session renewal is disabled",
 			})
@@ -573,14 +614,16 @@ export const makeRefreshSelfHostedSession = (
 
 		const sessionKey = yield* selfHostedSessionKey(env)
 		const claims = yield* verifySelfHostedSessionToken(token, sessionKey)
-		const now = Math.floor((yield* Clock.currentTimeMillis) / 1000)
+		const currentTimeMs = yield* Clock.currentTimeMillis
+		const now = Math.floor(Num.divideUnsafe(currentTimeMs, 1000))
 
 		// A token minted before `session_exp` existed still gets a bounded renewal
 		// window rather than an unlimited one: its own `iat` plus the same maximum
 		// lifetime, which is exactly the deadline the max-age rule already enforces
 		// against it. That is the rollout path: legacy sessions renew until they
 		// hit the cap, then the operator logs in again.
-		const sessionExpiresAt = claims.session_exp ?? claims.iat + SELF_HOSTED_SESSION_MAX_LIFETIME_SECONDS
+		const sessionExpiresAt =
+			claims.session_exp ?? Num.sum(claims.iat, SELF_HOSTED_SESSION_MAX_LIFETIME_SECONDS)
 		const renewed = mintSelfHostedSessionToken(
 			{
 				orgId: claims.org_id,
@@ -596,8 +639,8 @@ export const makeRefreshSelfHostedSession = (
 			token: renewed.token,
 			orgId: claims.org_id,
 			userId: claims.sub,
-			expiresAt: renewed.expiresAt * 1000,
-			sessionExpiresAt: sessionExpiresAt * 1000,
+			expiresAt: Num.multiply(renewed.expiresAt, 1000),
+			sessionExpiresAt: Num.multiply(sessionExpiresAt, 1000),
 		})
 	})
 
@@ -883,7 +926,7 @@ export const makeResolveClerkUser = (
 	Effect.fn("AuthService.resolveClerkUser")(function* (
 		headers: HeaderRecord,
 	): Effect.fn.Return<UserId, UnauthorizedError> {
-		if (getAuthMode(env.MAPLE_AUTH_MODE) !== "clerk" || !authenticateClerkRequest) {
+		if ((yield* requireAuthMode(env.MAPLE_AUTH_MODE)) !== "clerk" || !authenticateClerkRequest) {
 			return yield* unauthorized("A Clerk session is required")
 		}
 		// A user with no organization yet holds a pending session until they create one, so
@@ -933,7 +976,7 @@ export const makeResolveTenant = (
 		TenantContext,
 		UnauthorizedError | OrganizationAccessDeniedError | AuthorizationUnavailableError
 	> {
-		const authMode = getAuthMode(env.MAPLE_AUTH_MODE)
+		const authMode = yield* requireAuthMode(env.MAPLE_AUTH_MODE)
 
 		if (authMode === "clerk") {
 			if (!authenticateClerkRequest) {

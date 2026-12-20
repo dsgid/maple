@@ -1,10 +1,8 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Mount } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import { Mount } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { formatPercent } from "@maple/ui/lib/format"
 import { cn } from "@maple/ui/lib/utils"
-import { Option } from "effect"
+import { Number as Num, Option } from "effect"
 import type { Model } from "../../charts/chart"
 import type { ChartTooltip } from "../../charts/chart-spec"
 import {
@@ -27,16 +25,23 @@ import { LegendRow, StatsLegend } from "./PlotLegend"
 // The query-builder pie chart (Effect UI), as `../../charts/pie-chart`: the pie or donut, its chip
 // legend below or its stats table beside it once the card is measured wide, and the donut's total.
 
-export { type PieChartInputs, pieChartTokens } from "../../charts/pie-chart"
+export { type PieChartInputs } from "../../charts/pie-chart"
 
 type PieSlice = Extract<ChartTooltip, { readonly _tag: "PieSlice" }>
 
 const SliceTooltipBody = <M>(h: Html.H<M>, slice: PieSlice, unit: string | undefined) =>
 	Typography(h, { size: "2xs", as: "div", className: "whitespace-nowrap" }).children(
-		HStack(h, { gap: "1.5", align: "center", className: "font-medium text-foreground" }).children(
+		HStack(h, {
+			gap: "1.5",
+			align: "center",
+			className: "border-b border-border-subtle pb-1.5 font-medium text-foreground",
+		}).children(
 			h.span.attrs({
-				class: "size-2 rounded-xs",
-				style: styleText({ "background-color": slice.color }),
+				class: "size-1.5 rounded-full",
+				style: styleText({
+					"--series-color": slice.color,
+					"background-color": "var(--series-color)",
+				}),
 			}),
 			h.span.children(slice.name),
 			(slice.collapsedCount ?? 0) > 0 &&
@@ -45,10 +50,10 @@ const SliceTooltipBody = <M>(h: Html.H<M>, slice: PieSlice, unit: string | undef
 				),
 		),
 		h.div
-			.class("mt-0.5 text-muted-foreground tabular-nums")
+			.class("pt-1.5 text-muted-foreground tabular-nums")
 			.children(
-				Typography(h, { tone: "soft" }).children(fmtValue(slice.value, unit)),
-				h.span.class("px-1 text-foreground-subtle").children("·"),
+				Typography(h, { tone: "foreground", weight: "medium" }).children(fmtValue(slice.value, unit)),
+				h.span.class("px-1 text-foreground-faint").children("·"),
 				h.span.children(formatPercent(slice.fraction)),
 			),
 	)
@@ -74,17 +79,16 @@ const DonutCenterTotal = <M>(
 						.attr(
 							"style",
 							styleText({
-								"font-size": `${Math.min(22, holeRadius * 0.6)}px`,
-								"letter-spacing": "-0.02em",
+								"font-size": `${Num.ReducerMin.combine(22, Num.multiply(holeRadius, 0.6))}px`,
+								"letter-spacing": "var(--tracking-figure)",
 							}),
 						)
 						.children(text),
 					h.span
 						.attrs({
-							class: "pt-1 text-muted-foreground uppercase",
+							class: "pt-1 text-muted-foreground uppercase tracking-chart-label",
 							style: styleText({
-								"font-size": `${Math.min(10, holeRadius * 0.28)}px`,
-								"letter-spacing": "0.04em",
+								"font-size": `${Num.ReducerMin.combine(10, Num.multiply(holeRadius, 0.28))}px`,
 							}),
 						})
 						.children("total"),

@@ -1,4 +1,5 @@
 import {
+	Number as Num,
 	Clock,
 	Context,
 	Effect,
@@ -195,7 +196,8 @@ const UNREGISTERED_REASONS = new Set([
 	"ExpiredToken",
 ])
 
-const TOKEN_TTL_MS = 50 * 60 * 1000
+const TOKEN_TTL_MS = Num.multiply(Num.multiply(50, 60), 1000)
+const APNS_REQUEST_TIMEOUT = "10 seconds"
 
 interface ApnsConfig {
 	readonly teamId: string
@@ -234,7 +236,7 @@ export const makeSingleFlightTokenCache = <E, R>(
 			// absence, not a null to compare against.
 			const freshValue = (nowMs: number) =>
 				Ref.get(cached).pipe(
-					Effect.map(Option.filter((entry) => nowMs - entry.mintedAtMs < ttlMs)),
+					Effect.map(Option.filter((entry) => Num.subtract(nowMs, entry.mintedAtMs) < ttlMs)),
 					Effect.map(Option.map((entry) => entry.value)),
 				)
 			return Effect.gen(function* () {
@@ -300,7 +302,7 @@ export class ApnsClient extends Context.Service<ApnsClient, ApnsClientApi>()(
 					key,
 					ES256_SIGN,
 					{ alg: "ES256", kid: config.keyId },
-					{ iss: config.teamId, iat: Math.floor(nowMs / 1000) },
+					{ iss: config.teamId, iat: Math.floor(Num.divideUnsafe(nowMs, 1000)) },
 				).pipe(
 					Effect.mapError(
 						(error) =>
@@ -349,13 +351,16 @@ export class ApnsClient extends Context.Service<ApnsClient, ApnsClientApi>()(
 					},
 					...push.data,
 				}
+				const currentTimeMs = yield* Clock.currentTimeMillis
 				const headers = {
 					authorization: `bearer ${token}`,
 					"apns-topic": push.bundleId,
 					"apns-push-type": "alert",
 					"apns-priority": String(push.priority ?? 10),
 					// Alerts about the present are worthless an hour later.
-					"apns-expiration": String(Math.floor((yield* Clock.currentTimeMillis) / 1000) + 3600),
+					"apns-expiration": String(
+						Num.sum(Math.floor(Num.divideUnsafe(currentTimeMs, 1000)), 3600),
+					),
 					...(push.collapseId !== undefined
 						? { "apns-collapse-id": Str.slice(0, 64)(push.collapseId) }
 						: undefined),
@@ -380,14 +385,15 @@ export class ApnsClient extends Context.Service<ApnsClient, ApnsClientApi>()(
 					aps: { "content-available": 1 },
 					...push.data,
 				}
-				const nowSeconds = Math.floor((yield* Clock.currentTimeMillis) / 1000)
+				const currentTimeMs = yield* Clock.currentTimeMillis
+				const nowSeconds = Math.floor(Num.divideUnsafe(currentTimeMs, 1000))
 				const headers = {
 					authorization: `bearer ${token}`,
 					"apns-topic": push.bundleId,
 					"apns-push-type": "background",
 					// Apple rejects `content-available` at priority 10.
 					"apns-priority": "5",
-					"apns-expiration": String(nowSeconds + (push.expiresInSeconds ?? 900)),
+					"apns-expiration": String(Num.sum(nowSeconds, push.expiresInSeconds ?? 900)),
 					...(push.collapseId !== undefined
 						? { "apns-collapse-id": Str.slice(0, 64)(push.collapseId) }
 						: undefined),
@@ -408,9 +414,12 @@ export class ApnsClient extends Context.Service<ApnsClient, ApnsClientApi>()(
 				body: unknown,
 			) {
 				const request = yield* HttpClientRequest.bodyJson(
-					HttpClientRequest.post(`${APNS_HOSTS[environment]}/3/device/${pushToken}`, {
-						headers,
-					}),
+					HttpClientRequest.post(
+						`${APNS_HOSTS[environment]}/3/device/${encodeURIComponent(pushToken)}`,
+						{
+							headers,
+						},
+					),
 					body,
 				).pipe(
 					Effect.mapError(
@@ -418,11 +427,10 @@ export class ApnsClient extends Context.Service<ApnsClient, ApnsClientApi>()(
 					),
 				)
 
-				const response = yield* http
-					.execute(request)
-					.pipe(
-						Effect.mapError((cause) => new ApnsError({ message: "APNs request failed", cause })),
-					)
+				const response = yield* http.execute(request).pipe(
+					Effect.timeout(APNS_REQUEST_TIMEOUT),
+					Effect.mapError((cause) => new ApnsError({ message: "APNs request failed", cause })),
+				)
 				yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status })
 
 				if (response.status === 200) {
@@ -432,7 +440,10 @@ export class ApnsClient extends Context.Service<ApnsClient, ApnsClientApi>()(
 					} satisfies ApnsSendResult
 				}
 
-				const text = yield* response.text.pipe(Effect.orElseSucceed(() => ""))
+				const text = yield* response.text.pipe(
+					Effect.timeout(APNS_REQUEST_TIMEOUT),
+					Effect.orElseSucceed(() => ""),
+				)
 				const parsed = decodeReason(text)
 				const reason = Option.map(parsed, (r) => r.reason).pipe(
 					Option.getOrElse(() => `HTTP ${response.status}`),
@@ -465,7 +476,8 @@ export class ApnsClient extends Context.Service<ApnsClient, ApnsClientApi>()(
 					})
 				}
 				const token = yield* currentToken
-				const nowSeconds = Math.floor((yield* Clock.currentTimeMillis) / 1000)
+				const currentTimeMs = yield* Clock.currentTimeMillis
+				const nowSeconds = Math.floor(Num.divideUnsafe(currentTimeMs, 1000))
 				const body = {
 					aps: {
 						// Seconds, and Apple drops an update whose timestamp is not
@@ -478,10 +490,10 @@ export class ApnsClient extends Context.Service<ApnsClient, ApnsClientApi>()(
 							? { "attributes-type": push.attributesType, attributes: push.attributes }
 							: undefined),
 						...(push.staleAfterSeconds !== undefined
-							? { "stale-date": nowSeconds + push.staleAfterSeconds }
+							? { "stale-date": Num.sum(nowSeconds, push.staleAfterSeconds) }
 							: undefined),
 						...(push.event === "end" && push.dismissAfterSeconds !== undefined
-							? { "dismissal-date": nowSeconds + push.dismissAfterSeconds }
+							? { "dismissal-date": Num.sum(nowSeconds, push.dismissAfterSeconds) }
 							: undefined),
 						...(push.event === "start"
 							? {
@@ -501,7 +513,7 @@ export class ApnsClient extends Context.Service<ApnsClient, ApnsClientApi>()(
 					"apns-topic": liveActivityTopic(push.bundleId),
 					"apns-push-type": "liveactivity",
 					"apns-priority": String(push.priority ?? 10),
-					"apns-expiration": String(nowSeconds + 3600),
+					"apns-expiration": String(Num.sum(nowSeconds, 3600)),
 				}
 				return yield* dispatch(push.environment, push.pushToken, headers, body)
 			})

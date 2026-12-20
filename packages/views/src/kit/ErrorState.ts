@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Mount } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import { Mount } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import { Array as Arr, Schema, String as Str } from "effect"
 import type { LoadFailure } from "../data/load-failure"
@@ -13,7 +11,7 @@ import {
 	failureSentence,
 	networkAutoRetryProbes,
 	RETRY_SOON_ENDING,
-} from "../ui/error-state.helpers"
+} from "./error-state.helpers"
 import { Button } from "./Button"
 import { EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "./Empty"
 import { Icon } from "./Icon"
@@ -21,7 +19,7 @@ import { Icon } from "./Icon"
 // The error state (Effect UI): a failure's glyph, sentence and retry, drawn as `../ui/error-state`.
 // `onRetry` is the message the Try again button sends; a retryable failure also probes on its own.
 
-export { autoRetryMessage, failureKind, failureSentence, type FailureKind } from "../ui/error-state.helpers"
+export { autoRetryMessage, failureKind, failureSentence, type FailureKind } from "./error-state.helpers"
 
 export type ErrorStateOptions<M> = Readonly<{
 	failure: LoadFailure

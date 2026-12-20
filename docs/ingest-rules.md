@@ -49,8 +49,9 @@ Values are compared as strings. An attribute value becomes a string as follows:
 - A bool is `true` or `false`.
 - A double is written the way Rust's `{}` prints it: shortest round-trip digits, never exponent form
   (`1.5`, `2`, `1000000000000000000000`, `0.0000001`, `-0`).
-- Bytes, arrays and kvlists never match a value comparison, including `neq` and `not_in`. They
-  only satisfy `exists`.
+- Bytes carrying valid printable UTF-8 (no Unicode control characters other than `\t`, `\n`, `\r`)
+  are compared as that UTF-8 text. Non-printable or invalid-UTF-8 bytes, arrays and kvlists never
+  match a value comparison, including `neq` and `not_in`; they only satisfy `exists`.
 
 | op                      | Meaning                                                                 |
 | ----------------------- | ----------------------------------------------------------------------- |
@@ -78,6 +79,19 @@ Values are compared as strings. An attribute value becomes a string as follows:
   % 100 < keepPercent`. Every span and log of a trace therefore gets the same answer.
 - A record without a trace id is kept at random. The fixtures do not exercise that case.
 - Metric drops are always 0.
+- A span that sampling rules kept is stored with a weight, so throughput, error rate and SLO
+  counts still cover the spans the rules dropped. The weight is `100 / keepPercent` of the
+  strictest sampling rule that matched (they all draw from one bucket), multiplied into the weight
+  the span already carried, and written as the span attribute `SampleRate` after redaction. The
+  carried weight is read before redaction, so a rule that removes or masks `SampleRate` does not
+  reset it. A carried weight is the span's own `SampleRate` when it reads as a finite number of 1 or more
+  (a bytes value reads as its text when it is printable UTF-8, so the bytes `5` carry 5, and as its
+  hex text when it is binary), else its tracestate `th:` threshold (the first run of
+  lowercase hex digits after `th:`, cut or zero-padded on the right to 16, as the rejected share of
+  2^64, with the weight capped at 10000), else 1. Whole weights are written plain (`4`), others in
+  millionths with a half rounded up and trailing zeros trimmed (`1.111111`), never above 1e18.
+  Logs carry no weight. The weight's bytes are not billed, the bytes it can add to the length
+  prefixes of the span, its scope and its resource included.
 
 ### Redaction
 
@@ -289,8 +303,11 @@ source fails the step.
 - If a reload fails, the gateway keeps applying the last rules it loaded for that org (kept up to
   24 hours) and retries the lookup after 1 second. If it never loaded any, the request is refused
   with a retryable 503 (`Retry-After: 5`; gRPC `UNAVAILABLE`) rather than stored unredacted.
-  Every failed lookup counts in `ingest_rules_fetch_failed_total`. A stored rule that does not
-  parse or compile is skipped and counted in `ingest_rules_invalid_total`.
+  Every failed lookup counts in `ingest_rules_fetch_failed_total`. A stored non-redact rule that
+  does not parse or compile (including an unknown action tag after a rollback) is skipped and
+  counted in `ingest_rules_invalid_total`. A `redact` rule that does not parse or compile refuses
+  only the signals it covers with 503 (rather than storing unredacted telemetry); corrupt non-JSON
+  rows refuse all signals until fixed.
 - Only the share of the payload the rules leave is metered, on every path (OTLP HTTP and gRPC,
   Cloudflare, GCP, AWS), and items are recounted after the rules. The metered bytes are the
   request's original size times the share of its encoded bytes the rules kept, so a converted
@@ -306,10 +323,10 @@ source fails the step.
   The ingestion settings list shows each rule's last 24 whole UTC hours (records and bytes dropped,
   or values redacted) with an hourly sparkline; a saved rule's page shows the same over 24 hours or
   7 days, with a row per signal, and both effects when the rule changed action in the window.
-  - `matched - dropped` is not what a rule kept: a record several drop rules match is credited to
-    the first that drops it.
-  - `dropped_bytes` is the dropped records' encoded size, which the UI shows as bytes dropped;
-    the billed reduction is that share of the original request (see above).
+    - `matched - dropped` is not what a rule kept: a record several drop rules match is credited to
+      the first that drops it.
+    - `dropped_bytes` is the dropped records' encoded size, which the UI shows as bytes dropped;
+      the billed reduction is that share of the original request (see above).
 
 ## Dry run
 

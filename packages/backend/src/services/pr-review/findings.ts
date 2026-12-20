@@ -12,7 +12,7 @@ import {
 	type PullRequestReviewThread,
 } from "@maple/domain/http"
 import { isPrReviewDefectHistory } from "@maple/domain/http"
-import { Array as Arr, Option, Order, pipe, String as Str } from "effect"
+import { Number as Num, Array as Arr, Option, Order, pipe, String as Str } from "effect"
 import type { PullRequestDelta } from "@maple/backend/services/integrations/vcs/VcsProviderClient"
 import { isPrivacyScanFinding } from "./telemetry/privacy"
 
@@ -120,7 +120,7 @@ const affirmsDismissal = (clause: string): boolean => {
 	return (
 		match !== null &&
 		!CONDITIONAL.test(Str.slice(0, match.index)(clause)) &&
-		!CONDITION_AFTER.test(Str.slice(match.index + match[0].length)(clause))
+		!CONDITION_AFTER.test(Str.slice(Num.sum(match.index, match[0].length))(clause))
 	)
 }
 
@@ -146,12 +146,29 @@ const verdictOf = (body: string): ReplyVerdict | undefined => {
 	return Arr.some(statements, affirmsDismissal) ? "dismissed" : undefined
 }
 
+const REOPEN_REPLY_PREFIX = "This problem comes back in `"
+
+/** Replies on a thread posted after Maple's latest reopen comment, so pre-regression verdicts do not settle a reopened finding. */
+const repliesSinceReopen = (thread: PullRequestReviewThread) => {
+	const poster = thread.comments[0]?.author
+	const replies = thread.comments.slice(1)
+	const lastReopen = Arr.findLastIndex(
+		replies,
+		(reply) =>
+			(reply.author === poster || reply.isBot === true) &&
+			Str.startsWith(REOPEN_REPLY_PREFIX)(Str.trim(reply.body)),
+	)
+	return Option.isSome(lastReopen) ? replies.slice(Num.increment(lastReopen.value)) : replies
+}
+
 /** The last reply on a thread that states a verdict, and who wrote it; the poster's and bots' say nothing. */
 const latestVerdict = (
 	thread: PullRequestReviewThread,
 ): { readonly verdict: ReplyVerdict; readonly author: string } | undefined => {
+	// A truncated thread may hide a later reopen reply or retraction past the fetched window.
+	if (thread.commentsTruncated === true) return undefined
 	const poster = thread.comments[0]?.author
-	return Arr.flatMap(thread.comments.slice(1), (reply) => {
+	return Arr.flatMap(repliesSinceReopen(thread), (reply) => {
 		const verdict = reply.author === poster || reply.isBot === true ? undefined : verdictOf(reply.body)
 		return verdict === undefined ? [] : [{ verdict, author: reply.author }]
 	}).at(-1)
@@ -275,7 +292,7 @@ export const latestReplies = (
 			const thread = threadForFinding(finding, threads)
 			const poster = thread?.comments[0]?.author
 			const reply = Arr.findLast(
-				thread?.comments.slice(1) ?? [],
+				thread === undefined ? [] : repliesSinceReopen(thread),
 				(comment) => comment.author !== poster && comment.isBot !== true,
 			)
 			return Option.isNone(reply)
@@ -310,7 +327,9 @@ const similarTitles = (a: string, b: string) => {
 	if (left.size === 0 || right.size === 0)
 		return Str.toLowerCase(Str.trim(a)) === Str.toLowerCase(Str.trim(b))
 	const shared = Arr.filter([...left], (word) => right.has(word)).length
-	return shared / (left.size + right.size - shared) >= SAME_TITLE_OVERLAP
+	return (
+		Num.divideUnsafe(shared, Num.subtract(Num.sum(left.size, right.size), shared)) >= SAME_TITLE_OVERLAP
+	)
 }
 
 /**
@@ -376,18 +395,28 @@ const restates = (
 	finding.path === tracked.path &&
 	finding.category === tracked.category &&
 	((isScanFinding(finding) && finding.title === tracked.title) ||
-		(Math.abs(finding.line - tracked.line) <= SAME_ISSUE_LINES &&
+		(Math.abs(Num.subtract(finding.line, tracked.line)) <= SAME_ISSUE_LINES &&
 			similarTitles(finding.title, tracked.title)))
 
+/** A new finding that restates one a review had confirmed fixed: it reopens under the old handle. */
+export interface ReopenedFinding {
+	readonly previous: TrackedFinding
+	readonly finding: PrReviewFinding
+}
+
 /**
- * New findings minus near-exact restatements of a finding still open, dismissed or closed by a
- * person, a backstop so a push never posts the same comment twice and a settled finding stays quiet.
+ * New findings split into genuinely fresh ones and regressions of findings a review confirmed
+ * fixed (`resolvedSha != null`), minus near-exact restatements of findings still open, dismissed
+ * or closed by a person, a backstop so a push never posts the same comment twice and a settled
+ * finding stays quiet.
  */
 export const withoutRepeats = (
 	findings: ReadonlyArray<PrReviewFinding>,
 	tracked: ReadonlyArray<TrackedFinding>,
 ): {
 	readonly fresh: ReadonlyArray<PrReviewFinding>
+	/** Restatements of review-confirmed fixes (`resolvedSha != null`): reopen under their old handle. */
+	readonly reopened: ReadonlyArray<ReopenedFinding>
 	readonly repeated: number
 	/** Of `repeated`, privacy findings blocked for naming what an earlier dismissal named. */
 	readonly reraisedDismissed: number
@@ -397,39 +426,64 @@ export const withoutRepeats = (
 	 */
 	readonly restatedResolved: ReadonlyArray<PrReviewFinding>
 } => {
-	// A fix a review confirmed may regress, so its restatement is posted; one a person closed, or a
-	// deterministic scan's (which re-reads its own lines every push), stays quiet.
+	// A fix a review confirmed may regress, so its restatement reopens the original finding; one a
+	// person closed, or a deterministic scan's (which re-reads its own lines every push), stays quiet.
 	const blocks = (finding: PrReviewFinding, known: TrackedFinding) =>
 		known.status !== "resolved" || known.resolvedSha == null || isScanFinding(finding)
+	const canReopen = (finding: PrReviewFinding, known: TrackedFinding) =>
+		!isScanFinding(finding) &&
+		known.status === "resolved" &&
+		known.resolvedSha != null &&
+		restates(finding, known)
 	const reraised = (finding: PrReviewFinding) =>
 		Arr.some(tracked, (known) => reraisesDismissedPrivacy(finding, known))
 	// A sourced privacy finding is new evidence against a dismissal, so a restatement does not block it.
 	const sourcedAgainst = (finding: PrReviewFinding, known: TrackedFinding) =>
 		known.status === "dismissed" && finding.checkId === "PII-01" && citesSource(finding)
-	const fresh = Arr.filter(
-		findings,
-		(finding) =>
-			!reraised(finding) &&
-			!Arr.some(
+	const fresh: Array<PrReviewFinding> = []
+	const reopened: Array<ReopenedFinding> = []
+	const restatedResolved: Array<PrReviewFinding> = []
+	const claimedReopened = new Set<string>()
+	let reraisedDismissed = 0
+	for (const finding of findings) {
+		const isReraised = reraised(finding)
+		if (isReraised) reraisedDismissed = Num.increment(reraisedDismissed)
+		const blocked =
+			isReraised ||
+			Arr.some(
 				tracked,
 				(known) =>
 					blocks(finding, known) && restates(finding, known) && !sourcedAgainst(finding, known),
-			),
-	)
-	return {
-		fresh,
-		repeated: findings.length - fresh.length,
-		reraisedDismissed: Arr.filter(findings, reraised).length,
-		restatedResolved: Arr.filter(
-			findings,
-			(finding) =>
-				!fresh.includes(finding) &&
+			)
+		if (blocked) {
+			if (
 				Arr.some(
 					tracked,
 					(known) =>
 						known.status === "resolved" && blocks(finding, known) && restates(finding, known),
-				),
-		),
+				)
+			) {
+				restatedResolved.push(finding)
+			}
+			continue
+		}
+		const previous = Arr.findFirst(tracked, (known) => canReopen(finding, known))
+		if (Option.isSome(previous)) {
+			// A second finding in the same review restating the same fixed issue drops as a repeat.
+			if (!claimedReopened.has(previous.value.id)) {
+				claimedReopened.add(previous.value.id)
+				reopened.push({ previous: previous.value, finding })
+			}
+		} else {
+			fresh.push(finding)
+		}
+	}
+	return {
+		fresh,
+		reopened,
+		repeated: Num.subtract(findings.length, Num.sum(fresh.length, reopened.length)),
+		reraisedDismissed,
+		restatedResolved,
 	}
 }
 
@@ -477,7 +531,7 @@ export const nextHandles = (used: ReadonlyArray<string>, count: number): Readonl
 		const n = Number(/^F(\d+)$/.exec(handle)?.[1] ?? 0)
 		return n > max ? n : max
 	})
-	return Array.from({ length: count }, (_, i) => `F${highest + i + 1}`)
+	return Array.from({ length: count }, (_, i) => `F${Num.increment(Num.sum(highest, i))}`)
 }
 
 /** The handles a submission marked fixed, limited to findings that are actually open. */
@@ -499,20 +553,31 @@ const REWRITTEN =
  * What the kickoff says changed since the last reviewed head. The scope line keeps the exact
  * `NOTHING_CHANGED` / `CHANGED_SINCE` shape, because {@link followUpScope} parses it back.
  */
-const renderChanges = (changes: PullRequestDelta | undefined): ReadonlyArray<string> => {
+const renderChanges = (
+	changes: PullRequestDelta | undefined,
+	unread: ReadonlyArray<string>,
+): ReadonlyArray<string> => {
 	if (changes === undefined || changes.paths === undefined)
 		return [
 			changes?.rewritten === true
 				? "The branch was rebased or force-pushed since then and the change could not be compared file by file: review the whole diff."
 				: "Which files changed since then could not be read: review the whole diff.",
 		]
-	const { paths } = changes
-	const scope =
-		paths.length === 0
-			? NOTHING_CHANGED
-			: `${CHANGED_SINCE}${Arr.join(paths.slice(0, MAX_LISTED_CHANGES), ", ")}${paths.length > MAX_LISTED_CHANGES ? `, and ${paths.length - MAX_LISTED_CHANGES} more` : ""}.`
-	return changes.rewritten ? [REWRITTEN, scope] : [scope]
+	// A file the last pass left unread was never reviewed, changed since or not, so it stays due.
+	const carried = Arr.filter(unread, (path) => !Arr.contains(changes.paths ?? [], path))
+	const paths = [...changes.paths, ...carried]
+	// A cut list would leave the files past it due to nobody, so a longer one is the whole diff.
+	if (paths.length > MAX_LISTED_CHANGES)
+		return changes.rewritten ? [REWRITTEN, TOO_MANY_DUE] : [TOO_MANY_DUE]
+	const scope = paths.length === 0 ? NOTHING_CHANGED : `${CHANGED_SINCE}${Arr.join(paths, ", ")}.`
+	const lines = carried.length === 0 ? [scope] : [scope, UNREAD_CARRIED]
+	return changes.rewritten ? [REWRITTEN, ...lines] : lines
 }
+
+const TOO_MANY_DUE = `More than ${MAX_LISTED_CHANGES} files changed since then or were left unread by the last review: review the whole diff.`
+
+const UNREAD_CARRIED =
+	"That list includes files the last review left unread: they have never been reviewed, so read them as you would a new change."
 
 /** Why a later push's pass reads every file instead of what changed since. */
 export type PrReviewRecheck = "defect" | "approval"
@@ -533,7 +598,7 @@ const renderRecheck = (
 		? [RECHECK[reason]]
 		: [
 				RECHECK[reason],
-				`Start with what changed since then: ${Arr.join(paths.slice(0, MAX_LISTED_CHANGES), ", ")}${paths.length > MAX_LISTED_CHANGES ? `, and ${paths.length - MAX_LISTED_CHANGES} more` : ""}.`,
+				`Start with what changed since then: ${Arr.join(paths.slice(0, MAX_LISTED_CHANGES), ", ")}${paths.length > MAX_LISTED_CHANGES ? `, and ${Num.subtract(paths.length, MAX_LISTED_CHANGES)} more` : ""}.`,
 			]
 }
 
@@ -557,6 +622,8 @@ const quoteReply = (reply: FindingReply) => {
 export const renderFollowUp = (input: {
 	readonly previousSha: string
 	readonly changes: PullRequestDelta | undefined
+	/** Reviewed files the last pass left unread; they stay due until a pass reads them. */
+	readonly unread?: ReadonlyArray<string>
 	readonly open: ReadonlyArray<TrackedFinding>
 	readonly recheck?: PrReviewRecheck | undefined
 	/** Each finding's latest reply from a person, by handle ({@link latestReplies}). */
@@ -571,7 +638,7 @@ export const renderFollowUp = (input: {
 	const lines = [
 		`This pull request was reviewed before, at ${Str.slice(0, 7)(input.previousSha)}.`,
 		...(input.recheck === undefined
-			? renderChanges(input.changes)
+			? renderChanges(input.changes, input.unread ?? [])
 			: renderRecheck(input.recheck, input.changes)),
 	]
 	// Newest first, so a long pull request's latest dismissals, the likeliest re-raised, are listed.
@@ -657,6 +724,57 @@ const globToRegExp = (pattern: string): RegExp => {
 	)
 	return new RegExp(`^${escaped}`)
 }
+
+const LINGUIST_GENERATED = new Set(["linguist-generated", "linguist-generated=true"])
+const LINGUIST_NOT_GENERATED = new Set([
+	"-linguist-generated",
+	"linguist-generated=false",
+	"!linguist-generated",
+])
+/** `PrReviewRepositoryConfig.ignorePaths` caps each pattern here. */
+const MAX_IGNORE_PATTERN_CHARS = 200
+/** Kept short enough for the kickoff line that states them. */
+const MAX_GENERATED_PATTERNS = 100
+
+/**
+ * The paths a `.gitattributes` marks `linguist-generated`, as ignore patterns ({@link pathIgnored}).
+ * A pattern without a slash matches in any directory, as git reads it; negations and patterns a
+ * kickoff line or the settings schema cannot carry (quoted, with a comma, over 200 characters) are
+ * left out, and at most 100 are kept. A file that unmarks any path marks none.
+ */
+export const generatedPathsFromGitattributes = (text: string): ReadonlyArray<string> =>
+	// A later line can unmark a path inside a broader generated one, which a prefix pattern cannot
+	// express: such a file marks nothing, so every file stays due rather than a handwritten one skipped.
+	Arr.some(Str.split("\n")(text), (line) =>
+		Str.startsWith("#")(Str.trim(line))
+			? false
+			: Arr.some(Str.split(/\s+/)(line), (part) => LINGUIST_NOT_GENERATED.has(part)),
+	)
+		? []
+		: generatedPatterns(text)
+
+const generatedPatterns = (text: string): ReadonlyArray<string> =>
+	Arr.dedupe(
+		Arr.flatMap(Str.split("\n")(text), (raw) => {
+			const [pattern, ...attributes] = Arr.filter(
+				Str.split(/\s+/)(Str.trim(raw)),
+				(part) => part !== "",
+			)
+			if (pattern === undefined || Str.startsWith("#")(pattern) || Str.startsWith("!")(pattern))
+				return []
+			if (Str.includes('"')(pattern) || Str.includes(",")(pattern)) return []
+			if (!Arr.some(attributes, (attribute) => LINGUIST_GENERATED.has(attribute))) return []
+			const anchored = Str.startsWith("/")(pattern)
+			const path = anchored ? Str.slice(1)(pattern) : pattern
+			if (path === "") return []
+			const ignored =
+				anchored || Str.includes("/")(Str.replace(/\/$/, "")(path)) || Str.startsWith("*.")(path)
+					? path
+					: `**/${path}`
+			// The settings schema refuses a longer pattern, which would stop the review from starting.
+			return ignored.length > MAX_IGNORE_PATTERN_CHARS ? [] : [ignored]
+		}),
+	).slice(0, MAX_GENERATED_PATTERNS)
 
 /**
  * Whether a repository's settings exclude a path from review. A pattern is a glob anchored at the

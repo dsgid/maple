@@ -1,7 +1,7 @@
-// @effect-diagnostics experimentalApiUsage:off
-import { Mount, UiSchema } from "@effect/ui"
-import { BrowserHost, Html } from "@effect/ui/html"
-import { Array as Arr, Effect, Fiber, Layer, Schema } from "effect"
+import { canvases, isSameCanvases, waitForPaint, pixelSum } from "./test-canvas"
+import { Mount, UiSchema } from "effect/ui"
+import { BrowserHost, Html } from "effect/ui/html"
+import { DateTime, Array as Arr, Effect, Fiber, Layer, Schema } from "effect"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { userEvent } from "vitest/browser"
 import * as Chart from "../../charts/chart"
@@ -11,6 +11,7 @@ import { styleText } from "../style-text"
 import { HeatmapChart } from "./HeatmapChart"
 import { HistogramChart } from "./HistogramChart"
 import { InfraMetricChart, infraMetricSpec } from "./InfraMetricChart"
+import { PieChart } from "./PieChart"
 import { MountLinkedCursor } from "./LinkedCursor"
 
 // The chart kit in Chromium on the real browser host: `MountChart` draws each chart into its
@@ -27,7 +28,7 @@ const CSS = `
 `
 
 const START = Date.UTC(2026, 11, 1, 12)
-const bucket = (index: number) => new Date(START + index * 60_000).toISOString()
+const bucket = (index: number) => DateTime.formatIso(DateTime.makeUnsafe(START + index * 60_000))
 
 /** A CPU series over twelve minutes; `step` reshapes it. */
 const cpuRows = (step: number): ReadonlyArray<LongRow> =>
@@ -48,7 +49,7 @@ const heatmapRows = (step: number) =>
 		Arr.map(["fast", "slow"], (y) => ({ x: `c${x}`, y, value: step === 0 ? x + 1 : 6 - x })),
 	)
 
-const Kind = Schema.Literals(["timeseries", "histogram", "heatmap", "linked"])
+const Kind = Schema.Literals(["timeseries", "histogram", "heatmap", "linked", "pie"])
 type Kind = typeof Kind.Type
 
 const HostMessage = UiSchema.TaggedEnum({
@@ -111,7 +112,24 @@ const host = (kind: Kind) =>
 									theme: {},
 									className: "h-full w-full",
 								})
-							: null
+							: kind === "pie"
+								? PieChart(h, {
+										model: model.a,
+										onMessage: onA,
+										chartId: "pie",
+										data: [
+											{
+												name: "api",
+												value:
+													model.step === 0 ? 75 : model.step === 1 ? null : "118",
+											},
+											{ name: "jobs", value: model.step === 1 ? 0 : 25 },
+										],
+										theme: {},
+										donut: true,
+										legend: "right",
+									})
+								: null
 			return h.div.attr("id", "frame").children(
 				h.button.attr("id", "next").on("click", HostMessage.ClickedNext()).children("Next"),
 				kind === "linked"
@@ -164,38 +182,16 @@ afterEach(async () => {
 	document.head.querySelectorAll("style").forEach((style) => style.remove())
 })
 
-/** The chart's canvases: the library draws its layers (plot, axes, focus) on stacked canvases. */
-const canvases = () =>
-	Arr.fromIterable(document.querySelectorAll<HTMLCanvasElement>(".ts-chart-surface canvas"))
-
-/** One canvas's pixels as one number, 0 for a blank canvas. */
-const canvasSum = (canvas: HTMLCanvasElement): number => {
-	const context = canvas.getContext("2d")
-	if (context === null || canvas.width === 0 || canvas.height === 0) return 0
-	const { data } = context.getImageData(0, 0, canvas.width, canvas.height)
-	return Arr.reduce(Arr.fromIterable(data), 0, (sum, value, index) => sum + value * ((index % 997) + 1))
-}
-
-/** The same canvas elements, not equal copies: the chart was updated, not remounted. */
-const isSameCanvases = (drawn: ReadonlyArray<HTMLCanvasElement>) => {
-	const now = canvases()
-	return now.length === drawn.length && Arr.every(now, (canvas, index) => canvas === drawn[index])
-}
-
-/** Every layer's pixels as one number, 0 when nothing is drawn. */
-const pixelSum = (): number => Arr.reduce(canvases(), 0, (sum, canvas) => sum + canvasSum(canvas))
-
 const box = () => document.getElementById("box")
 
 describe("charts in the browser", () => {
 	for (const kind of ["timeseries", "histogram", "heatmap"] as const) {
 		test(`${kind}: draws, redraws the same canvas on new data, and follows its container's width`, async () => {
 			start(kind)
-			await vi.waitFor(() => expect(pixelSum()).toBeGreaterThan(0), { timeout: 5000 })
+			const before = await waitForPaint()
 			const drawn = canvases()
-			const before = pixelSum()
 			document.getElementById("next")?.click()
-			await vi.waitFor(() => expect(pixelSum()).not.toBe(before), { timeout: 5000 })
+			await waitForPaint(before)
 			// Updated in place: the library kept its canvases.
 			expect(isSameCanvases(drawn)).toBe(true)
 			const width = () => drawn[0]?.getBoundingClientRect().width ?? 0
@@ -207,9 +203,36 @@ describe("charts in the browser", () => {
 		})
 	}
 
+	test("a donut remeasures the legend and total across compact, empty and refreshed states", async () => {
+		start("pie")
+		const side = () => document.querySelector("[data-chart-legend-row]")
+		const total = () => document.querySelector<HTMLElement>("[data-chart-overlay] .tabular-nums")
+		const legend = () =>
+			document.querySelector<HTMLElement>('div[aria-label="Share by category"]:has(> button)')
+		const swatch = () => legend()?.querySelector<HTMLElement>('[style*="--series-color"]')
+		await vi.waitFor(() => expect(total()?.textContent).toBe("100"))
+		expect(side()).not.toBeNull()
+		expect(legend()?.textContent).toContain("75%")
+		expect(swatch()?.style.backgroundColor).toBe("var(--series-color)")
+		expect(Number.parseFloat(total()?.style.fontSize ?? "")).toBeGreaterThan(0)
+		box()?.style.setProperty("width", "215.5px")
+		await vi.waitFor(() => expect(side()).toBeNull())
+		expect(legend()?.textContent).toContain("api")
+		expect(legend()?.textContent).not.toContain("%")
+		document.getElementById("next")?.click()
+		await vi.waitFor(() => expect(box()?.textContent).toContain("No data"))
+		expect(total()).toBeNull()
+		box()?.style.setProperty("width", "640px")
+		document.getElementById("next")?.click()
+		await vi.waitFor(() => expect(total()?.textContent).toBe("143"))
+		expect(side()).not.toBeNull()
+		expect(legend()?.parentElement?.style.width).toBe("240px")
+		expect(total()?.style.letterSpacing).toBe("var(--tracking-figure)")
+	})
+
 	test("hovering a bar shows the view's tooltip body in the library's tooltip shell", async () => {
 		start("histogram")
-		await vi.waitFor(() => expect(pixelSum()).toBeGreaterThan(0), { timeout: 5000 })
+		await waitForPaint()
 		const surface = document.querySelector<HTMLElement>(".ts-chart-surface")
 		const plot = document.querySelector<HTMLElement>("[data-chart-plot]")
 		await vi.waitFor(() => expect(plot?.getBoundingClientRect().width ?? 0).toBeGreaterThan(0))

@@ -37,6 +37,7 @@ import {
 	type PrReviewReplyRow,
 } from "@maple/db/tables"
 import {
+	Number as Num,
 	Clock,
 	Context,
 	Effect,
@@ -58,6 +59,8 @@ import { VcsRepository } from "@maple/backend/services/integrations/vcs/VcsRepos
 import { resolvedByHandle } from "./findings"
 import { isTrustedAuthorAssociation, PrReviewService } from "./PrReviewService"
 import { makeRepoUpstream } from "./repo-upstream"
+import { makeReviewRefresh } from "./review-refresh"
+import { sanitizePrMarkdown } from "./sanitize-markdown"
 
 const internalServiceUserId = Schema.decodeSync(UserId)("internal-service")
 
@@ -203,9 +206,9 @@ export const applyEdits = (
 		const found = Str.indexOf(edit.oldText)(content)
 		if (Option.isNone(found)) return { error: "the text to replace is not in the file at the head" }
 		const first = found.value
-		if (Str.includes(edit.oldText, first + 1)(content))
+		if (Str.includes(edit.oldText, Num.increment(first))(content))
 			return { error: "the text to replace occurs more than once; quote more of it" }
-		content = `${Str.slice(0, first)(content)}${edit.newText}${Str.slice(first + edit.oldText.length)(content)}`
+		content = `${Str.slice(0, first)(content)}${edit.newText}${Str.slice(Num.sum(first, edit.oldText.length))(content)}`
 	}
 	return content === undefined ? { error: "nothing to write" } : { content }
 }
@@ -294,7 +297,9 @@ export class PrReviewConversationService extends Context.Service<
 			skipReason: reason,
 		})
 
-		const { upstreamFor, pushAccess, canPush } = yield* makeRepoUpstream
+		const upstream = yield* makeRepoUpstream
+		const { upstreamFor, pushAccess, canPush } = upstream
+		const { refreshSummary } = makeReviewRefresh(dbExecute, repositories, upstream)
 
 		const updateReply = (
 			orgId: OrgId,
@@ -351,7 +356,7 @@ export class PrReviewConversationService extends Context.Service<
 		const post = Effect.fn("PrReviewConversationService.post")(function* (
 			orgId: OrgId,
 			row: PrReviewReplyRow,
-			body: string,
+			body: string | ((repositoryUrl: string) => string),
 			/** Runs right before the comment is sent: from then on it may be on the pull request. */
 			beforeSend: Effect.Effect<void> = Effect.void,
 		) {
@@ -362,11 +367,12 @@ export class PrReviewConversationService extends Context.Service<
 			const upstream = yield* upstreamFor(orgId, repo.value)
 			if (Option.isNone(upstream)) return Option.none<string>()
 			const { provider, installation, ref } = upstream.value
+			const rendered = typeof body === "function" ? body(repo.value.htmlUrl) : body
 			yield* beforeSend
 			return yield* provider
 				.postPullRequestReply(installation, ref, {
 					number: row.number,
-					body,
+					body: rendered,
 					...(row.surface === "review_thread" && row.threadRootId !== null
 						? { threadRootId: row.threadRootId }
 						: undefined),
@@ -420,7 +426,10 @@ export class PrReviewConversationService extends Context.Service<
 				db.run(
 					PG.from(PrReviewReplies)
 						.select(() => ({ total: PG.count() }))
-						.where(($) => [$.orgId.eq(orgId), $.createdAt.gte(nowMs - (nowMs % DAY_MS))]),
+						.where(($) => [
+							$.orgId.eq(orgId),
+							$.createdAt.gte(Num.subtract(nowMs, Num.remainder(nowMs, DAY_MS))),
+						]),
 				),
 			)
 			if ((today[0]?.total ?? 0) >= PR_REPLY_DAILY_CEILING) {
@@ -740,9 +749,9 @@ export class PrReviewConversationService extends Context.Service<
 			)
 			yield* Effect.annotateCurrentSpan({
 				"maple.pr_reply.id": replyId,
-				"maple.pr_reply.edits": seq + 1,
+				"maple.pr_reply.edits": Num.increment(seq),
 			})
-			return `Staged edit ${seq + 1} to ${edit.path}. It is checked against the file and committed when you submit.`
+			return `Staged edit ${Num.increment(seq)} to ${edit.path}. It is checked against the file and committed when you submit.`
 		})
 
 		/** Commit a fix's staged edits; answers what to tell the person, success or not. */
@@ -874,7 +883,8 @@ export class PrReviewConversationService extends Context.Service<
 			fixFailed: boolean,
 		) {
 			const none = { note: "", dismissed: 0, resolved: 0, apply: Effect.void }
-			if (settle === undefined || settle.dismissed.length + settle.resolved.length === 0) return none
+			if (settle === undefined || Num.sum(settle.dismissed.length, settle.resolved.length) === 0)
+				return none
 			const open = yield* dbExecute((db) =>
 				db.run(
 					PG.from(PrReviewFindings)
@@ -990,11 +1000,23 @@ export class PrReviewConversationService extends Context.Service<
 			// A fix that staged edits and did not push them says why in its note; one with no edits says nothing.
 			const fixFailed = row.command === "fix" && fix.commitSha === null && fix.note !== ""
 			const settled = yield* planSettlement(orgId, row, settle, fix.commitSha ?? row.headSha, fixFailed)
-			const text = Arr.join(
-				Arr.filter([Str.trim(body), fix.note, settled.note], (part) => part !== ""),
-				"\n\n",
+			const url = yield* post(
+				orgId,
+				row,
+				(repositoryUrl) => {
+					const cleanBody = Str.trim(sanitizePrMarkdown(Str.trim(body), { repositoryUrl }))
+					const text = Arr.join(
+						// The fix note quotes model-chosen paths and provider errors, so it is sanitized too.
+						Arr.filter(
+							[cleanBody, sanitizePrMarkdown(fix.note, { repositoryUrl }), settled.note],
+							(part) => part !== "",
+						),
+						"\n\n",
+					)
+					return text === "" ? "I have nothing to add." : text
+				},
+				markOutward,
 			)
-			const url = yield* post(orgId, row, text === "" ? "I have nothing to add." : text, markOutward)
 			// Only an answer people can read closes findings; one that failed to post leaves them open.
 			if (Option.isSome(url)) yield* settled.apply
 			const nowMs = yield* Clock.currentTimeMillis
@@ -1006,12 +1028,23 @@ export class PrReviewConversationService extends Context.Service<
 				error: Option.isNone(url) ? "the answer could not be posted" : null,
 				updatedAt: nowMs,
 			})
+			// Refresh the published summary comment and check run when findings were settled on the
+			// same head (best-effort, after the reply is marked completed so a refresh failure or
+			// interrupt never marks a posted reply failed).
+			const refreshed =
+				Option.isSome(url) &&
+				Num.sum(settled.dismissed, settled.resolved) > 0 &&
+				fix.commitSha === null &&
+				row.headSha !== null
+					? yield* refreshSummary(orgId, row.repositoryId, row.number, row.headSha)
+					: false
 			yield* Effect.annotateCurrentSpan({
 				"maple.pr_reply.id": replyId,
 				"maple.pr_reply.dismissed": Option.isSome(url) ? settled.dismissed : 0,
 				"maple.pr_reply.resolved": Option.isSome(url) ? settled.resolved : 0,
 				"maple.pr_reply.posted": Option.isSome(url),
 				"maple.pr_reply.committed": fix.commitSha !== null,
+				"maple.pr_reply.summary_refreshed": refreshed,
 			})
 			return Option.isSome(url) ? "Reply posted." : "The reply could not be posted."
 		})

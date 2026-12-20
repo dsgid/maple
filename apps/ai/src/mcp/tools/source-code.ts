@@ -1,4 +1,4 @@
-import { Array as Arr, Effect, Schema, String as Str } from "effect"
+import { Number as Num, Array as Arr, Effect, Schema, String as Str } from "effect"
 import { CurrentMcpTenant } from "../tenant"
 import { VcsSourceService } from "@maple/backend/services/integrations/vcs/VcsSourceService"
 import { McpInvalidInputError, type McpToolRegistrar } from "./types"
@@ -31,7 +31,7 @@ const IGNORED_PUNCTUATION = /[.,:;/\\`'"=*!?#$&+^|~<>(){}[\]@]/
 export const splitSearchPath = (raw: string): { readonly dir?: string; readonly filename?: string } => {
 	const path = Str.replace(/\/+$/, "")(Str.replace(/^\.\//, "")(Str.trim(raw)))
 	const slash = path.lastIndexOf("/")
-	const base = Str.slice(slash + 1)(path)
+	const base = Str.slice(Num.increment(slash))(path)
 	if (!Str.includes(".")(base)) return path === "" ? {} : { dir: path }
 	return slash === -1 ? { filename: base } : { dir: Str.slice(0, slash)(path), filename: base }
 }
@@ -40,7 +40,9 @@ export const splitSearchPath = (raw: string): { readonly dir?: string; readonly 
 export const matchLines = (content: string, query: string, snippet: string | undefined): Array<number> => {
 	const lines = Str.split("\n")(content)
 	const find = (needle: string) =>
-		Arr.flatMap(lines, (line, i) => (Str.includes(needle)(Str.toLowerCase(line)) ? [i + 1] : []))
+		Arr.flatMap(lines, (line, i) =>
+			Str.includes(needle)(Str.toLowerCase(line)) ? [Num.increment(i)] : [],
+		)
 	const byQuery = find(Str.toLowerCase(query))
 	if (byQuery.length > 0) return byQuery.slice(0, MAX_LINES_PER_MATCH)
 	const anchor = snippet
@@ -125,6 +127,7 @@ export function registerSourceCodeTools(server: McpToolRegistrar) {
 		hints: HINTS,
 		permission: "telemetry:read",
 		audience: AGENT,
+		untrustedOutput: true,
 		phrases: ["Searching the code", "Searching source code"],
 		handler: Effect.fn("McpTool.searchSourceCode")(function* ({ repository, query, path, limit }) {
 			const trimmed = Str.trim(query)
@@ -218,7 +221,7 @@ export function registerSourceCodeTools(server: McpToolRegistrar) {
 					["URL", match.htmlUrl],
 					["Lines", match.lines?.join(", ")],
 				]),
-				...Arr.map(match.snippets, (snippet) => doc.code("", snippet)),
+				...Arr.map(match.snippets, (snippet) => doc.untrusted(snippet)),
 			]),
 			next: Arr.map(output.matches.slice(0, 3), (match) =>
 				doc.next(
@@ -228,7 +231,7 @@ export function registerSourceCodeTools(server: McpToolRegistrar) {
 						path: match.path,
 						...(match.lines?.[0] === undefined
 							? undefined
-							: { start_line: Math.max(1, match.lines[0] - 20) }),
+							: { start_line: Num.ReducerMax.combine(1, Num.subtract(match.lines[0], 20)) }),
 					},
 					"read the file",
 				),
@@ -253,6 +256,7 @@ export function registerSourceCodeTools(server: McpToolRegistrar) {
 		hints: HINTS,
 		permission: "telemetry:read",
 		audience: AGENT,
+		untrustedOutput: true,
 		phrases: ["Reading a source file", "Reading the code"],
 		handler: Effect.fn("McpTool.readSourceFile")(function* ({
 			repository,
@@ -268,15 +272,15 @@ export function registerSourceCodeTools(server: McpToolRegistrar) {
 					parameter: "path",
 				})
 			}
-			const start = Math.max(1, Math.floor(start_line ?? 1))
-			const requestedEnd = Math.floor(end_line ?? start + MAX_FILE_LINES - 1)
+			const start = Num.ReducerMax.combine(1, Math.floor(start_line ?? 1))
+			const requestedEnd = Math.floor(end_line ?? Num.decrement(Num.sum(start, MAX_FILE_LINES)))
 			if (requestedEnd < start) {
 				return yield* new McpInvalidInputError({
 					message: "end_line must be greater than or equal to start_line",
 					parameter: "end_line",
 				})
 			}
-			const end = Math.min(requestedEnd, start + MAX_FILE_LINES - 1)
+			const end = Num.ReducerMin.combine(requestedEnd, Num.decrement(Num.sum(start, MAX_FILE_LINES)))
 			const tenant = yield* CurrentMcpTenant
 			const source = yield* VcsSourceService
 			const file = yield* source
@@ -292,14 +296,17 @@ export function registerSourceCodeTools(server: McpToolRegistrar) {
 			// A trailing newline ends the last line; it does not start another.
 			const allLines = split.at(-1) === "" ? split.slice(0, -1) : split
 			// Whole lines up to the character budget, so every returned line keeps its number.
-			const candidates = allLines.slice(start - 1, end)
+			const candidates = allLines.slice(Num.decrement(start), end)
 			// Characters spent before each line: every line costs its length plus a newline.
-			const spentBefore = Arr.scan(candidates, 0, (chars, line) => chars + line.length + 1)
+			const spentBefore = Arr.scan(candidates, 0, (chars, line) =>
+				Num.increment(Num.sum(chars, line.length)),
+			)
 			const lines = Arr.takeWhile(
 				candidates,
-				(line, index) => index === 0 || (spentBefore[index] ?? 0) + line.length <= MAX_FILE_CHARS,
+				(line, index) =>
+					index === 0 || Num.sum(spentBefore[index] ?? 0, line.length) <= MAX_FILE_CHARS,
 			)
-			const endLine = start + lines.length - 1
+			const endLine = Num.decrement(Num.sum(start, lines.length))
 			return {
 				repository: Str.trim(repository),
 				path: file.path,
@@ -335,12 +342,11 @@ export function registerSourceCodeTools(server: McpToolRegistrar) {
 				...(output.lines.length === 0
 					? []
 					: [
-							doc.code(
-								"",
+							doc.untrusted(
 								Arr.join(
 									Arr.map(
 										output.lines,
-										(line, index) => `${output.startLine + index}: ${line}`,
+										(line, index) => `${Num.sum(output.startLine, index)}: ${line}`,
 									),
 									"\n",
 								),
@@ -356,7 +362,7 @@ export function registerSourceCodeTools(server: McpToolRegistrar) {
 									repository: output.repository,
 									path: output.path,
 									ref: output.ref,
-									start_line: output.endLine + 1,
+									start_line: Num.increment(output.endLine),
 								},
 								"the lines after this range",
 							),

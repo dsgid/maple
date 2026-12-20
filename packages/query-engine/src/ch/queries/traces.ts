@@ -3,7 +3,8 @@
 // DSL-based query definitions for traces timeseries, breakdown, and list.
 
 import type { DateTime } from "effect"
-import type { TracesMetric, TracesNumericAggregation } from "@maple/domain/query-engine"
+import type { AttributeFilter, TracesMetric, TracesNumericAggregation } from "@maple/domain/query-engine"
+import { spanFieldOf } from "@maple/domain/where-clause"
 import { inSubquery, subqueryCond, subqueryExpr, untypedSubqueryExpr } from "@maple-dev/effect-orm/clickhouse"
 import * as CH from "@maple-dev/effect-orm/expr"
 import {
@@ -15,13 +16,21 @@ import {
 } from "@maple-dev/effect-orm/clickhouse"
 import type { Table } from "@maple-dev/effect-orm/clickhouse"
 import * as Datasources from "@maple/domain/tinybird/datasources"
-import { inServiceMapSpans, inTraces, paramTraceWindow, orgIdParam, utcSecondsParam } from "../tables"
+import {
+	inServiceMapSpans,
+	inTraces,
+	paramTraceWindow,
+	orgIdParam,
+	traceIndexBucketBounds,
+	utcSecondsParam,
+} from "../tables"
 import {
 	deploymentEnvExpr,
 	httpRequestMethodExpr,
 	httpResponseStatusCodeExpr,
 } from "@maple/domain/tinybird/semconv-renames"
-import { METRIC_NEEDS } from "../../traces-shared"
+import { METRIC_NEEDS, buildAttrFilterCondition, storedSpanFilter } from "../../traces-shared"
+import type { AttributeIndexMode } from "../../capabilities"
 import type { ColumnDefs } from "@maple-dev/effect-orm/clickhouse"
 import * as T from "@maple-dev/effect-orm/clickhouse"
 import { finalizeTimeseries } from "./series-cap"
@@ -45,7 +54,7 @@ import {
 	utcHourFloor,
 	wholeRangeEnd,
 } from "./query-helpers"
-import { Array as Arr, String as Str, Record as Rec } from "effect"
+import { Number as Num, Array as Arr, Option, String as Str, Record as Rec, Struct } from "effect"
 
 /**
  * The two t-digest state types the timeseries branches must agree on.
@@ -209,6 +218,18 @@ function aggregateNumeric(
 	}
 }
 
+/** The `attribute` group's values: the resource key first, then each span attribute key. */
+function attributeGroupParts(
+	$: ColumnAccessor<typeof Datasources.traces.columns>,
+	groupByAttributeKeys: readonly string[] | undefined,
+	groupByResourceAttributeKey: string | undefined,
+): CH.Expr<string>[] {
+	return [
+		...(groupByResourceAttributeKey ? [$.ResourceAttributes.get(groupByResourceAttributeKey)] : []),
+		...Arr.map(groupByAttributeKeys ?? [], (key) => $.SpanAttributes.get(key)),
+	]
+}
+
 function buildGroupNameExpr(
 	$: ColumnAccessor<typeof Datasources.traces.columns>,
 	groupBy: readonly string[] | undefined,
@@ -235,19 +256,13 @@ function buildGroupNameExpr(
 				parts.push(CH.toString_(httpRequestMethodExpr($.SpanAttributes)))
 				break
 			case "attribute":
-				if (groupByResourceAttributeKey) {
-					parts.push(CH.toString_($.ResourceAttributes.get(groupByResourceAttributeKey)))
-				} else if (groupByAttributeKeys !== undefined && groupByAttributeKeys.length > 0) {
-					const keys: CH.Expr<string>[] = Arr.map(groupByAttributeKeys, (k) =>
-						CH.toString_($.SpanAttributes.get(k)),
-					)
-					const soleKey = soleValue(keys)
-					if (soleKey !== undefined) {
-						parts.push(soleKey)
-					} else {
-						parts.push(CH.arrayStringConcat(keys, " \u00b7 "))
-					}
-				}
+				// Each key is its own part, so a span without one leaves no dangling separator.
+				parts.push(
+					...Arr.map(
+						attributeGroupParts($, groupByAttributeKeys, groupByResourceAttributeKey),
+						(value) => CH.toString_(value),
+					),
+				)
 				break
 			case "none":
 				break
@@ -334,7 +349,7 @@ function buildAggregatesGroupNameExpr(
 function buildBreakdownGroupExpr(
 	$: ColumnAccessor<typeof Datasources.traces.columns>,
 	groupBy: string,
-	groupByAttributeKey: string | undefined,
+	groupByAttributeKeys: readonly string[],
 	groupByResourceAttributeKey?: string,
 ): CH.Expr<string> {
 	switch (groupBy) {
@@ -360,9 +375,15 @@ function buildBreakdownGroupExpr(
 			return $.StatusCode
 		case "http_method":
 			return httpRequestMethodExpr($.SpanAttributes)
-		case "attribute":
-			if (groupByResourceAttributeKey) return $.ResourceAttributes.get(groupByResourceAttributeKey)
-			return groupByAttributeKey ? $.SpanAttributes.get(groupByAttributeKey) : $.ServiceName
+		case "attribute": {
+			// Named as the timeseries beside it names its series.
+			const keys = attributeGroupParts($, groupByAttributeKeys, groupByResourceAttributeKey)
+			if (keys.length === 0) return $.ServiceName
+			return (
+				soleValue(keys) ??
+				CH.arrayStringConcat(CH.arrayFilter("x -> x != ''", CH.arrayOf(...keys)), " \u00b7 ")
+			)
+		}
 		default:
 			return $.ServiceName
 	}
@@ -515,7 +536,9 @@ const OVERVIEW_ROLLUP_GROUP_KEYS: ReadonlySet<string> = new Set(["service", "non
 export function canUseAnnualServiceOverview(opts: TracesTimeseriesOpts): boolean {
 	const bucketSeconds = opts.bucketSeconds ?? 0
 	const tierIsAvailable =
-		opts.overviewTiers === "hour" ? bucketSeconds % 3600 === 0 : bucketSeconds % 60 === 0
+		opts.overviewTiers === "hour"
+			? Num.remainder(bucketSeconds, 3600) === 0
+			: Num.remainder(bucketSeconds, 60) === 0
 
 	// A single-metric caller on an hour-multiple bucket is better served by
 	// `traces_aggregates_hourly` (the next branch): it stores sample-WEIGHTED
@@ -523,7 +546,7 @@ export function canUseAnnualServiceOverview(opts: TracesTimeseriesOpts): boolean
 	// and claim only the sub-hour case, where the alternative is a per-span scan
 	// of `service_overview_spans`. `allMetrics` callers stay here at every bucket
 	// because that route cannot serve them at all.
-	const prefersAggregatesHourly = opts.allMetrics !== true && bucketSeconds % 3600 === 0
+	const prefersAggregatesHourly = opts.allMetrics !== true && Num.remainder(bucketSeconds, 3600) === 0
 
 	return (
 		opts.numericAggregation === undefined &&
@@ -577,7 +600,7 @@ export function tracesTimeseriesQuery(
 			CH.rawExpr(wantsQuantiles ? sql : "''", wantsQuantiles ? DURATION_STATE : T.string)
 		// An hour-multiple bucket can be placed inside the hourly tier; anything
 		// finer must stop at the minute tier (and is bounded by its 90d retention).
-		const includeHourly = (opts.bucketSeconds ?? 0) % 3600 === 0
+		const includeHourly = Num.remainder(opts.bucketSeconds ?? 0, 3600) === 0
 		// `"hour"` is the degraded retry for a cluster without migration 0015.
 		const includeMinutely = opts.overviewTiers !== "hour"
 
@@ -938,6 +961,8 @@ export interface TracesBreakdownOpts extends TracesQueryOpts {
 	metric: TracesMetric
 	groupBy: string
 	groupByAttributeKey?: string | undefined
+	/** Several span attribute keys, joined into one name; supersedes `groupByAttributeKey`. */
+	groupByAttributeKeys?: readonly string[] | undefined
 	groupByResourceAttributeKey?: string | undefined
 	limit?: number | undefined
 	apdexThresholdMs?: number | undefined
@@ -1010,7 +1035,10 @@ export function tracesBreakdownQuery(opts: TracesBreakdownOpts) {
 				name: buildBreakdownGroupExpr(
 					$,
 					opts.groupBy,
-					opts.groupByAttributeKey,
+					// The engine sends every key; the pipe route sends one.
+					opts.groupByAttributeKeys !== undefined && opts.groupByAttributeKeys.length > 0
+						? opts.groupByAttributeKeys
+						: Arr.fromNullishOr(opts.groupByAttributeKey),
 					opts.groupByResourceAttributeKey,
 				),
 				...metrics,
@@ -1045,22 +1073,6 @@ export interface TracesListOpts extends TracesQueryOpts {
 export type TracesListSortKey = "timestamp" | "durationMs"
 export type TracesListSortDir = "asc" | "desc"
 
-export interface TracesListOutput {
-	readonly traceId: string
-	readonly timestamp: DateTime.Utc
-	readonly spanId: string
-	/** Empty string for a root span. */
-	readonly parentSpanId: string
-	readonly serviceName: string
-	readonly spanName: string
-	readonly durationMs: number
-	readonly statusCode: string
-	readonly spanKind: string
-	readonly hasError: number
-	readonly spanAttributes: Record<string, string>
-	readonly resourceAttributes: Record<string, string>
-}
-
 /**
  * Two-stage list query. The `traces` sort key is
  * `(OrgId, ServiceName, SpanName, toDateTime(Timestamp))` — `ServiceName` and
@@ -1075,15 +1087,12 @@ export interface TracesListOutput {
  * heavy columns are materialized only for the small slice of rows at/after the
  * cutoff. The outer `LIMIT` / `OFFSET` trims any ties at the cutoff timestamp.
  *
- * Sorting by `durationMs` keeps the same two-stage shape but moves the cutoff
- * onto the sort column — swapping only the stage-2 `ORDER BY` would sort by
- * duration *within the newest N rows* rather than across the window. The cutoff
- * is the tuple `(Duration, Timestamp)` rather than the scalar `Duration`:
- * durations tie constantly (every `Duration = 0` span), and a scalar
- * `Duration <= cutoff` gate on an ascending sort would drag the whole window
- * back into stage 2. ClickHouse compares tuples lexicographically, and both
- * order keys point the same way, so one comparison against the min (desc) or
- * max (asc) tuple gates exactly the rows the outer LIMIT/OFFSET can reach.
+ * Sorting by `durationMs` keeps the same two-stage shape and gates stage 2 on
+ * the `(Duration, Timestamp)` tuple so tied durations (such as `Duration = 0`
+ * spans) still bound stage 2 to the exact `limit + offset` slice. Because
+ * ClickHouse 24.8 lacks `Nullable(Tuple)`, empty stage-1 windows guard with
+ * `if(count() = 0, sentinel, min/max((d, ts)))` so an empty stage 1 still
+ * short-circuits stage 2 instead of matching the whole window against `(0, epoch)`.
  */
 export function tracesListQuery(opts: TracesListOpts) {
 	const limit = opts.limit ?? 25
@@ -1132,11 +1141,20 @@ export function tracesListQuery(opts: TracesListOpts) {
 				.select((c) => ({ d: c.Duration, ts: c.Timestamp }))
 				.where(baseWhere)
 				.orderBy(["d", sortDir], ["ts", sortDir])
-				.limit(limit + offset)
+				.limit(Num.sum(limit, offset))
 			// Descending reads from the largest tuple down, so the cutoff is the
-			// smallest tuple in the slice — and vice versa.
+			// smallest tuple in the slice — and vice versa. ClickHouse 24.8 lacks
+			// Nullable(Tuple), so guard empty stage 1 with an unreachable sentinel
+			// tuple of the exact same `(UInt64, DateTime64(9, 'UTC'))` type.
 			const agg = sortDir === "desc" ? "min" : "max"
-			const cutoff = untypedSubqueryExpr(cutoffInner, (sql) => `(SELECT ${agg}((d, ts)) FROM (${sql}))`)
+			const emptySentinel =
+				sortDir === "desc"
+					? "(toUInt64(18446744073709551615), toDateTime64('2200-01-01 00:00:00', 9, 'UTC'))"
+					: "(toUInt64(0), toDateTime64(0, 9, 'UTC'))"
+			const cutoff = untypedSubqueryExpr(
+				cutoffInner,
+				(sql) => `(SELECT if(count() = 0, ${emptySentinel}, ${agg}((d, ts))) FROM (${sql}))`,
+			)
 			const sortKey = CH.untypedExpr("(Duration, Timestamp)")
 			return sortDir === "desc" ? sortKey.gte(cutoff) : sortKey.lte(cutoff)
 		}
@@ -1145,9 +1163,13 @@ export function tracesListQuery(opts: TracesListOpts) {
 			.select((c) => ({ ts: c.Timestamp }))
 			.where(baseWhere)
 			.orderBy(["ts", sortDir])
-			.limit(limit + offset)
-		const agg = sortDir === "desc" ? "min" : "max"
-		const cutoff = subqueryExpr(cutoffInner, T.dateTime64, (sql) => `(SELECT ${agg}(ts) FROM (${sql}))`)
+			.limit(Num.sum(limit, offset))
+		const agg = sortDir === "desc" ? "minOrNull" : "maxOrNull"
+		const cutoff = subqueryExpr(
+			cutoffInner,
+			T.nullable(T.dateTime64),
+			(sql) => `(SELECT ${agg}(ts) FROM (${sql}))`,
+		)
 		return sortDir === "desc" ? $.Timestamp.gte(cutoff) : $.Timestamp.lte(cutoff)
 	}
 
@@ -1193,16 +1215,10 @@ export function tracesListQuery(opts: TracesListOpts) {
 export interface SlowTracesOpts {
 	service?: string | undefined
 	environment?: string | undefined
+	/** The root span's kind and status code, in the stored spelling (`Client`, `Error`). */
+	spanKind?: string | undefined
+	statusCode?: string | undefined
 	limit?: number
-}
-
-export interface SlowTracesOutput {
-	readonly traceId: string
-	readonly spanName: string
-	readonly serviceName: string
-	readonly durationMs: number
-	readonly statusCode: string
-	readonly timestamp: DateTime.Utc
 }
 
 export function slowTracesQuery(opts: SlowTracesOpts) {
@@ -1221,6 +1237,8 @@ export function slowTracesQuery(opts: SlowTracesOpts) {
 			$.Timestamp.lte(utcSecondsParam("endTime")),
 			CH.when(opts.service, (v: string) => $.ServiceName.eq(v)),
 			CH.when(opts.environment, (v: string) => $.DeploymentEnv.eq(v)),
+			CH.when(opts.spanKind, (v: string) => $.SpanKind.eq(v)),
+			CH.when(opts.statusCode, (v: string) => $.StatusCode.eq(v)),
 		])
 		.orderBy(["durationMs", "desc"])
 		.limit(opts.limit ?? 10)
@@ -1239,19 +1257,6 @@ export interface SpanSearchOpts extends TracesQueryOpts {
 	traceId?: string | undefined
 	limit?: number
 	offset?: number
-}
-
-export interface SpanSearchOutput {
-	readonly traceId: string
-	readonly spanId: string
-	readonly spanName: string
-	readonly serviceName: string
-	readonly durationMs: number
-	readonly statusCode: string
-	readonly statusMessage: string
-	readonly spanAttributes: Record<string, string>
-	readonly resourceAttributes: Record<string, string>
-	readonly timestamp: DateTime.Utc
 }
 
 type SpanSearchColumns = Pick<
@@ -1276,7 +1281,7 @@ function spanSearchFrom<Name extends string>(
 	opts: SpanSearchOpts,
 	limit: number,
 	offset: number,
-	cutoff?: CH.Expr<DateTime.Utc>,
+	cutoff?: CH.Expr<DateTime.Utc | null>,
 ) {
 	const q = from(source)
 		.select(($) => ({
@@ -1368,8 +1373,12 @@ export function spanSearchQuery(opts: SpanSearchOpts) {
 			services === undefined ? undefined : inSubquery($.ServiceName, services),
 		])
 		.orderBy(["ts", "desc"])
-		.limit(limit + offset)
-	const cutoff = subqueryExpr(cutoffInner, T.dateTime64, (sql) => `(SELECT min(ts) FROM (${sql}))`)
+		.limit(Num.sum(limit, offset))
+	const cutoff = subqueryExpr(
+		cutoffInner,
+		T.nullable(T.dateTime64),
+		(sql) => `(SELECT minOrNull(ts) FROM (${sql}))`,
+	)
 
 	return spanSearchFrom(Datasources.traces, opts, limit, offset, cutoff).where(($) => [
 		services === undefined ? undefined : inSubquery($.ServiceName, services),
@@ -1387,33 +1396,14 @@ export interface TracesRootListOpts extends TracesQueryOpts {
 	 * `exactDateTime64(...)` to keep the nanoseconds a `DateTime.Utc` drops.
 	 */
 	cursor?: DateTime.Utc | CH.Expr<DateTime.Utc> | undefined
+	/** Predicates any span of the trace may satisfy, each on its own; a negated one excludes the trace. */
+	anySpanFilters?: ReadonlyArray<AnySpanFilter> | undefined
 }
 
-export interface TracesRootListOutput {
-	readonly traceId: string
-	readonly startTime: DateTime.Utc
-	readonly endTime: DateTime.Utc
-	readonly durationMicros: number
-	readonly spanCount: number
-	readonly services: readonly string[]
-	readonly rootSpanId: string
-	readonly rootSpanName: string
-	readonly rootSpanKind: string
-	readonly rootSpanStatusCode: string
-	readonly rootSpanStatusMessage: string
-	readonly rootHttpMethod: string
-	readonly rootHttpRoute: string
-	readonly rootHttpStatusCode: string
-	/**
-	 * Projected HTTP attribute map (JSON string) for the root span. Carries the
-	 * URL/host keys `rootHttp*` omits so `getHttpInfo` can render a client
-	 * destination (`host/path`) instead of falling back to `http.client GET`.
-	 */
-	readonly rootSpanAttributes: string
-	/** Root span's deployment environment and service.version ('' when unset). */
-	readonly rootDeploymentEnv?: string
-	readonly rootServiceVersion?: string
-	readonly hasError: number
+/** One predicate on any span of a trace, on the span's own attributes or its resource's. */
+export interface AnySpanFilter {
+	readonly scope: "span" | "resource"
+	readonly filter: AttributeFilter
 }
 
 export interface TraceSummariesOpts extends TracesBaseWhereOpts {
@@ -1527,7 +1517,7 @@ export function traceSummariesQuery(opts: TraceSummariesOpts) {
 							afterCursor($.Timestamp, $.TraceId),
 						])
 						.orderBy(["ts", "desc"], ["traceId", "desc"])
-						.limit(limit + offset)
+						.limit(Num.sum(limit, offset))
 				: from(Datasources.traces)
 						.select(($) => ({ ts: CH.toDateTime($.Timestamp), traceId: $.TraceId }))
 						.where(($) => [
@@ -1536,7 +1526,7 @@ export function traceSummariesQuery(opts: TraceSummariesOpts) {
 							afterCursor(CH.toDateTime($.Timestamp), $.TraceId),
 						])
 						.orderBy(["ts", "desc"], ["traceId", "desc"])
-						.limit(limit + offset)
+						.limit(Num.sum(limit, offset))
 			: undefined
 	const matchingTraceIds =
 		page === undefined
@@ -1607,14 +1597,35 @@ export function tracesRootListQuery(opts: TracesRootListOpts) {
 		CH.when(opts.traceId, (v: string) => inTraces((id) => id.eq(v), paramTraceWindow())),
 	]
 
+	// Any-span predicates: the page is found first, over narrow columns, so each predicate's
+	// trace set is built once. Its `(ServiceName, bucket, TraceId)` keys then seek the sort key.
+	const anySpanFilters = opts.anySpanFilters ?? []
+	const pageKeys = from(Datasources.traces)
+		.select(($) => ({
+			service: $.ServiceName,
+			bucket: CH.compileTypedFnCall(Datasources.TRACE_BUCKET_FN, T.dateTime.schema, $.Timestamp),
+			traceId: $.TraceId,
+			spanId: $.SpanId,
+			ts: $.Timestamp,
+		}))
+		.where(($) => [...baseWhere($), ...anySpanConditions(anySpanFilters, opts.attributeIndexMode)])
+		// Span id last: two entry spans of one trace can share a timestamp, and a page must not split them at random.
+		.orderBy(["ts", "desc"], ["traceId", "desc"], ["spanId", "desc"])
+		.limit(limit)
+	const page = anySpanFilters.length > 0 ? (offset > 0 ? pageKeys.offset(offset) : pageKeys) : undefined
+
 	// Stage 1: cheap scan — only `Timestamp` is read, sharing the same WHERE
 	// (rootOnly included) as the outer heavy query.
 	const cutoffInner = from(Datasources.traces)
 		.select(($) => ({ ts: $.Timestamp }))
 		.where(baseWhere)
 		.orderBy(["ts", "desc"])
-		.limit(limit + offset)
-	const cutoff = subqueryExpr(cutoffInner, T.dateTime64, (sql) => `(SELECT min(ts) FROM (${sql}))`)
+		.limit(Num.sum(limit, offset))
+	const cutoff = subqueryExpr(
+		cutoffInner,
+		T.nullable(T.dateTime64),
+		(sql) => `(SELECT minOrNull(ts) FROM (${sql}))`,
+	)
 
 	// Stage 2: heavy SpanAttributes lookups read only for rows at/after the cutoff.
 	let q = from(Datasources.traces)
@@ -1638,16 +1649,101 @@ export function tracesRootListQuery(opts: TracesRootListOpts) {
 			rootServiceVersion: $.ResourceAttributes.get("service.version"),
 			hasError: CH.if_($.StatusCode.eq("Error"), CH.lit(1), CH.lit(0)),
 		}))
-		.where(($) => [...baseWhere($), $.Timestamp.gte(cutoff)])
+		.where(($) =>
+			page === undefined
+				? [...baseWhere($), $.Timestamp.gte(cutoff)]
+				: [
+						...tracesBaseWhereConditions($, {}),
+						subqueryCond(
+							page,
+							(sql) =>
+								`(traces.ServiceName, ${Datasources.TRACE_BUCKET_FN}(traces.Timestamp), traces.TraceId, traces.SpanId) IN (SELECT service, bucket, traceId, spanId FROM (${sql}))`,
+						),
+					],
+		)
 		.orderBy(["startTime", "desc"])
 		.limit(limit)
 		.format("JSON")
 
-	if (offset > 0) {
+	// The page of an any-span search already carries the offset.
+	if (offset > 0 && page === undefined) {
 		q = q.offset(offset)
 	}
 
 	return q
+}
+
+/** Each any-span predicate is one more pass over the window's spans, so they are few. */
+export const MAX_ANY_SPAN_FILTERS = 4
+
+// Modes whose predicate has no index prefilter of its own.
+const UNINDEXED_MODES: ReadonlyArray<AttributeFilter["mode"]> = ["contains", "in", "gt", "gte", "lt", "lte"]
+
+const mapOf = (entry: AnySpanFilter) => (entry.scope === "resource" ? "ResourceAttributes" : "SpanAttributes")
+
+/** Kind and status are column compares: no attribute index can find their spans. */
+const readsSpanField = (entry: AnySpanFilter) =>
+	entry.scope === "span" && Option.isSome(spanFieldOf(entry.filter.key))
+
+/**
+ * The spans one any-span predicate matches, in its positive form. A mode without an index
+ * prefilter is AND-ed with `exists`, whose key candidate prunes granules for it.
+ */
+function anySpanMatch(entry: AnySpanFilter, indexMode: AttributeIndexMode | undefined): CH.Condition {
+	const positive = Struct.omit(entry.filter, ["negated"])
+	const exact = buildAttrFilterCondition(positive, mapOf(entry), indexMode)
+	return positive.or === undefined && Arr.contains(UNINDEXED_MODES, positive.mode) && !readsSpanField(entry)
+		? buildAttrFilterCondition({ key: positive.key, mode: "exists" }, mapOf(entry), indexMode).and(exact)
+		: exact
+}
+
+/**
+ * The traces with a span the predicate matches, among `within`'s traces when given. Spans are
+ * read over the window padded by an hour each side, as they can start before or after the entry span.
+ */
+function anySpanTraces(
+	entry: AnySpanFilter,
+	indexMode: AttributeIndexMode | undefined,
+	within?: AnySpanFilter,
+): CHQuery<ColumnDefs, { readonly traceId: string }> {
+	return from(Datasources.traces)
+		.select(($) => ({ traceId: $.TraceId }))
+		.where(($) => [
+			$.OrgId.eq(orgIdParam),
+			$.Timestamp.gte(paddedTraceWindow.start),
+			$.Timestamp.lte(paddedTraceWindow.end),
+			anySpanMatch(entry, indexMode),
+			within === undefined
+				? undefined
+				: subqueryCond(anySpanTraces(within, indexMode), (sql) => `TraceId IN (${sql})`),
+		])
+}
+
+/**
+ * One `TraceId [NOT] IN` per predicate. A kind or status compare has no index and a negated
+ * predicate's set can hold most traces, so both are matched only among the traces of a positive
+ * attribute predicate, an exact one first, when there is one: same result, a set no larger.
+ */
+function anySpanConditions(
+	filters: ReadonlyArray<AnySpanFilter>,
+	indexMode: AttributeIndexMode | undefined,
+): ReadonlyArray<CH.Condition> {
+	const selective = Arr.filter(
+		filters,
+		(entry) => entry.filter.negated !== true && entry.filter.or === undefined && !readsSpanField(entry),
+	)
+	const narrowing = Option.orElse(
+		Arr.findFirst(selective, (entry) => entry.filter.mode === "equals" || entry.filter.mode === "has"),
+		() => Arr.head(selective),
+	)
+	return Arr.map(filters, (entry) => {
+		const negated = entry.filter.negated === true
+		const within = negated || readsSpanField(entry) ? Option.getOrUndefined(narrowing) : undefined
+		return subqueryCond(
+			anySpanTraces(entry, indexMode, within),
+			(sql) => `TraceId ${negated ? "NOT IN" : "IN"} (${sql})`,
+		)
+	})
 }
 
 export interface TraceListOpts extends TracesQueryOpts {
@@ -1658,7 +1754,9 @@ export interface TraceListOpts extends TracesQueryOpts {
 	 * `traceId`). Composite because root timestamps are not unique: a bare
 	 * `Timestamp < cursor` silently drops every trace sharing the boundary
 	 * timestamp. Strictly preferred over `offset` for deep pagination.
-	 * Only valid with the default `timestamp` sort.
+	 * Only valid with the default `timestamp` sort, and ignored by the index-paged
+	 * list (`traceListReadsIndex`), which pages by `offset`: its order key has
+	 * nanoseconds a `DateTime.Utc` cursor cannot carry.
 	 */
 	cursor?: { timestamp: DateTime.Utc; traceId: string } | undefined
 	/**
@@ -1667,35 +1765,72 @@ export interface TraceListOpts extends TracesQueryOpts {
 	 * while pagination must be decided in stage 1 over `traces`. For a root the
 	 * two agree except when a child outlives its parent.
 	 */
-	sortBy?: TracesListSortKey | undefined
+	sortBy?: TraceListSortKey | undefined
 	sortDir?: TracesListSortDir | undefined
+	/**
+	 * Which traces to list by whether their root span is stored. `stored` (the default) is the
+	 * roots-only list; `missing` lists traces with no stored root, `any` lists both. Anything
+	 * but the default pages over `trace_index` (see `traceListReadsIndex`).
+	 */
+	root?: TraceListRoot | undefined
+	/** Only traces with at least / at most this many spans. Pages over `trace_index`. */
+	minSpanCount?: number | undefined
+	maxSpanCount?: number | undefined
 }
 
-export interface TraceListOutput {
-	readonly traceId: string
-	/** Root span timestamp — the keyset cursor field, paired with `traceId`. */
-	readonly startTime: DateTime.Utc
-	/** `startTime` truncated to the second: the page order on the `trace_list_mv` path. */
-	readonly startSecond: DateTime.Utc
-	/** When the last span finished, so `endTime - startTime` is the duration below. */
-	readonly endTime: DateTime.Utc
-	/** Wall-clock extent of the whole trace, not the root span's own duration. */
-	readonly durationMicros: number
-	/** The root span's own duration — the `durationMs` sort key (see `TraceListOpts.sortBy`). */
-	readonly rootDurationMicros: number
-	/** Every span in the trace, not just the ones matching the filters. */
-	readonly spanCount: number
-	/** Root service first, remaining participants sorted. */
-	readonly services: readonly string[]
-	readonly rootSpanName: string
-	readonly rootSpanKind: string
-	readonly rootSpanStatusCode: string
-	readonly rootHttpMethod: string
-	readonly rootHttpRoute: string
-	readonly rootHttpStatusCode: string
-	/** Projected HTTP attribute map (JSON string) for the root span — see `ROOT_SPAN_ATTR_KEYS`. */
-	readonly rootSpanAttributes: string
-	readonly hasError: number
+export type TraceListRoot = "stored" | "missing" | "any"
+/** `spanCount` sorts by the trace's span count and pages over `trace_index`. */
+export type TraceListSortKey = TracesListSortKey | "spanCount"
+
+/**
+ * Whether `traceListQuery` pages over `trace_index` instead of root spans. The index is sorted
+ * by trace id, not time, so this page groups every index row of the padded window: it costs
+ * more than the default list and grows with the window, which is why it is opt-in.
+ */
+export function traceListReadsIndex(opts: TraceListOpts): boolean {
+	return (
+		(opts.root !== undefined && opts.root !== "stored") ||
+		opts.minSpanCount != null ||
+		opts.maxSpanCount != null ||
+		opts.sortBy === "spanCount"
+	)
+}
+
+const hasValues = (values: ReadonlyArray<unknown> | undefined) => values !== undefined && values.length > 0
+
+/** The filters of `opts` that describe the root span, by name. Service filters are not among them. */
+const rootSpanFilters = (opts: TraceListOpts): ReadonlyArray<string> => {
+	const named: ReadonlyArray<readonly [string, boolean]> = [
+		["spanName", opts.spanName !== undefined || hasValues(opts.spanNames)],
+		["excludedSpanNames", hasValues(opts.excludedSpanNames)],
+		["statusCode", opts.statusCode !== undefined],
+		// Tri-state: `false` keeps the roots that did not error (`errorsOnlyCondition`).
+		["errorsOnly", opts.errorsOnly !== undefined],
+		["minDurationMs", opts.minDurationMs != null],
+		["maxDurationMs", opts.maxDurationMs != null],
+		["environments", hasValues(opts.environments)],
+		["excludedEnvironments", hasValues(opts.excludedEnvironments)],
+		["namespaces", hasValues(opts.namespaces)],
+		["excludedNamespaces", hasValues(opts.excludedNamespaces)],
+		["commitShas", hasValues(opts.commitShas)],
+		["excludedCommitShas", hasValues(opts.excludedCommitShas)],
+		["attributeFilters", hasValues(opts.attributeFilters)],
+		["resourceAttributeFilters", hasValues(opts.resourceAttributeFilters)],
+	]
+	return Arr.map(
+		Arr.filter(named, ([, set]) => set),
+		([name]) => name,
+	)
+}
+
+/**
+ * The filters of `opts` an index-paged list of `missing` or `any` traces cannot apply: they
+ * describe the root span, and a rootless trace has none. Service filters are not listed, they
+ * match any span of the trace there. Empty when every filter applies.
+ */
+export function traceListRootOnlyFilters(opts: TraceListOpts): ReadonlyArray<string> {
+	if (!traceListReadsIndex(opts) || opts.root === undefined || opts.root === "stored") return []
+	return rootSpanFilters(opts)
 }
 
 // `arraySort` / `arrayPushFront` / `arrayDistinct` come from the builder now:
@@ -1711,10 +1846,13 @@ const subtractHours = <Q>(d: CH.Expr<DateTime.Utc, Q>, hours: CH.Expr<number>) =
 const addHours = <Q>(d: CH.Expr<DateTime.Utc, Q>, hours: CH.Expr<number>) =>
 	CH.compileTypedFnCall("addHours", T.dateTime.schema, d, hours)
 
+/** How far outside the list window a trace's other spans are read, each side. */
+export const TRACE_WINDOW_PAD_HOURS = 1
+
 /** The list window padded ±1h: a trace's children can start before or outlive its root. */
 const paddedTraceWindow = {
-	start: subtractHours(CH.toDateTime(utcSecondsParam("startTime")), CH.lit(1)),
-	end: addHours(CH.toDateTime(utcSecondsParam("endTime")), CH.lit(1)),
+	start: subtractHours(CH.toDateTime(utcSecondsParam("startTime")), CH.lit(TRACE_WINDOW_PAD_HOURS)),
+	end: addHours(CH.toDateTime(utcSecondsParam("endTime")), CH.lit(TRACE_WINDOW_PAD_HOURS)),
 }
 
 /**
@@ -1722,11 +1860,17 @@ const paddedTraceWindow = {
  * coalesces both semconv spellings at write time, so either key lands on the
  * same column.
  */
-const TRACE_LIST_MV_ATTR_COLUMNS = new Map<string, "HttpMethod" | "HttpStatusCode">([
+const TRACE_LIST_MV_ATTR_COLUMNS = new Map<
+	string,
+	"HttpMethod" | "HttpStatusCode" | "SpanKind" | "StatusCode"
+>([
 	["http.method", "HttpMethod"],
 	["http.request.method", "HttpMethod"],
 	["http.status_code", "HttpStatusCode"],
 	["http.response.status_code", "HttpStatusCode"],
+	// The root span's own kind and status; `status.message` is not in the MV.
+	["span.kind", "SpanKind"],
+	["status.code", "StatusCode"],
 ])
 
 /**
@@ -1780,10 +1924,10 @@ function traceListMvWhereConditions(
 	]
 
 	if (opts.minDurationMs != null) {
-		conditions.push($.Duration.gte(opts.minDurationMs * 1000000))
+		conditions.push($.Duration.gte(Num.multiply(opts.minDurationMs, 1000000)))
 	}
 	if (opts.maxDurationMs != null) {
-		conditions.push($.Duration.lte(opts.maxDurationMs * 1000000))
+		conditions.push($.Duration.lte(Num.multiply(opts.maxDurationMs, 1000000)))
 	}
 	if (opts.environments !== undefined && opts.environments.length > 0) {
 		conditions.push(
@@ -1803,7 +1947,8 @@ function traceListMvWhereConditions(
 			),
 		)
 	}
-	for (const af of opts.attributeFilters ?? []) {
+	for (const typed of opts.attributeFilters ?? []) {
+		const af = storedSpanFilter(typed)
 		const column = TRACE_LIST_MV_ATTR_COLUMNS.get(af.key)
 		if (!column) continue // unreachable behind canUseTraceListMvStage1
 		const col = $[column]
@@ -1859,60 +2004,72 @@ export function traceListQuery(opts: TraceListOpts) {
 	const sortBy = opts.sortBy ?? "timestamp"
 	const sortDir = opts.sortDir ?? "desc"
 
-	// An IIFE per arm rather than a `let` widened to `CHQuery<any, any, any>`:
-	// the two stage-1 pages read different tables but the same three columns, and
-	// inferring their union keeps the splice below typed.
+	// The root spans the filters select, over `trace_list_mv` when it can express them.
+	// One function per table rather than a `let` widened to `CHQuery<any, any, any>`:
+	// both read the same three columns, and inferring their union keeps the splices typed.
 	const pagesOverMv = canUseTraceListMvStage1(opts)
-	const pageQuery = pagesOverMv
-		? (() => {
-				// `trace_list_mv` is sorted `(OrgId, Timestamp, TraceId)`, so this pages
-				// read-in-order instead of scanning the window. Its Timestamp is
-				// second-granularity (`toDateTime`): the column's codec floors the
-				// stage-2 `startTime` cursor to the second, and the `(ts, traceId)` tuple
-				// ordering is what keeps pages disjoint despite the truncation ties.
-				const secCursor = cursor
-				const mvBase = from(Datasources.traceListMv)
-					.select(($) => ({ traceId: $.TraceId, ts: $.Timestamp, d: $.Duration }))
-					.where(($) => [
-						...traceListMvWhereConditions($, opts),
-						secCursor
-							? $.Timestamp.lt(secCursor.timestamp).or(
-									$.Timestamp.eq(secCursor.timestamp).and($.TraceId.lt(secCursor.traceId)),
-								)
-							: undefined,
-					])
-				let page = (
-					sortBy === "durationMs"
-						? mvBase.orderBy(["d", sortDir], ["ts", sortDir], ["traceId", "desc"])
-						: mvBase.orderBy(["ts", sortDir], ["traceId", "desc"])
-				).limit(limit)
-				if (offset > 0) {
-					page = page.offset(offset)
-				}
-				return page
-			})()
-		: (() => {
-				const pageBase = from(Datasources.traces)
-					.select(($) => ({ traceId: $.TraceId, ts: $.Timestamp, d: $.Duration }))
-					.where(($) => [
-						...buildWhereConditions($, opts),
-						$.ParentSpanId.eq(""),
-						cursor
-							? $.Timestamp.lt(cursor.timestamp).or(
-									$.Timestamp.eq(cursor.timestamp).and($.TraceId.lt(cursor.traceId)),
-								)
-							: undefined,
-					])
-				let page = (
-					sortBy === "durationMs"
-						? pageBase.orderBy(["d", sortDir], ["ts", sortDir], ["traceId", "desc"])
-						: pageBase.orderBy(["ts", sortDir], ["traceId", "desc"])
-				).limit(limit)
-				if (offset > 0) {
-					page = page.offset(offset)
-				}
-				return page
-			})()
+	const mvRoots = (at: TraceListOpts["cursor"]) =>
+		// `trace_list_mv` is sorted `(OrgId, Timestamp, TraceId)`, so this pages
+		// read-in-order instead of scanning the window. Its Timestamp is
+		// second-granularity (`toDateTime`): the column's codec floors the
+		// stage-2 `startTime` cursor to the second, and the `(ts, traceId)` tuple
+		// ordering is what keeps pages disjoint despite the truncation ties.
+		from(Datasources.traceListMv)
+			.select(($) => ({ traceId: $.TraceId, ts: $.Timestamp, d: $.Duration }))
+			.where(($) => [
+				...traceListMvWhereConditions($, opts),
+				at
+					? $.Timestamp.lt(at.timestamp).or(
+							$.Timestamp.eq(at.timestamp).and($.TraceId.lt(at.traceId)),
+						)
+					: undefined,
+			])
+	const rawRoots = (at: TraceListOpts["cursor"]) =>
+		from(Datasources.traces)
+			.select(($) => ({ traceId: $.TraceId, ts: $.Timestamp, d: $.Duration }))
+			.where(($) => [
+				...buildWhereConditions($, opts),
+				$.ParentSpanId.eq(""),
+				at
+					? $.Timestamp.lt(at.timestamp).or(
+							$.Timestamp.eq(at.timestamp).and($.TraceId.lt(at.traceId)),
+						)
+					: undefined,
+			])
+
+	const overIndex = traceListReadsIndex(opts)
+	const pageQuery = overIndex
+		? traceIndexPage(opts, () =>
+				subqueryCond(
+					pagesOverMv ? mvRoots(undefined) : rawRoots(undefined),
+					(sql) => `TraceId IN (SELECT traceId FROM (${sql}))`,
+				),
+			)
+		: pagesOverMv
+			? (() => {
+					const mvBase = mvRoots(cursor)
+					let page = (
+						sortBy === "durationMs"
+							? mvBase.orderBy(["d", sortDir], ["ts", sortDir], ["traceId", "desc"])
+							: mvBase.orderBy(["ts", sortDir], ["traceId", "desc"])
+					).limit(limit)
+					if (offset > 0) {
+						page = page.offset(offset)
+					}
+					return page
+				})()
+			: (() => {
+					const pageBase = rawRoots(cursor)
+					let page = (
+						sortBy === "durationMs"
+							? pageBase.orderBy(["d", sortDir], ["ts", sortDir], ["traceId", "desc"])
+							: pageBase.orderBy(["ts", sortDir], ["traceId", "desc"])
+					).limit(limit)
+					if (offset > 0) {
+						page = page.offset(offset)
+					}
+					return page
+				})()
 
 	// Lexicographic tuple ordering: true root first, earliest span as the
 	// tiebreaker for the (malformed) traces that ship no root at all.
@@ -1923,7 +2080,8 @@ export function traceListQuery(opts: TraceListOpts) {
 			const rootServiceName = argMin($.ServiceName, rootOrder)
 			const startNanos = CH.toUnixTimestamp64Nano($.Timestamp)
 			const endNanos = CH.max_(startNanos.add(CH.toInt64($.Duration)))
-			const startTime = argMin($.Timestamp, rootOrder)
+			// The index page orders by the first stored span, so its rows report that instant.
+			const startTime = overIndex ? CH.min_($.Timestamp) : argMin($.Timestamp, rootOrder)
 			return {
 				traceId: $.TraceId,
 				startTime,
@@ -1951,6 +2109,9 @@ export function traceListQuery(opts: TraceListOpts) {
 				// Root-scoped, matching the `errorsOnly` filter stage 1 applies and
 				// the sidebar's trace_list_mv error count — not "any span errored".
 				hasError: CH.if_(argMin($.StatusCode, rootOrder).eq("Error"), CH.lit(1), CH.lit(0)),
+				// 1 when no root span is stored: the `root*` fields then describe the earliest span.
+				// Counted from the spans read here, so it also holds for rows the index cannot mark.
+				rootless: CH.if_(CH.countIf($.ParentSpanId.eq("")).eq(0), CH.lit(1), CH.lit(0)),
 			}
 		})
 		.where(($) => [
@@ -1974,14 +2135,80 @@ export function traceListQuery(opts: TraceListOpts) {
 	// The page must come back in stage 1's order, or its last row is not the
 	// stage-1 cut and the next cursor repeats traces. The MV pages whole seconds
 	// by TraceId, so within a second this orders by TraceId, not nanoseconds.
-	const startKey = pagesOverMv ? "startSecond" : "startTime"
-	return (
-		sortBy === "durationMs"
+	const startKey = pagesOverMv && !overIndex ? "startSecond" : "startTime"
+	const ordered = overIndex
+		? sortBy === "spanCount"
+			? aggregated.orderBy(["spanCount", sortDir], ["startTime", "desc"], ["traceId", "desc"])
+			: aggregated.orderBy(["startTime", sortDir], ["traceId", "desc"])
+		: sortBy === "durationMs"
 			? aggregated.orderBy(["rootDurationMicros", sortDir], [startKey, sortDir], ["traceId", "desc"])
 			: aggregated.orderBy([startKey, sortDir], ["traceId", "desc"])
-	)
-		.limit(limit)
-		.format("JSON")
+	return ordered.limit(limit).format("JSON")
+}
+
+/** Whether `opts` narrows the list by anything a root span answers. */
+const hasRootFilters = (opts: TraceListOpts): boolean =>
+	opts.serviceName !== undefined ||
+	hasValues(opts.serviceNames) ||
+	hasValues(opts.excludedServiceNames) ||
+	rootSpanFilters(opts).length > 0
+
+/** A trace of `trace_index` has a span of one of the services `opts` names, and none it excludes. */
+const indexServiceConditions = (
+	$: ColumnAccessor<typeof Datasources.traceIndex.columns>,
+	opts: TracesBaseWhereOpts,
+): Array<CH.Condition | undefined> => [
+	CH.when(inclusionValues(opts.serviceName, opts.serviceNames), (v: readonly string[]) =>
+		CH.countIf(matchOrIn($.ServiceName, v, opts.matchModes?.serviceName === "contains")).gt(0),
+	),
+	CH.when(Arr.isReadonlyArrayNonEmpty(opts.excludedServiceNames ?? []), () =>
+		CH.countIf(CH.inList($.ServiceName, opts.excludedServiceNames ?? [])).eq(0),
+	),
+]
+
+/**
+ * Stage 1 of `traceListQuery` over `trace_index`: one row per trace whose first stored span starts
+ * in the window. A trace with a row from before the measures existed (`AllSpansCounted = 0`) is
+ * skipped whenever the page depends on its count or its root. `roots` applies root span filters.
+ */
+function traceIndexPage<Q>(opts: TraceListOpts, roots: () => CH.Condition<Q>) {
+	const root = opts.root ?? "stored"
+	const sortBy = opts.sortBy ?? "timestamp"
+	const sortDir = opts.sortDir ?? "desc"
+	const offset = opts.offset ?? 0
+	const dependsOnCounts = root !== "any" || opts.minSpanCount != null || opts.maxSpanCount != null
+	const page = from(Datasources.traceIndex)
+		.select(($) => ({
+			traceId: $.TraceId,
+			ts: CH.min_($.MinTimestamp),
+			spans: CH.sum($.SpanCount),
+		}))
+		.where(($) => [
+			$.OrgId.eq(orgIdParam),
+			...traceIndexBucketBounds($.Bucket, paddedTraceWindow),
+			root === "stored" && hasRootFilters(opts) ? roots() : undefined,
+		])
+		.groupBy("traceId")
+		.having(($) => {
+			const ts = CH.min_($.MinTimestamp)
+			const spans = CH.sum($.SpanCount)
+			return [
+				ts.gte(utcSecondsParam("startTime")),
+				ts.lte(utcSecondsParam("endTime")),
+				dependsOnCounts || sortBy === "spanCount" ? CH.min_($.AllSpansCounted).eq(1) : undefined,
+				root === "stored" ? CH.max_($.HasRoot).eq(1) : undefined,
+				root === "missing" ? CH.max_($.HasRoot).eq(0) : undefined,
+				opts.minSpanCount != null ? spans.gte(opts.minSpanCount) : undefined,
+				opts.maxSpanCount != null ? spans.lte(opts.maxSpanCount) : undefined,
+				...(root === "stored" ? [] : indexServiceConditions($, opts)),
+			]
+		})
+	const ordered = (
+		sortBy === "spanCount"
+			? page.orderBy(["spans", sortDir], ["ts", "desc"], ["traceId", "desc"])
+			: page.orderBy(["ts", sortDir], ["traceId", "desc"])
+	).limit(opts.limit ?? 25)
+	return offset > 0 ? ordered.offset(offset) : ordered
 }
 
 export interface TraceServicesByTraceIdsOpts {
@@ -2032,14 +2259,6 @@ export interface TraceSpanStatsByTraceIdsOpts {
 	readonly traceIds: readonly string[]
 }
 
-export interface TraceSpanStatsByTraceIdsOutput {
-	readonly traceId: string
-	/** Every span in the trace, as `traceListQuery` counts them. */
-	readonly spanCount: number
-	/** True root first when present, then the remaining services sorted. */
-	readonly services: readonly string[]
-}
-
 /**
  * Span count and services for one already-paged set of traces, for lists whose
  * page query reads the roots-only `trace_list_mv` and so cannot count spans.
@@ -2068,4 +2287,108 @@ export function traceSpanStatsByTraceIdsQuery(opts: TraceSpanStatsByTraceIdsOpts
 		.groupBy("traceId")
 		.limit(opts.traceIds.length)
 		.format("JSON")
+}
+
+export interface TraceRootFacetOpts extends Pick<
+	TracesBaseWhereOpts,
+	"serviceName" | "serviceNames" | "excludedServiceNames" | "matchModes"
+> {}
+
+/**
+ * Traces of the window by root state: `stored`, `missing`, or `unknown` when one of the trace's
+ * index rows predates the measures. A trace is counted where its first stored span starts.
+ */
+export function traceRootFacetQuery(opts: TraceRootFacetOpts) {
+	const perTrace = from(Datasources.traceIndex)
+		.select(($) => ({
+			traceId: $.TraceId,
+			root: CH.multiIf(
+				[
+					[CH.min_($.AllSpansCounted).eq(0), CH.lit("unknown")],
+					[CH.max_($.HasRoot).eq(1), CH.lit("stored")],
+				],
+				CH.lit("missing"),
+			),
+		}))
+		.where(($) => [$.OrgId.eq(orgIdParam), ...traceIndexBucketBounds($.Bucket, paddedTraceWindow)])
+		.groupBy("traceId")
+		.having(($) => [
+			CH.min_($.MinTimestamp).gte(utcSecondsParam("startTime")),
+			CH.min_($.MinTimestamp).lte(utcSecondsParam("endTime")),
+			...indexServiceConditions($, opts),
+		])
+	return T.fromQuery(perTrace, "trace_roots")
+		.select(($) => ({ name: $.root, count: CH.count() }))
+		.groupBy("name")
+		.orderBy(["count", "desc"], ["name", "asc"])
+		.format("JSON")
+}
+
+export interface TraceIndexMeasuresOpts {
+	readonly traceIds: readonly string[]
+}
+
+/**
+ * Span count and root state of an already-paged set of traces, from `trace_index` alone: a
+ * key seek per trace, no span read. `counted` is 0 when one of the trace's index rows predates
+ * the measures, and `spanCount` and `hasRoot` then say nothing (see `traceIndexPage`).
+ */
+export function traceIndexMeasuresQuery(opts: TraceIndexMeasuresOpts) {
+	return from(Datasources.traceIndex)
+		.select(($) => ({
+			traceId: $.TraceId,
+			spanCount: CH.sum($.SpanCount),
+			hasRoot: CH.max_($.HasRoot),
+			counted: CH.min_($.AllSpansCounted),
+		}))
+		.where(($) => [
+			$.OrgId.eq(orgIdParam),
+			$.TraceId.in_(...opts.traceIds),
+			...traceIndexBucketBounds($.Bucket, paddedTraceWindow),
+		])
+		.groupBy("traceId")
+		.limit(opts.traceIds.length)
+		.format("JSON")
+}
+
+export interface SpanLinkedFromOpts {
+	/** The trace the links point at. */
+	readonly traceId: string
+	/** Only links that point at this span of it. */
+	readonly spanId?: string | undefined
+	readonly limit?: number | undefined
+}
+
+/**
+ * The spans whose links point at a trace (optionally one span of it), newest first. Reads
+ * `span_links`, sorted `(OrgId, LinkedTraceId, LinkedSpanId, Timestamp)`, so it seeks instead
+ * of scanning link arrays. `startTime`/`endTime` bound the linking span's start, not the
+ * linked trace's. One row per linking span, however many of its links point here: `linkedSpanId`
+ * is the lowest span id they name, empty when one names the trace and no span of it.
+ */
+export function spanLinkedFromQuery(opts: SpanLinkedFromOpts) {
+	return (
+		from(Datasources.spanLinks)
+			.select(($) => ({
+				traceId: $.TraceId,
+				spanId: $.SpanId,
+				serviceName: CH.any_($.ServiceName),
+				spanName: CH.any_($.SpanName),
+				spanKind: CH.any_($.SpanKind),
+				timestamp: CH.min_($.Timestamp),
+				linkedSpanId: CH.min_($.LinkedSpanId),
+			}))
+			.where(($) => [
+				$.OrgId.eq(orgIdParam),
+				$.LinkedTraceId.eq(opts.traceId),
+				CH.when(opts.spanId, (spanId: string) => $.LinkedSpanId.eq(spanId)),
+				$.Timestamp.gte(T.param.dateTime("startTime")),
+				$.Timestamp.lte(T.param.dateTime("endTime")),
+			])
+			// Grouped before the limit: a span with two links here is one row of the page, not two.
+			.groupBy("traceId", "spanId")
+			.orderBy(["timestamp", "desc"], ["traceId", "asc"], ["spanId", "asc"])
+			.limit(opts.limit ?? 50)
+			.format("JSON")
+	)
 }

@@ -1,6 +1,6 @@
 import { Array as Arr, Effect, Order, pipe, Option } from "effect"
-import type { AttributeKeysRow, AttributeValuesRow } from "../ch/pipe-rows"
-import { WarehouseExecutor } from "./WarehouseExecutor"
+import * as CH from "../ch"
+import { WarehouseExecutor, type WarehouseExecutorApi } from "./WarehouseExecutor"
 import type { ExploreAttributesInput, AttributeKeyResult, AttributeValueResult } from "./types"
 
 const byCountDesc = Order.mapInput(Order.flip(Order.Number), (r: AttributeKeyResult) => r.count)
@@ -17,7 +17,7 @@ const metricScopeParams = Effect.fnUntraced(function* (input: ExploreAttributesI
 	let metricType = input.metricType
 	if (metricType === undefined) {
 		const executor = yield* WarehouseExecutor
-		const catalog = yield* executor.query<{ metricName: string; metricType: string }>(
+		const catalog = yield* executor.query(
 			"list_metrics",
 			{
 				start_time: input.timeRange.startTime,
@@ -38,10 +38,57 @@ const metricScopeParams = Effect.fnUntraced(function* (input: ExploreAttributesI
 	return metricType === undefined ? undefined : { metric_name: input.metricName, metric_type: metricType }
 })
 
+/**
+ * The signal whose own resource scope answers: a log's, or a metric's when neither a metric nor a
+ * service is named. The rollup holds no service, so a metrics read that names one keeps its pipe,
+ * which filters on it; a named metric reads its raw table. Trace resources keep their pipe too.
+ */
+const signalResourceScope = (input: ExploreAttributesInput): "logs" | "metrics" | undefined => {
+	if (input.scope !== "resource") return undefined
+	if (input.source === "logs") return "logs"
+	if (input.source !== "metrics") return undefined
+	return input.metricName === undefined && input.service === undefined ? "metrics" : undefined
+}
+
+/** The window as compile params for the hourly attribute rollups, which hold no service. */
+const rollupParams = (executor: WarehouseExecutorApi, input: ExploreAttributesInput) => ({
+	orgId: executor.orgId,
+	startTime: input.timeRange.startTime,
+	endTime: input.timeRange.endTime,
+})
+
 export const exploreAttributeKeys = Effect.fn("Observability.exploreAttributeKeys")(function* (
 	input: ExploreAttributesInput,
 ) {
 	const executor = yield* WarehouseExecutor
+
+	const resourceOf = signalResourceScope(input)
+	if (resourceOf !== undefined) {
+		yield* Effect.annotateCurrentSpan({
+			"query.source": resourceOf,
+			"maple.query.attribute_scope": "resource",
+		})
+		const rows = yield* executor.compiledQuery(
+			CH.compile(
+				CH.resourceAttributeKeysQuery({ signal: resourceOf, limit: input.limit ?? 50 }),
+				rollupParams(executor, input),
+			),
+			{ profile: "discovery" },
+		)
+		return Arr.map(rows, (d): AttributeKeyResult => ({ key: d.attributeKey, count: d.usageCount }))
+	}
+
+	if (input.source === "logs") {
+		yield* Effect.annotateCurrentSpan({ "query.source": "logs", "maple.query.attribute_scope": "log" })
+		const rows = yield* executor.compiledQuery(
+			CH.compile(
+				CH.attributeKeysQuery({ scope: "log", limit: input.limit ?? 50 }),
+				rollupParams(executor, input),
+			),
+			{ profile: "discovery" },
+		)
+		return Arr.map(rows, (d): AttributeKeyResult => ({ key: d.attributeKey, count: d.usageCount }))
+	}
 
 	const pipeName =
 		input.source === "traces"
@@ -64,7 +111,7 @@ export const exploreAttributeKeys = Effect.fn("Observability.exploreAttributeKey
 		// SHAs and services, each capped by the pipe rather than by `limit`. The
 		// facet type prefixes the key (as the MCP tool spells it) so a bare
 		// "development" cannot pass for a service.
-		const result = yield* executor.query<{ name: string; count: number; facetType: string }>(
+		const result = yield* executor.query(
 			pipeName,
 			{
 				start_time: input.timeRange.startTime,
@@ -86,7 +133,7 @@ export const exploreAttributeKeys = Effect.fn("Observability.exploreAttributeKey
 
 	const metricScope = yield* metricScopeParams(input)
 	if (metricScope === undefined) return []
-	const result = yield* executor.query<AttributeKeysRow>(
+	const result = yield* executor.query(
 		pipeName,
 		{
 			start_time: input.timeRange.startTime,
@@ -109,6 +156,26 @@ export const exploreAttributeValues = Effect.fn("Observability.exploreAttributeV
 ) {
 	const executor = yield* WarehouseExecutor
 
+	const resourceOf = signalResourceScope(input)
+	if (resourceOf !== undefined || input.source === "logs") {
+		const values = { attributeKey: input.key, limit: input.limit ?? 50 }
+		yield* Effect.annotateCurrentSpan({
+			"query.source": input.source,
+			"maple.query.attribute_scope": resourceOf === undefined ? "log" : "resource",
+			"maple.query.attribute_key": input.key,
+		})
+		const rows = yield* executor.compiledQuery(
+			CH.compile(
+				resourceOf === undefined
+					? CH.logAttributeValuesQuery(values)
+					: CH.resourceAttributeValuesQuery({ ...values, signal: resourceOf }),
+				rollupParams(executor, input),
+			),
+			{ profile: "discovery" },
+		)
+		return Arr.map(rows, (d): AttributeValueResult => ({ value: d.attributeValue, count: d.usageCount }))
+	}
+
 	const pipeName =
 		input.source === "metrics"
 			? ("metric_attribute_values" as const)
@@ -126,7 +193,7 @@ export const exploreAttributeValues = Effect.fn("Observability.exploreAttributeV
 
 	const metricScope = yield* metricScopeParams(input)
 	if (metricScope === undefined) return []
-	const result = yield* executor.query<AttributeValuesRow>(
+	const result = yield* executor.query(
 		pipeName,
 		{
 			attribute_key: input.key,

@@ -10,16 +10,34 @@ import {
 	scopeAllows,
 } from "@maple/domain/http/v2"
 import type { V2ApiKey, V2ApiKeyMutationResponse, V2ApiKeyWithSecret } from "@maple/domain/http/v2"
-import { Clock, Effect, Option, Array as Arr, String as Str } from "effect"
+import { Number as Num, Clock, Effect, Option, Array as Arr, String as Str } from "effect"
 import { recordHttpAudit } from "@maple/backend/services/audit/AuditLogService"
 import { ApiKeysService } from "@maple/backend/services/org/ApiKeysService"
 import { AuthService } from "@maple/backend/services/auth/AuthService"
 import { CurrentAuditActor } from "@maple/backend/services/auth/audit-actor"
 import * as Policy from "@maple/domain/policy"
 import { pinAuthority } from "@maple/backend/services/auth/pinned-authority"
+import { toCamelKeys } from "./wire-keys"
 
 const beyondCallerScopes = () =>
 	V2InsufficientPermissions.make("A scoped API key cannot manage a key with broader access than its own")
+
+const API_KEY_READ_PERMISSIONS: ReadonlyArray<Policy.Permission> = [
+	"telemetry:read",
+	"api_keys:manage",
+	"api_keys:create_restricted",
+	"api_keys:create_mcp",
+]
+
+/** Viewing the org's API keys requires reading telemetry or holding an API key permission. */
+const requireApiKeyRead = (permissions: Policy.Grants) =>
+	Arr.some(API_KEY_READ_PERMISSIONS, (permission) => Policy.can(permissions, permission))
+		? Effect.void
+		: Effect.fail(
+				V2InsufficientPermissions.make(
+					"You need Read telemetry or an API key permission to view API keys.",
+				),
+			)
 
 /**
  * Whether a caller holding `caller` scopes may hand out or take over a key with
@@ -33,7 +51,9 @@ const withinCallerScopes = (
 	if (granted == null || granted.length === 0) return false
 	return Arr.every(granted, (scope) => {
 		if (scope === "*") return caller.includes("*")
-		const [family, access] = Str.split(":")(scope)
+		const parts = Str.split(":")(scope)
+		if (parts.length !== 2) return false
+		const [family, access] = parts
 		return (
 			family !== undefined &&
 			(access === "read" || access === "write") &&
@@ -107,6 +127,10 @@ export const HttpV2ApiKeysLive = HttpApiBuilder.group(MapleApiV2, "apiKeys", (ha
 			const caller = yield* apiKeysService
 				.get(tenant.orgId, actor.apiKeyId)
 				.pipe(Effect.catchTag("@maple/http/errors/ApiKeyNotFoundError", revoked))
+			const now = yield* Clock.currentTimeMillis
+			if (caller.revoked || (caller.expiresAt !== null && caller.expiresAt <= now)) {
+				return yield* revoked()
+			}
 			const pinned = yield* apiKeysService
 				.pinnedGrants(tenant.orgId, actor.apiKeyId)
 				.pipe(Effect.catchTag("@maple/http/errors/ApiKeyNotFoundError", revoked))
@@ -117,6 +141,7 @@ export const HttpV2ApiKeysLive = HttpApiBuilder.group(MapleApiV2, "apiKeys", (ha
 			.handle("list", ({ query }) =>
 				Effect.gen(function* () {
 					const tenant = yield* CurrentTenant.Context
+					yield* requireApiKeyRead(tenant.permissions)
 					const response = yield* apiKeysService.list(tenant.orgId)
 					const page = yield* paginateArray(Arr.map(response.keys, toV2ApiKey), query)
 					return { object: "list" as const, ...page }
@@ -125,7 +150,8 @@ export const HttpV2ApiKeysLive = HttpApiBuilder.group(MapleApiV2, "apiKeys", (ha
 			.handle("retrieve", ({ params }) =>
 				Effect.gen(function* () {
 					const tenant = yield* CurrentTenant.Context
-					const key = yield* apiKeysService.get(tenant.orgId, params.id)
+					yield* requireApiKeyRead(tenant.permissions)
+					const key = yield* apiKeysService.getManageable(tenant.orgId, params.id)
 					return toV2ApiKey(key)
 				}),
 			)
@@ -169,7 +195,7 @@ export const HttpV2ApiKeysLive = HttpApiBuilder.group(MapleApiV2, "apiKeys", (ha
 						const now = yield* Clock.currentTimeMillis
 						if (
 							payload.expires_in_seconds === undefined ||
-							now + payload.expires_in_seconds * 1000 > ceiling
+							Num.sum(now, Num.multiply(payload.expires_in_seconds, 1000)) > ceiling
 						) {
 							return yield* V2InsufficientPermissions.make(
 								"A key created with an expiring API key cannot outlive it. Set expires_in_seconds within the calling key's remaining lifetime, or create the key from a signed-in session.",
@@ -185,16 +211,8 @@ export const HttpV2ApiKeysLive = HttpApiBuilder.group(MapleApiV2, "apiKeys", (ha
 							: "maple_api_key"
 					const createdByEmail = yield* auth.getUserEmail(tenant.userId)
 					const created = yield* apiKeysService.create(tenant.orgId, tenant.userId, {
-						name: payload.name,
-						...(payload.description === undefined
-							? undefined
-							: { description: payload.description }),
-						...(payload.expires_in_seconds === undefined
-							? undefined
-							: { expiresInSeconds: payload.expires_in_seconds }),
+						...toCamelKeys(payload),
 						...(ceiling !== null ? { expiresAtCeiling: ceiling } : undefined),
-						...(payload.kind === undefined ? undefined : { kind: payload.kind }),
-						...(payload.scopes === undefined ? undefined : { scopes: payload.scopes }),
 						createdByEmail,
 						...(pinnedSource !== null
 							? { metadataJson: { source: pinnedSource, ...pinAuthority(tenant) } }

@@ -2,26 +2,25 @@
 // every keepalive request this SDK sends spends from one budget. The browser
 // caps a document's in-flight keepalive bodies at 64 KiB combined; an exporter
 // keeping an account of its own could push a session row past that.
-import { OTLP_UNLOAD_TAIL_BYTES, otlpKeepaliveRoom, postToIngest } from "@maple/browser-session"
+import {
+	currentConsentGrant,
+	OTLP_UNLOAD_TAIL_BYTES,
+	otlpKeepaliveRoom,
+	postToIngest,
+} from "@maple/browser-session"
+import { beginExport } from "./sdk/inflight"
 import type { Serializer } from "./sdk/otlp-json"
+import type { ExportResult } from "./sdk/span"
 
 // Timeout and retryable statuses of OpenTelemetry's OTLP/HTTP exporter, which this replaces.
 const EXPORT_TIMEOUT_MS = 10_000
 const RETRYABLE_STATUS = [429, 502, 503, 504]
 
-interface ExportResult {
-	readonly code: number
-	readonly error?: Error
-}
-
 interface Exporter<T> {
-	export(items: T[], callback: (result: ExportResult) => void): void
+	export(items: T[], callback: (result: ExportResult) => void, leaveFree?: number): void
 	forceFlush(): Promise<void>
 	shutdown(): Promise<void>
 }
-
-/** Keepalive room the export being handed over must leave free; set for the older part of a split. */
-let reserve = 0
 
 /**
  * Send one body, retrying with a jittered backoff (1s, growing 1.5x) until the
@@ -34,11 +33,12 @@ async function send(
 	headers: Record<string, string>,
 	body: Uint8Array,
 	leaveFree: number,
+	grant: WeakSet<object> | undefined,
 ): Promise<ExportResult> {
 	const deadline = Date.now() + EXPORT_TIMEOUT_MS
 	let timeoutMs = EXPORT_TIMEOUT_MS
 	let backoff = 1_000
-	for (;;) {
+	while (grant && grant === currentConsentGrant()) {
 		const controller = new AbortController()
 		const timer = setTimeout(() => controller.abort(), timeoutMs)
 		const keepalive = body.byteLength + leaveFree <= otlpKeepaliveRoom()
@@ -61,7 +61,7 @@ async function send(
 				}),
 			)
 			.finally(() => clearTimeout(timer))
-		if (!failure) return { code: 0 }
+		if (!failure || grant !== currentConsentGrant()) return { code: 0 }
 		const wait = backoff * (0.8 + Math.random() * 0.4)
 		// A retry may run for what was left when it was scheduled.
 		timeoutMs = deadline - Date.now()
@@ -69,6 +69,8 @@ async function send(
 		backoff *= 1.5
 		await new Promise((resolve) => setTimeout(resolve, wait))
 	}
+	// Discard like a filtered batch. Reporting failure would enqueue it for offline delivery.
+	return { code: 0 }
 }
 
 /** Exports each batch as one OTLP/JSON request to `url`. */
@@ -79,21 +81,33 @@ export class OtlpExporter<T> implements Exporter<T> {
 		private readonly url: string,
 		private readonly headers: Record<string, string>,
 		private readonly serializer: Serializer<T>,
+		/** A failed part of an exit split is stashed independently of the part that landed. */
+		private readonly stash?: ((items: T[]) => void) | undefined,
 	) {}
 
-	export(items: T[], callback: (result: ExportResult) => void): void {
-		const body = this.serializer.serializeRequest(items)
-		if (!body) {
-			callback({ code: 1 })
-			return
+	export(items: T[], callback: (result: ExportResult) => void, leaveFree = 0): void {
+		const finish = beginExport(this.inflight)
+		try {
+			const grant = currentConsentGrant()
+			const body = this.serializer.serializeRequest(items)
+			if (!body) {
+				finish()
+				callback({ code: 1 })
+				return
+			}
+			const headers = { ...this.headers, "content-type": "application/json" }
+			void send(this.url, headers, body, leaveFree, grant)
+				.then((result) => {
+					if (result.code !== 0 && grant === currentConsentGrant()) this.stash?.(items)
+					callback(result)
+				})
+				// A callback that throws must not surface in the host page or fail a later shutdown.
+				.then(finish, finish)
+		} catch (error) {
+			// Synchronous serialization errors still belong to the batch processor.
+			finish()
+			throw error
 		}
-		const headers = { ...this.headers, "content-type": "application/json" }
-		const sent = send(this.url, headers, body, reserve)
-			.then(callback)
-			// A callback that throws must not surface in the host page or fail a later shutdown.
-			.catch(() => {})
-		this.inflight.add(sent)
-		void sent.finally(() => this.inflight.delete(sent))
 	}
 
 	/** Resolves once every export in flight has reported its result. */
@@ -156,16 +170,15 @@ export function newestFirstOnExit<T>(
 			let pending = parts.length
 			let failed: ExportResult | undefined
 			for (const [index, part] of parts.entries()) {
-				reserve = index > 0 ? olderReserve : 0
-				try {
-					inner.export(part, (result) => {
+				inner.export(
+					part,
+					(result) => {
 						if (result.code !== 0) failed = result
 						pending -= 1
 						if (pending === 0) callback(failed ?? result)
-					})
-				} finally {
-					reserve = 0
-				}
+					},
+					index > 0 ? olderReserve : 0,
+				)
 			}
 		},
 		forceFlush: () => inner.forceFlush(),

@@ -1,8 +1,9 @@
 ---
-title: "Kubernetes infrastructure"
-description: "Deploy Maple's Kubernetes infrastructure collector with Helm, Terraform or Alchemy to stream host, kubelet and cluster metrics, and wire the service map's Infrastructure tab to your workloads."
+title: "Kubernetes infrastructure monitoring"
+description: "Deploy Maple's Kubernetes OpenTelemetry collector via Helm, Terraform, or Alchemy for node, pod, and cluster metrics plus service map links."
 group: "Infrastructure"
 order: 2
+navLabel: "Kubernetes"
 ---
 
 The `maple-k8s-infra` Helm chart collects host, kubelet and cluster metrics from your Kubernetes cluster over OpenTelemetry and sends them to Maple. Once it runs, the **Infrastructure** pages list your nodes, pods and workloads, and each service on the service map gains a pod-count badge and an Infrastructure tab.
@@ -167,7 +168,16 @@ Enabled by default:
 - **Cluster metrics:** node conditions, pod phases, deployment availability and namespace phases.
 - **OTLP receivers:** gRPC `:4317` and HTTP `:4318` on every node, so in-cluster apps can send traces, logs and metrics to the local agent.
 
-Off by default (enable per your ingestion budget):
+Off by default. Each is one flag on the `helm upgrade --install` command. If you installed with the script, run `helm upgrade` on the same release with `--reuse-values` and the flag:
+
+| Signal                   | Flag                                                | What it adds                                                                                                                                                                                 |
+| ------------------------ | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pod logs                 | `--set presets.podLogs.enabled=true`                | Container stdout and stderr from pods outside `kube-system`, minus the collector's own. `presets.podLogs.include` and `exclude` change the set. Usually the largest source of ingest volume. |
+| Kubernetes events        | `--set presets.k8sEvents.enabled=true`              | Scheduling, image pull, OOM kill and probe failure events, as log records. Low volume. Grants the collector a read of all events.                                                            |
+| Collector self-telemetry | `--set presets.collectorSelfTelemetry.enabled=true` | The collectors' own `otelcol_*` metrics, which show dropped data and queue pressure. Low volume.                                                                                             |
+| EKS Fargate pod metrics  | `--set presets.fargateMetrics.enabled=true`         | CPU and memory for pods on Fargate, where the node agent cannot run.                                                                                                                         |
+
+The same switches in a values file:
 
 ```yaml
 presets:
@@ -175,9 +185,11 @@ presets:
         enabled: true
     k8sEvents:
         enabled: true
-    fargateMetrics: # EKS Fargate per-pod CPU/memory
+    collectorSelfTelemetry:
         enabled: true
 ```
+
+Pod logs stay off on GKE Autopilot, which forbids the host mount they need.
 
 In-cluster apps can export to the agent's Service:
 

@@ -10,7 +10,7 @@ import type {
 import { CurrentTenant, isAlertNotificationEventType } from "@maple/domain/http"
 import type { V2AlertIncident, V2AlertIncidentEscalation, V2AlertIncidentEvent } from "@maple/domain/http/v2"
 import { MapleApiV2, paginateOffsetQuery, timestampOrNull } from "@maple/domain/http/v2"
-import { Duration, Effect, Option, Array as Arr } from "effect"
+import { Number as Num, Duration, Effect, Option, Array as Arr } from "effect"
 import { AlertReadModelsService } from "@maple/backend/services/alerts/AlertReadModelsService"
 import { AlertIncidentResolver } from "@maple/backend/services/alerts/AlertIncidentResolver"
 import {
@@ -23,8 +23,10 @@ import {
 	type AlertIncidentNextStepPeople,
 } from "@maple/backend/services/alerts/AlertIncidentPagesService"
 import { OrgMembersService } from "@maple/backend/services/org/OrgMembersService"
+import { recordHttpAudit } from "@maple/backend/services/audit/AuditLogService"
 import { CurrentAuditActor, MOBILE_CLIENT_HEADER } from "@maple/backend/services/auth/audit-actor"
 import { loadIncidentEscalations } from "./incident-escalations"
+import { toSnakeKeys } from "./wire-keys"
 
 /**
  * An ack pauses the run on the scheduler's next tick; until then the wire already reads it paused,
@@ -42,10 +44,10 @@ const toV2Escalation = (
 		chain_name: doc.chainName,
 		status: isPausing ? "acknowledged" : doc.status,
 		// The scheduler leaves an exhausted run past its last step; the wire never reads past the end.
-		step: Math.min(doc.stepIndex + 1, doc.stepCount),
+		step: Num.ReducerMin.combine(Num.increment(doc.stepIndex), doc.stepCount),
 		step_count: doc.stepCount,
-		pass: Math.min(doc.passIndex + 1, doc.repeatCount + 1),
-		pass_count: doc.repeatCount + 1,
+		pass: Num.ReducerMin.combine(Num.increment(doc.passIndex), Num.increment(doc.repeatCount)),
+		pass_count: Num.increment(doc.repeatCount),
 		steps_sent: doc.stepsSent,
 		next_step_at: isPausing ? null : doc.nextStepAt,
 		...(client.isOlderIosBuild
@@ -88,51 +90,35 @@ const toV2Incident = (
 	escalation: AlertIncidentEscalationDocument | undefined,
 	nextStepPeople: AlertIncidentNextStepPeople["people"],
 	client: WireClient,
-): V2AlertIncident => ({
-	id: doc.id,
-	object: "alert_incident",
-	rule_id: doc.ruleId,
-	rule_name: doc.ruleName,
-	group_key: doc.groupKey,
-	signal_type: doc.signalType,
-	severity: doc.severity,
-	peak_severity: doc.peakSeverity,
-	status: doc.status,
-	comparator: doc.comparator,
-	threshold: doc.threshold,
-	threshold_upper: doc.thresholdUpper,
-	first_triggered_at: doc.firstTriggeredAt,
-	last_triggered_at: doc.lastTriggeredAt,
-	resolved_at: doc.resolvedAt,
-	last_observed_value: doc.lastObservedValue,
-	last_sample_count: doc.lastSampleCount,
-	dedupe_key: doc.dedupeKey,
-	// An acknowledgement never becomes the last delivered event; narrow it for the public enum.
-	last_delivered_event_type:
-		doc.lastDeliveredEventType !== null && isAlertNotificationEventType(doc.lastDeliveredEventType)
-			? doc.lastDeliveredEventType
-			: null,
-	last_notified_at: doc.lastNotifiedAt,
-	hold_reason: doc.holdReason,
-	held_since: doc.heldSince,
-	acknowledged_at: doc.acknowledgedAt,
-	first_acknowledged_at: doc.firstAcknowledgedAt,
-	acknowledged_by:
-		doc.acknowledgedAt === null
-			? null
-			: { user_id: doc.acknowledgedByUserId, name: doc.acknowledgedByName },
-	acknowledged_via: client.ackSource(doc.acknowledgedVia),
-	error_issue_id: doc.errorIssueId,
-	escalation:
-		escalation === undefined
-			? null
-			: toV2Escalation(escalation, doc.acknowledgedAt !== null, nextStepPeople, client),
-	...(doc.anomalyIncidentId === undefined ? undefined : { anomaly_incident_id: doc.anomalyIncidentId }),
-	...(doc.groupLabel === undefined ? undefined : { group_label: doc.groupLabel }),
-	...(doc.labels === undefined ? undefined : { labels: doc.labels }),
-	silence_id: doc.silenceId,
-	silenced_at: timestampOrNull(doc.silencedAt),
-})
+): V2AlertIncident => {
+	const {
+		acknowledgedByUserId,
+		acknowledgedByName,
+		lastDeliveredEventType,
+		acknowledgedVia,
+		silencedAt,
+		...rest
+	} = doc
+	return {
+		...toSnakeKeys(rest),
+		object: "alert_incident",
+		// An acknowledgement never becomes the last delivered event; narrow it for the public enum.
+		last_delivered_event_type:
+			lastDeliveredEventType !== null && isAlertNotificationEventType(lastDeliveredEventType)
+				? lastDeliveredEventType
+				: null,
+		acknowledged_by:
+			doc.acknowledgedAt === null
+				? null
+				: { user_id: acknowledgedByUserId, name: acknowledgedByName },
+		acknowledged_via: client.ackSource(acknowledgedVia),
+		escalation:
+			escalation === undefined
+				? null
+				: toV2Escalation(escalation, doc.acknowledgedAt !== null, nextStepPeople, client),
+		silenced_at: timestampOrNull(silencedAt),
+	}
+}
 
 const toV2Event = (doc: AlertIncidentEventDocument, client: WireClient): V2AlertIncidentEvent => ({
 	id: doc.id,
@@ -144,17 +130,7 @@ const toV2Event = (doc: AlertIncidentEventDocument, client: WireClient): V2Alert
 			? null
 			: { user_id: doc.actorUserId, name: doc.actorName },
 	source: client.ackSource(doc.source),
-	...(doc.page === undefined
-		? undefined
-		: {
-				page: {
-					user_id: doc.page.userId,
-					name: doc.page.name,
-					channel: doc.page.channel,
-					status: doc.page.status,
-					error_message: doc.page.errorMessage,
-				},
-			}),
+	...(doc.page === undefined ? undefined : { page: toSnakeKeys(doc.page) }),
 	...(doc.detail === undefined ? undefined : { detail: doc.detail }),
 	created_at: doc.createdAt,
 })
@@ -245,6 +221,9 @@ export const HttpV2AlertIncidentsLive = HttpApiBuilder.group(MapleApiV2, "alertI
 				Effect.gen(function* () {
 					const { orgId, actor } = yield* callerActor
 					const result = yield* acks.acknowledge(orgId, params.id, actor)
+					if (result.changed) {
+						yield* recordHttpAudit("alert_incident.acknowledged", { resourceId: params.id })
+					}
 					return yield* withEscalation(orgId, result.incident)
 				}).pipe(Effect.withSpan("HttpV2AlertIncidents.acknowledge")),
 			)
@@ -252,6 +231,9 @@ export const HttpV2AlertIncidentsLive = HttpApiBuilder.group(MapleApiV2, "alertI
 				Effect.gen(function* () {
 					const { orgId, actor } = yield* callerActor
 					const result = yield* acks.unacknowledge(orgId, params.id, actor)
+					if (result.changed) {
+						yield* recordHttpAudit("alert_incident.unacknowledged", { resourceId: params.id })
+					}
 					return yield* withEscalation(orgId, result.incident)
 				}).pipe(Effect.withSpan("HttpV2AlertIncidents.unacknowledge")),
 			)
@@ -259,6 +241,7 @@ export const HttpV2AlertIncidentsLive = HttpApiBuilder.group(MapleApiV2, "alertI
 				Effect.gen(function* () {
 					const { orgId, actor } = yield* callerActor
 					const incident = yield* resolver.resolve(orgId, params.id, actor)
+					yield* recordHttpAudit("alert_incident.resolved", { resourceId: params.id })
 					return yield* withEscalation(orgId, incident)
 				}).pipe(Effect.withSpan("HttpV2AlertIncidents.resolve")),
 			)

@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Mount } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import { Mount } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { formatNumber } from "@maple/ui/lib/format"
 import { cn } from "@maple/ui/lib/utils"
 import { Array as Arr, Option } from "effect"
@@ -27,8 +25,8 @@ import {
 	ribbon,
 	toGraph,
 } from "../../charts/paths-layout"
-import { chartFrameClass } from "../../ui/chart-frame.helpers"
-import { typographyClass } from "../../ui/typography.helpers"
+import { chartFrameClass } from "../chart-frame.helpers"
+import { typographyClass } from "../typography.helpers"
 import { ChartNoData } from "../ChartFrame"
 import { styleText } from "../style-text"
 import type { ChartViewOptions } from "./Chart"
@@ -65,7 +63,7 @@ const NodeGroup = <M>(
 				y: String(node.y),
 				width: String(NODE_W),
 				height: String(node.h),
-				rx: "2",
+				rx: "3",
 				class: nodeFillClass(node.kind),
 			}),
 			h.rect.attrs({
@@ -135,11 +133,19 @@ export const PathsChart = <M>(h: Html.H<M>, options: ChartViewOptions<M> & Paths
 							return h.svgText
 								.attrs({
 									x: String(header.x),
-									y: "10",
+									y: "11",
 									"text-anchor": header.anchor,
 									class: PATHS_COLUMN_HEADER_CLASS,
 								})
 								.children(header.label)
+						}),
+						h.line.attrs({
+							x1: "0",
+							y1: "20",
+							x2: String(width),
+							y2: "20",
+							class: "stroke-border-subtle",
+							"stroke-width": "1",
 						}),
 						Arr.map(graph.links, (link) => {
 							const kind = graph.nodes.get(link.target)?.kind ?? "event"

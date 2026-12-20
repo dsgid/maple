@@ -1,8 +1,7 @@
 import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
-import { Schema, String as Str } from "effect"
-import { AiAgentSpanSchema, AiGenAiValuesSchema } from "../gen-ai"
-import { TinybirdDateTime } from "../query-engine"
-import { BucketSeconds } from "./query-engine"
+import { Number as Num, Schema, String as Str } from "effect"
+import { AI_SESSION_SPANS_MAX_SPANS, AiAgentSpanSchema, AiGenAiValuesSchema } from "../gen-ai"
+import { BucketSeconds, TinybirdDateTime } from "../query-engine"
 import { SessionAuthorization } from "./current-tenant"
 import { HttpTaggedError } from "./error-policy"
 import { warehouseReadHttpErrors } from "./warehouse"
@@ -69,6 +68,10 @@ const aiSessionCountedFilters = {
 	models: Schema.optional(Schema.Array(Schema.String)),
 	agentNames: Schema.optional(Schema.Array(Schema.String)),
 	toolNames: Schema.optional(Schema.Array(Schema.String)),
+	/** `gen_ai.provider.name`, or the older `gen_ai.system`, of some agent span. */
+	providers: Schema.optional(Schema.Array(Schema.String)),
+	/** `gen_ai.operation.name` of some agent span (`chat`, `execute_tool`, `invoke_agent`, ...). */
+	operations: Schema.optional(Schema.Array(Schema.String)),
 	/** A session id or trace id, or the leading characters of one, matched as a
 	 *  prefix — see {@link AI_SESSION_SEARCH_MAX_CHARS}. */
 	search: Schema.optional(
@@ -206,7 +209,7 @@ export const AI_SESSION_DETAILS_MAX_SESSIONS = 100
 /** The widest extent one details read accepts — the list's whole retention,
  *  which a page ranked by cost over a sparse month can span. Past it the read
  *  is a scan of partitions no page can have come from. */
-export const AI_SESSION_DETAILS_MAX_EXTENT_MS = 31 * 24 * 60 * 60_000
+export const AI_SESSION_DETAILS_MAX_EXTENT_MS = Num.multiply(Num.multiply(Num.multiply(31, 24), 60), 60_000)
 
 /** `TinybirdDateTime` is UTC without a zone marker. */
 const tinybirdDateTimeMs = (value: string): number => Date.parse(`${Str.replace(" ", "T")(value)}Z`)
@@ -236,7 +239,10 @@ export class ListAiSessionDetailsRequest extends Schema.Class<ListAiSessionDetai
 		// inverted or retention-wide one is refused here rather than run.
 		Schema.makeFilter(
 			(request: { readonly startTime: string; readonly endTime: string }) => {
-				const extentMs = tinybirdDateTimeMs(request.endTime) - tinybirdDateTimeMs(request.startTime)
+				const extentMs = Num.subtract(
+					tinybirdDateTimeMs(request.endTime),
+					tinybirdDateTimeMs(request.startTime),
+				)
 				// The pattern admits `2026-13-45 99:99:99`, which parses to NaN and
 				// would slip past both comparisons below.
 				if (Number.isNaN(extentMs)) return "startTime and endTime must be valid datetimes"
@@ -292,6 +298,10 @@ export class ListAiSessionsFacetsResponse extends Schema.Class<ListAiSessionsFac
 	agents: Schema.Array(AiSessionFacetItem),
 	/** …per tool name, matching `toolNames`. */
 	tools: Schema.Array(AiSessionFacetItem),
+	/** …per provider, matching `providers`. Empty on a store below migration 0086. */
+	providers: Schema.Array(AiSessionFacetItem),
+	/** …per operation name, matching `operations`. Empty on a store below migration 0086. */
+	operations: Schema.Array(AiSessionFacetItem),
 }) {}
 
 export class ListAiSessionsDistributionsRequest extends Schema.Class<ListAiSessionsDistributionsRequest>(
@@ -360,12 +370,8 @@ export const TraceIdHex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/u
 /** Traces one span read may be pinned to — a turn's worth, not a session's. */
 export const AI_SESSION_SPANS_MAX_TRACE_IDS = 100
 
-/**
- * Row ceiling for one page of a session's spans. The handler asks the query for
- * one row past it, so an exactly-full page is distinguishable from one with a
- * page after it.
- */
-export const AI_SESSION_SPANS_MAX_SPANS = 2_000
+// Defined beside the span shape, so a query module can read it without the HTTP layer.
+export { AI_SESSION_SPANS_MAX_SPANS }
 
 export class GetAiSessionSpansRequest extends Schema.Class<GetAiSessionSpansRequest>(
 	"GetAiSessionSpansRequest",

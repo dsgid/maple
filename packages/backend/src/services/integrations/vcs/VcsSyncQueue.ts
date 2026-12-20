@@ -1,10 +1,12 @@
 import { VcsQueueError, VcsSyncJob } from "@maple/domain/http"
-import { Context, Effect, Layer, Schema, Array as Arr } from "effect"
+import { OrgId } from "@maple/primitives"
+import { Number as Num, Clock, Context, Effect, Layer, Option, Schema, Array as Arr } from "effect"
 import {
 	RepoScanQueueProducer,
 	VcsBackfillQueueProducer,
 	VcsSyncQueueProducer,
 } from "@maple/backend/platform/bindings"
+import { ApiClusterWake } from "@maple/backend/platform/cluster-wake"
 
 // Vendor-agnostic queue producer sending Schema-encoded `VcsSyncJob`s for every
 // provider (discriminated by `job.provider`). Webhook deltas and bulk refreshes go
@@ -50,19 +52,19 @@ export const MESSAGING_SYSTEM = "cloudflare_queues"
 // the binding). Producers that must pre-size their payloads — e.g. a provider
 // splitting a large push so each job fits — import these rather than hardcoding
 // the platform's magic numbers.
-export const QUEUE_MESSAGE_LIMIT_BYTES = 128 * 1024 // max serialized message size
+export const QUEUE_MESSAGE_LIMIT_BYTES = Num.multiply(128, 1024) // max serialized message size
 const QUEUE_MAX_DELAY_SECONDS = 86_400 // max visibility delay (24h)
 // A single `sendBatch` call accepts at most 100 messages OR 256 KB of payload,
 // whichever comes first. `sendBatch` packs jobs into chunks under BOTH bounds so
 // callers can hand it an arbitrarily long list without pre-chunking.
 export const QUEUE_BATCH_MAX_MESSAGES = 100
-export const QUEUE_BATCH_MAX_BYTES = 256 * 1024
+export const QUEUE_BATCH_MAX_BYTES = Num.multiply(256, 1024)
 
 // Coerce a requested delay into the range Cloudflare accepts: a whole number of
 // seconds in [0, 86_400]. Out-of-range/fractional values cause the binding to
 // reject the send outright.
 export const clampQueueDelaySeconds = (seconds: number): number =>
-	Math.min(Math.max(0, Math.floor(seconds)), QUEUE_MAX_DELAY_SECONDS)
+	Num.ReducerMin.combine(Num.ReducerMax.combine(0, Math.floor(seconds)), QUEUE_MAX_DELAY_SECONDS)
 
 // Serialized byte size of a message body (UTF-8) — the basis for Cloudflare's per-batch byte cap.
 const textEncoder = new TextEncoder()
@@ -79,14 +81,14 @@ const packMessages = (
 	for (const { message, size } of sized) {
 		const wouldOverflow =
 			current.length >= QUEUE_BATCH_MAX_MESSAGES ||
-			(current.length > 0 && currentBytes + size > QUEUE_BATCH_MAX_BYTES)
+			(current.length > 0 && Num.sum(currentBytes, size) > QUEUE_BATCH_MAX_BYTES)
 		if (wouldOverflow) {
 			chunks.push(current)
 			current = []
 			currentBytes = 0
 		}
 		current.push(message)
-		currentBytes += size
+		currentBytes = Num.sum(currentBytes, size)
 	}
 	if (current.length > 0) chunks.push(current)
 	return chunks
@@ -114,8 +116,39 @@ export class VcsSyncQueue extends Context.Service<VcsSyncQueue, VcsSyncQueueApi>
 				[VCS_BACKFILL_QUEUE]: yield* VcsBackfillQueueProducer,
 				[REPO_SCAN_QUEUE]: yield* RepoScanQueueProducer,
 			}
+			const apiCluster = yield* Effect.serviceOption(ApiClusterWake)
 			const toQueueError = (error: { readonly message: string }) =>
 				new VcsQueueError({ message: error.message })
+
+			const dispatchBackfillToCluster = (job: VcsSyncJob, delaySeconds?: number) =>
+				Effect.gen(function* () {
+					if (Option.isNone(apiCluster)) return false
+					const now = yield* Clock.currentTimeMillis
+					const dueAt =
+						delaySeconds === undefined
+							? now
+							: Num.sum(now, Num.multiply(clampQueueDelaySeconds(delaySeconds), 1000))
+					const externalRepoId = "externalRepoId" in job ? job.externalRepoId : "installation"
+					const branch = "branch" in job && typeof job.branch === "string" ? job.branch : undefined
+					const orgId =
+						"orgId" in job ? Schema.decodeUnknownOption(OrgId)(job.orgId) : Option.none<OrgId>()
+					return yield* apiCluster.value.trigger({
+						_tag: "VcsBackfill",
+						provider: job.provider,
+						...Option.match(orgId, {
+							onNone: () => undefined,
+							onSome: (value) => ({ orgId: value }),
+						}),
+						externalInstallationId: job.externalInstallationId,
+						externalRepoId,
+						...Option.match(Option.fromUndefinedOr(branch), {
+							onNone: () => undefined,
+							onSome: (value) => ({ branch: value }),
+						}),
+						dueAt,
+						jobJson: encodeJson(encodeJob(job)),
+					})
+				})
 
 			const send = Effect.fn("VcsSyncQueue.send", {
 				kind: "producer",
@@ -127,6 +160,10 @@ export class VcsSyncQueue extends Context.Service<VcsSyncQueue, VcsSyncQueueApi>
 					"vcs.job.kind": job.kind,
 					"vcs.provider": job.provider,
 				})
+				if (destination === VCS_BACKFILL_QUEUE) {
+					const routed = yield* dispatchBackfillToCluster(job, options?.delaySeconds)
+					if (routed) return
+				}
 				const body = encodeJob(job)
 				const delay =
 					options?.delaySeconds === undefined
@@ -177,8 +214,30 @@ export class VcsSyncQueue extends Context.Service<VcsSyncQueue, VcsSyncQueueApi>
 						[VCS_BACKFILL_QUEUE, backfill],
 						[REPO_SCAN_QUEUE, repoScans],
 					] as const,
-					([destination, group]) =>
-						group.length === 0 ? Effect.void : sendBatchTo(destination, group),
+					([destination, group]) => {
+						if (group.length === 0) return Effect.void
+						if (destination === VCS_BACKFILL_QUEUE && Option.isSome(apiCluster)) {
+							return Effect.forEach(
+								group,
+								(job) =>
+									dispatchBackfillToCluster(job).pipe(
+										Effect.map((routed) => ({ job, routed })),
+									),
+								{ concurrency: 4 },
+							).pipe(
+								Effect.flatMap((results) => {
+									const failed = Arr.map(
+										Arr.filter(results, ({ routed }) => !routed),
+										({ job }) => job,
+									)
+									return Arr.isReadonlyArrayEmpty(failed)
+										? Effect.void
+										: sendBatchTo(VCS_BACKFILL_QUEUE, failed)
+								}),
+							)
+						}
+						return sendBatchTo(destination, group)
+					},
 					{ discard: true },
 				)
 			}

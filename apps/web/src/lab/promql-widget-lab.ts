@@ -1,10 +1,9 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import * as Policy from "@maple/domain/policy"
 import { DashboardDocument, RawSqlDisplayType } from "@maple/domain/http"
-import { parseWarehouseDateTime, promqlRowsForDisplay } from "@maple/query-engine"
-import { Component } from "@effect/ui"
+import { parseWarehouseDateTime, promqlRowsForDisplay } from "@maple/query-client"
+import { Component } from "effect/ui"
 import {
+	Number as Num,
 	Array as Arr,
 	Effect,
 	Layer,
@@ -15,31 +14,32 @@ import {
 	Stream,
 	String as Str,
 } from "effect"
-import { appRequestsLayer } from "../native/app-requests"
-import { seededFrom } from "../native/pages/dashboards/widget/data"
-import { ENTRY_MODEL, type WidgetEditorModel } from "../native/pages/dashboards/widget/def"
+import { appRequestsLayer } from "../app-requests"
+import { seededFrom } from "../pages/dashboards/widget/data"
+import { ENTRY_MODEL, type WidgetEditorModel } from "../pages/dashboards/widget/def"
 import {
 	FetchPromqlDiscovery,
 	GenerateEditorId,
 	GenerateListQueryId,
 	SaveDashboardWidget,
 	WidgetEditorMessage,
-} from "../native/pages/dashboards/widget/messages"
-import { type PromqlState, promqlContextOf } from "../native/pages/dashboards/widget/promql"
-import { promqlParseError } from "../native/pages/dashboards/widget/promql-complete"
-import { discoveryKey, discoveryRequestsFor } from "../native/pages/dashboards/widget/promql-suggest"
-import { seededWidgetEditorPage } from "../native/pages/dashboards/widget/WidgetEditorPage"
-import { LoadChartRuntime, ReadThemeColors } from "../native/queries/chart-env"
+} from "../pages/dashboards/widget/messages"
+import { type PromqlState, promqlContextOf } from "../pages/dashboards/widget/promql"
+import { promqlParseError } from "../pages/dashboards/widget/promql-complete"
+import { discoveryKey, discoveryRequestsFor } from "../pages/dashboards/widget/promql-suggest"
+import { seededWidgetEditorPage } from "../pages/dashboards/widget/WidgetEditorPage"
+import { LoadChartRuntime, ReadThemeColors } from "../queries/chart-env"
 import {
 	LiveWidgetBoard,
 	ReadWidgetMetricKeys,
+	ReadWidgetMetricUnits,
 	ReadWidgetPreview,
 	ReadWidgetSuggestions,
 	ReadWidgetVariableOptions,
-} from "../native/queries/dashboard-widget"
-import { ListMetricOptions, ReadAutocompleteLookups } from "../native/queries/rule-editor"
-import { ReadSessionGrants } from "../native/queries/session-grants"
-import { ReadWhereKeyValues } from "../native/queries/where-values"
+} from "../queries/dashboard-widget"
+import { ListMetricOptions, ReadAutocompleteLookups } from "../queries/rule-editor"
+import { ReadSessionGrants } from "../queries/session-grants"
+import { ReadWhereKeyValues } from "../queries/where-values"
 import { promqlLabDiscovery, promqlLabResult } from "./promql-widget-fixture"
 
 // The widget editor (Effect UI) over a PromQL line chart. Its preview and the autocomplete's reads are
@@ -89,7 +89,7 @@ const PreviewParams = Schema.Struct({
 /** A query whose parentheses do not balance reads as the parser's refusal. */
 const isBalanced = (query: string): boolean =>
 	Arr.reduce(Str.split(query, ""), 0, (depth, char) =>
-		depth < 0 ? depth : char === "(" ? depth + 1 : char === ")" ? depth - 1 : depth,
+		depth < 0 ? depth : char === "(" ? Num.increment(depth) : char === ")" ? Num.decrement(depth) : depth,
 	) === 0
 
 const REFUSED = {
@@ -106,8 +106,14 @@ const previewOf = (params: unknown) =>
 			onSome: ({ legendFormat, displayType }) =>
 				Effect.succeed({
 					data: promqlRowsForDisplay(promqlLabResult(NOW), {
-						...(legendFormat === undefined ? undefined : { legendFormat }),
-						...(displayType === undefined ? undefined : { displayType }),
+						...Option.match(Option.fromUndefinedOr(legendFormat), {
+							onNone: () => undefined,
+							onSome: (legendFormat) => ({ legendFormat }),
+						}),
+						...Option.match(Option.fromUndefinedOr(displayType), {
+							onNone: () => undefined,
+							onSome: (displayType) => ({ displayType }),
+						}),
 					}),
 				}),
 		},
@@ -157,6 +163,7 @@ export const promqlLabLayer = Layer.mergeAll(
 	LoadChartRuntime.layer,
 	ReadSessionGrants.toLayer(() => Effect.succeed(Policy.allPermissions)),
 	ReadWidgetMetricKeys.toLayer(() => Effect.never),
+	ReadWidgetMetricUnits.toLayer(() => Effect.never),
 	ReadWidgetVariableOptions.toLayer(() => Effect.never),
 	ReadWidgetSuggestions.toLayer(() => Effect.never),
 	ListMetricOptions.toLayer(() => Effect.never),

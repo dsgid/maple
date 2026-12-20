@@ -4,21 +4,21 @@ import { formatNumber, formatDurationFromMs, formatPercent } from "../lib/format
 import { toMcpQueryError } from "../lib/map-warehouse-error"
 import * as P from "../lib/params"
 import { doc } from "../lib/tool-doc"
-import { Effect, Schema, Array as Arr } from "effect"
+import { Number as Num, Effect, Schema, Array as Arr } from "effect"
 import { serviceMap } from "@maple/query-engine/observability"
 import { provideWarehouseExecutorFromTenant } from "@maple/backend/services/warehouse/WarehouseQueryService"
 
 const WINDOW = P.timeWindow({ defaultHours: 6 })
 
 const errorRateOf = (edge: { readonly callCount: number; readonly errorCount: number }): number =>
-	edge.callCount > 0 ? edge.errorCount / edge.callCount : 0
+	edge.callCount > 0 ? Num.divideUnsafe(edge.errorCount, edge.callCount) : 0
 
 export function registerServiceMapTool(server: McpToolRegistrar) {
 	server.define({
 		name: "service_map",
 		title: "Service Map",
 		description:
-			"Show service-to-service dependencies with call counts, error rates, and latency per edge. Use to understand system architecture and identify problematic inter-service calls.",
+			"Show service-to-service dependencies with call counts, error rates, and latency per edge. Use to understand system architecture and identify problematic inter-service calls. Only edges between traced services: one service's databases, external HTTP hosts, RPC and messaging targets are in service_dependencies.",
 		parameters: Schema.Struct({
 			...WINDOW.fields,
 			service: P.service(
@@ -27,6 +27,7 @@ export function registerServiceMapTool(server: McpToolRegistrar) {
 			environment: P.environment(),
 		}),
 		aliases: P.SERVICE_ALIASES,
+		untrustedOutput: true,
 		hints: { readOnly: true },
 		permission: "telemetry:read",
 		phrases: ["Loading the service map", "Mapping service dependencies"],
@@ -80,7 +81,7 @@ export function registerServiceMapTool(server: McpToolRegistrar) {
 				Arr.map(output.edges, (e) => ({ service: e.targetService, errorRate: errorRateOf(e) })),
 				(e) => e.errorRate > 0.01,
 			)
-				.sort((a, b) => b.errorRate - a.errorRate)
+				.sort((a, b) => Num.subtract(b.errorRate, a.errorRate))
 				.slice(0, 2)
 			return {
 				title: "Service Map",
@@ -95,7 +96,7 @@ export function registerServiceMapTool(server: McpToolRegistrar) {
 								message: `No service dependencies found${output.service === undefined ? "" : ` involving "${output.service}"`} in this window.`,
 								hints: [
 									"Widen start_time/end_time, or drop the service and environment filters.",
-									"An edge needs the callee's server span in the caller's trace. Calls to a service that does not continue the trace (no context propagation, or it reports elsewhere) only show as client spans whose server.address or url.full names its host: look for those with run_sql on traces.",
+									"An edge needs the callee's server span in the caller's trace. Calls to a service that does not continue the trace (no context propagation, or it reports elsewhere) only show as client spans whose server.address or url.full names its host: service_dependencies lists those per calling service.",
 								],
 							},
 						}

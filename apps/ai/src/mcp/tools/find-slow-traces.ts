@@ -2,11 +2,19 @@ import type { McpToolRegistrar } from "./types"
 import { warehouseToMcpHandlers } from "../lib/map-warehouse-error"
 import { withTenantExecutor } from "../lib/query-warehouse"
 import { MCP_SEARCH_MAX_HOURS } from "../lib/time"
-import { formatDurationFromMs, toSecondTimestamp, truncate } from "../lib/format"
+import { formatDurationFromMs, formatNumber, toSecondTimestamp, truncate } from "../lib/format"
 import * as P from "../lib/params"
 import { doc } from "../lib/tool-doc"
-import { Effect, Schema, Array as Arr } from "effect"
+import { TRACE_SIZE_REACH, traceSizes } from "../lib/trace-size"
+import { Effect, Option, Schema, Array as Arr } from "effect"
 import { findSlowTraces } from "@maple/query-engine/observability"
+import {
+	spanFieldFilter,
+	spanKindParam,
+	SPAN_KINDS,
+	statusCodeParam,
+	STATUS_CODES,
+} from "../lib/trace-filters"
 
 const WINDOW = P.timeWindow({ defaultHours: 6, maxHours: MCP_SEARCH_MAX_HOURS })
 
@@ -14,12 +22,17 @@ export function registerFindSlowTracesTool(server: McpToolRegistrar) {
 	server.define({
 		name: "find_slow_traces",
 		title: "Find Slow Traces",
-		description:
-			"Find the slowest traces with percentile context (p50, p95, min, max). Use inspect_trace on slow trace_ids, with the row's Start as `timestamp`, to find bottleneck spans.",
+		description: `Find the slowest traces with percentile context (p50, p95, min, max). Every filter (service, environment, span_kind, status_code) matches the trace's root span only, and narrows the percentiles with the list. Each row has \`spanCount\` when the trace index holds a count for it: the spans it holds for the trace ${TRACE_SIZE_REACH}, not the whole trace, so a trace that reaches further out reads short. To search by span count use search_traces \`min_span_count\`. Use inspect_trace on slow trace_ids, with the row's Start as \`timestamp\`, to find bottleneck spans.`,
 		parameters: Schema.Struct({
 			...WINDOW.fields,
 			service: P.service(),
 			environment: P.environment(),
+			span_kind: spanKindParam(
+				`Only traces whose root span is of this kind: ${Arr.join(SPAN_KINDS, ", ")}`,
+			),
+			status_code: statusCodeParam(
+				`Only traces whose root span has this status code: ${Arr.join(STATUS_CODES, ", ")}`,
+			),
 			limit: P.limit({ default: 10, max: 100, noun: "traces" }),
 		}),
 		aliases: P.SERVICE_ALIASES,
@@ -30,14 +43,30 @@ export function registerFindSlowTracesTool(server: McpToolRegistrar) {
 		handler: Effect.fn("McpTool.findSlowTraces")(function* (params) {
 			const { st, et } = yield* WINDOW.resolve(params, "find_slow_traces")
 
+			// The stored spelling (`Client`, `Error`): what the root-span columns hold.
+			const spanKind =
+				params.span_kind === undefined
+					? undefined
+					: spanFieldFilter("span.kind", params.span_kind).value
+			const statusCode =
+				params.status_code === undefined
+					? undefined
+					: spanFieldFilter("status.code", params.status_code).value
 			const result = yield* withTenantExecutor(
 				findSlowTraces({
 					timeRange: { startTime: st, endTime: et },
 					...(params.service === undefined ? undefined : { service: params.service }),
 					...(params.environment === undefined ? undefined : { environment: params.environment }),
+					...(spanKind === undefined ? undefined : { spanKind }),
+					...(statusCode === undefined ? undefined : { statusCode }),
 					limit: params.limit,
 				}),
 			).pipe(Effect.catchTags(warehouseToMcpHandlers("find_slow_traces")))
+			// One key seek of the trace index for the page. Only the count: these rows are stored roots.
+			const sizes = yield* traceSizes(
+				Arr.map(result.traces, (t) => t.traceId),
+				{ startTime: st, endTime: et },
+			)
 
 			return {
 				timeRange: { start: st, end: et },
@@ -46,6 +75,10 @@ export function registerFindSlowTracesTool(server: McpToolRegistrar) {
 					traceId: t.traceId,
 					rootSpanName: t.spanName,
 					durationMs: t.durationMs,
+					...Option.match(Option.fromUndefinedOr(sizes[t.traceId]), {
+						onNone: () => undefined,
+						onSome: (size) => ({ spanCount: size.spanCount }),
+					}),
 					services: [t.serviceName],
 					hasError: t.statusCode === "Error",
 					...(t.timestamp ? { startTime: t.timestamp } : undefined),
@@ -53,6 +86,8 @@ export function registerFindSlowTracesTool(server: McpToolRegistrar) {
 				})),
 				...(params.service === undefined ? undefined : { service: params.service }),
 				...(params.environment === undefined ? undefined : { environment: params.environment }),
+				...(spanKind === undefined ? undefined : { spanKind }),
+				...(statusCode === undefined ? undefined : { statusCode }),
 			}
 		}),
 		render: (output) => {
@@ -60,6 +95,8 @@ export function registerFindSlowTracesTool(server: McpToolRegistrar) {
 				["Time range", `${output.timeRange.start} to ${output.timeRange.end}`],
 				["Service", output.service],
 				["Environment", output.environment],
+				["Root span kind", output.spanKind],
+				["Root status code", output.statusCode],
 			]
 			if (output.traces.length === 0) {
 				return {
@@ -68,7 +105,9 @@ export function registerFindSlowTracesTool(server: McpToolRegistrar) {
 					blocks: [],
 					empty: {
 						message: "No traces found in this window.",
-						hints: ["Widen start_time/end_time, or drop the service and environment filters."],
+						hints: [
+							"Widen start_time/end_time, or drop the service, environment, kind and status filters.",
+						],
 					},
 				}
 			}
@@ -88,12 +127,14 @@ export function registerFindSlowTracesTool(server: McpToolRegistrar) {
 								]),
 							]),
 					doc.table(
-						["Start", "Trace ID", "Root Span", "Duration", "Service", "Error"],
+						["Start", "Trace ID", "Root Span", "Duration", "Spans", "Service", "Error"],
 						Arr.map(output.traces, (t) => [
 							t.startTime === undefined ? "" : toSecondTimestamp(t.startTime),
 							t.traceId,
 							truncate(t.rootSpanName, 30),
 							formatDurationFromMs(t.durationMs),
+							// Blank, not 0, for a trace the index holds no count for.
+							t.spanCount === undefined ? "" : formatNumber(t.spanCount),
 							Arr.join(t.services, ", "),
 							t.hasError ? "Yes" : "",
 						]),

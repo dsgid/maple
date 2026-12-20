@@ -14,6 +14,8 @@ import {
 	ProfileSampleTypesResponse,
 	ProfileStacksResponse,
 	SpanDetailResponse,
+	SpanLinkedFromResponse,
+	SPAN_LINKED_FROM_LIMIT,
 	TraceSpanEventsResponse,
 	ErrorsByTypeResponse,
 	ErrorsSparkResponse,
@@ -56,20 +58,11 @@ import {
 	GcpInfraTimeseriesResponse,
 	ServiceCloudflareStatsResponse,
 	ServicePlanetScaleStatsResponse,
-	CloudflareInfraZonesResponse,
-	CloudflareInfraZoneTimeseriesResponse,
-	CloudflareInfraZoneDetailResponse,
-	CloudflareInfraWorkerDetailResponse,
-	CloudflareInfraZoneSecurityResponse,
-	CloudflareInfraZoneBreakdownResponse,
-	CloudflareInfraZoneDnsResponse,
-	CloudflareInfraZoneFacetsResponse,
-	CloudflareInfraPlatformResourcesResponse,
-	CloudflareInfraWorkersResponse,
 	ServiceDbQuerySummaryResponse,
 	ServiceDetailOverviewResponse,
 	ReleasesListResponse,
 	ServiceDeploysResponse,
+	DeploymentTrafficResponse,
 	UptimeChecksResponse,
 	UptimePhaseTimingsResponse,
 	type ReleaseRow,
@@ -125,6 +118,7 @@ import {
 	WebAnalyticsAiCrawlersResponse,
 	SecurityExposureResponse,
 	SecurityRuntimesResponse,
+	ServiceProcessRuntimesResponse,
 	ProductEventsFunnelResponse,
 	ProductEventsFunnelBreakdownResponse,
 	ProductEventsFunnelTimingResponse,
@@ -151,14 +145,30 @@ import { AWS_INFRA_KIND_IDS, AWS_INFRA_KINDS } from "@maple/domain/aws-infra"
 import { GCP_INFRA_SERVICE_IDS, gcpInfraMetrics } from "@maple/domain/gcp-infra"
 import { SESSION_LIVE_WINDOW_SECONDS } from "@maple/domain/query-engine"
 import { isAiContentFormat } from "@maple/domain/ai-traffic"
-import { DateTime, Duration, Effect, Option, Order, Schema, Array as Arr } from "effect"
+import {
+	Number as Num,
+	DateTime,
+	Duration,
+	Effect,
+	Layer,
+	Option,
+	Order,
+	Schema,
+	Array as Arr,
+	Record as Rec,
+} from "effect"
 import { QueryEngineService } from "@maple/backend/services/warehouse/QueryEngineService"
 import {
 	isMissingAwsMetricsHourly,
+	isMissingInfraMetricsHourly,
+	isMissingLogFidelityColumns,
+	isMissingMetricCatalogTemporalities,
 	isMissingProductEvents,
 	isMissingServiceEndpointDetails,
 	isMissingServiceIdentityColumns,
 	isMissingServiceMapDbEdgesMinutely,
+	isMissingSpanFidelityColumns,
+	isMissingSpanLinks,
 } from "@maple/backend/services/warehouse/missing-table"
 import type { QueryEngineDirectError } from "@maple/query-engine/runtime"
 import { makeRunAuditedRawSql } from "@maple/backend/services/warehouse/audited-raw-sql"
@@ -167,7 +177,7 @@ import { PromqlQueryService } from "@maple/backend/services/promql/PromqlQuerySe
 import {
 	alignServiceApiBucketSeconds,
 	CH,
-	formatWarehouseDateTime,
+	parseSpanDetailFields,
 	parseSpanEvents,
 	parseWarehouseDateTime,
 } from "@maple/query-engine"
@@ -178,7 +188,6 @@ import {
 	hostMetricSpec,
 	nodeMetricSpec,
 	podMetricSpec,
-	toCloudflareFilters,
 	validateFunnelDefinition,
 	validatePathsDefinition,
 	workloadMetricSpec,
@@ -194,10 +203,9 @@ import {
 	withServiceApiFallback,
 } from "@maple/backend/queries/dashboard-reads"
 import { makeSearchConsoleReads } from "@maple/backend/queries/search-console-reads"
-import { makeCostReads } from "@maple/backend/queries/cost-reads"
+import { CostReads } from "@maple/backend/queries/cost-reads"
 import { makeProfileReads } from "@maple/backend/queries/profile-reads"
-import { Database } from "@maple/backend/platform/DatabaseLive"
-import { makeServiceMapCloudflareReads } from "@maple/backend/queries/service-map-cloudflare-reads"
+import { ServiceMapCloudflareReads } from "@maple/backend/queries/service-map-cloudflare-reads"
 import { runQueryEngineBatch } from "@/routes/query-engine-batch"
 import { RuntimeAdvisoryCatalog } from "@maple/backend/services/security/RuntimeAdvisoryCatalog"
 import { RuntimeReleaseCatalog } from "@maple/backend/services/security/RuntimeReleaseCatalog"
@@ -205,16 +213,10 @@ import { advisoryTargetOf } from "@maple/domain/runtime-advisories"
 import { attackStagesOf } from "@maple/domain/security-telemetry"
 import { type RuntimeProduct, runtimeProductOf } from "@maple/domain/runtime-posture"
 import * as Integrations from "@maple/query-engine-integrations"
-import { CLOUDFLARE_BREAKDOWN_OTHER_KEY } from "@maple/domain/cloud-platform"
 import { decodeTraceId, decodeSpanId, decodeServiceName } from "../warehouse-ids"
 import { makeServeRows, serveData } from "./serve-rows"
 
-/**
- * Payload → query-engine filter opts. Every Cloudflare zone endpoint carries the same optional
- * filter bag, and which of them a given panel can honor depends on the metric families it reads —
- * `Integrations.cloudflareIgnoredFiltersFor` answers that, and the answer ships in the response so the UI can
- * mark a panel zone-wide instead of pretending the filter applied.
- */
+import { makeCloudflareHandlers } from "./query-engine-cloudflare"
 
 const withProductEventsFallback = makeRollupFallback(
 	isMissingProductEvents,
@@ -226,9 +228,29 @@ const withAwsMetricsHourlyFallback = makeRollupFallback(
 	"aws_metrics_hourly is absent on this cluster; reading raw AWS metric points. Apply ClickHouse schema to restore the fast path.",
 )
 
+const withInfraMetricsHourlyFallback = makeRollupFallback(
+	isMissingInfraMetricsHourly,
+	"infra_metrics_hourly is absent on this cluster; reading raw infra metric points. Apply ClickHouse schema to restore the fast path.",
+)
+
+const withMetricTemporalityFallback = makeRollupFallback(
+	isMissingMetricCatalogTemporalities,
+	"metric_catalog has no Temporalities column on this cluster; listing metrics without their temporality. Apply ClickHouse schema to restore it.",
+)
+
 const withServiceIdentityFallback = makeRollupFallback(
 	isMissingServiceIdentityColumns,
 	"service_platforms_hourly predates its service-identity columns on this cluster; the map shows platforms without identities. Apply ClickHouse schema to restore them.",
+)
+
+const withSpanFidelityFallback = makeRollupFallback(
+	isMissingSpanFidelityColumns,
+	"traces predates its flags and dropped-count columns on this cluster; the span reads them as unknown. Apply ClickHouse schema to restore them.",
+)
+
+const withLogFidelityFallback = makeRollupFallback(
+	isMissingLogFidelityColumns,
+	"logs predates its observed time, event name and dropped-count columns on this cluster; the log reads its event name from the attribute and the rest as unknown. Apply ClickHouse schema to restore them.",
 )
 
 const withDbEdgesMinutelyFallback = makeRollupFallback(
@@ -348,7 +370,21 @@ const toReleaseRow = (row: CH.ReleasesListOutput): ReleaseRow => {
 		p95LatencyMs: row.p95LatencyMs,
 		p99LatencyMs: row.p99LatencyMs,
 		apdexScore:
-			spanCount > 0 ? Math.round(((satisfied + tolerating * 0.5) / spanCount) * 10_000) / 10_000 : 0,
+			spanCount > 0
+				? Num.divideUnsafe(
+						Num.round(
+							Num.multiply(
+								Num.divideUnsafe(
+									Num.sum(satisfied, Num.multiply(tolerating, 0.5)),
+									spanCount,
+								),
+								10_000,
+							),
+							0,
+						),
+						10_000,
+					)
+				: 0,
 	}
 }
 
@@ -396,10 +432,10 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 		const { runQuery, runQueryFirst } = reads
 		const serve = makeServeRows(runQuery, runQueryFirst)
 		const searchConsole = makeSearchConsoleReads({ warehouse, queryEngine })
-		const database = yield* Database
-		const cost = makeCostReads({ warehouse, queryEngine, database })
+		const cost = yield* CostReads
 		const profiles = makeProfileReads({ warehouse, queryEngine })
-		const cloudflareMap = makeServiceMapCloudflareReads({ warehouse, queryEngine, database })
+		const cloudflare = makeCloudflareHandlers(warehouse, runQuery)
+		const cloudflareMap = yield* ServiceMapCloudflareReads
 
 		const dbEdgesWithinBudget = <A, P, E extends QueryEngineDirectError, R>(
 			rollup: (tenant: TenantContext, payload: P) => Effect.Effect<ReadonlyArray<A>, E, R>,
@@ -438,7 +474,10 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 				.handle("spanHierarchy", ({ payload }) =>
 					Effect.gen(function* () {
 						const tenant = yield* CurrentTenant.Context
-						const { rows } = yield* reads.spanHierarchy(tenant, payload)
+						const { rows, truncated, totalSpanCount } = yield* reads.spanHierarchy(
+							tenant,
+							payload,
+						)
 						const typedRows = Arr.map(rows, (row) => ({
 							...row,
 							startTime: DateTime.formatIso(row.startTime),
@@ -448,38 +487,54 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 							serviceName: decodeServiceName(row.serviceName),
 							statusCode: coerceStatusCode(row.statusCode),
 						}))
-						return new SpanHierarchyResponse({ data: typedRows })
+						return new SpanHierarchyResponse({
+							data: typedRows,
+							truncated,
+							...(totalSpanCount === undefined ? undefined : { totalSpanCount }),
+						})
 					}),
 				)
 				.handle("spanDetail", ({ payload }) =>
 					Effect.gen(function* () {
 						const tenant = yield* CurrentTenant.Context
-						const row = yield* runQueryFirst(Queries.spanDetail, tenant, payload)
-						if (!row) return new SpanDetailResponse({ data: null })
-						// Events are read separately: the detail row resolves the span's
-						// service and start second, which seek its granules.
-						const startMs = DateTime.toEpochMillis(row.startTime)
-						const events = yield* runQueryFirst(Queries.spanEvents, tenant, {
-							traceId: row.traceId,
-							spanId: row.spanId,
-							serviceName: row.serviceName,
-							spanName: row.rawSpanName,
-							startTime: formatWarehouseDateTime(startMs),
-							endTime: formatWarehouseDateTime(startMs + 1000),
-						}).pipe(
-							Effect.map((raw) => (raw ? parseSpanEvents(raw) : [])),
-							// Events are supplementary; a failed lookup must not hide the attributes.
-							Effect.tapError((error) => Effect.logWarning("span events lookup failed", error)),
-							Effect.orElseSucceed(() => []),
+						// A cluster below migration 0085 answers the same span without flags or dropped counts.
+						const row = yield* withSpanFidelityFallback(
+							(t, pl: typeof payload) => runQueryFirst(Queries.spanDetail, t, pl),
+							(t, pl: typeof payload) =>
+								runQueryFirst(Queries.spanDetailWithoutFidelity, t, pl),
+							tenant,
+							payload,
 						)
+						if (!row) return new SpanDetailResponse({ data: null })
 						return new SpanDetailResponse({
 							data: {
 								traceId: decodeTraceId(row.traceId),
 								spanId: decodeSpanId(row.spanId),
 								spanAttributes: row.spanAttributes,
 								resourceAttributes: row.resourceAttributes,
-								events,
+								// Events, links, scope and sampling ride the same row as the maps.
+								...parseSpanDetailFields(row),
 							},
+						})
+					}),
+				)
+				.handle("spanLinkedFrom", ({ payload }) =>
+					Effect.gen(function* () {
+						const tenant = yield* CurrentTenant.Context
+						// A store without `span_links` yet has no links to show, not an error.
+						const rows = yield* runQuery(Queries.spanLinkedFrom, tenant, payload).pipe(
+							Effect.catchIf(isMissingSpanLinks, () => Effect.succeed([])),
+						)
+						return new SpanLinkedFromResponse({
+							data: Arr.map(Arr.take(rows, SPAN_LINKED_FROM_LIMIT), (row) => ({
+								traceId: row.traceId,
+								spanId: row.spanId,
+								serviceName: row.serviceName,
+								spanName: row.spanName,
+								spanKind: row.spanKind,
+								startTime: DateTime.formatIso(row.timestamp),
+							})),
+							truncated: rows.length > SPAN_LINKED_FROM_LIMIT,
 						})
 					}),
 				)
@@ -1049,305 +1104,16 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 					"gcpCloudSqlStatementSpans",
 					serve.rows(Queries.gcpCloudSqlStatementSpans, GcpCloudSqlStatementSpansResponse),
 				)
-				.handle("cloudflareInfraZones", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						// Counters (metrics_sum) + percentiles (metrics_gauge) run
-						// concurrently, then merge by ServiceName — same shape as
-						// serviceCloudflareStats above.
-						const filters = toCloudflareFilters(payload)
-						yield* warehouse.warmRoute(tenant)
-						const [counterRows, latencyRows] = yield* Effect.all(
-							[
-								runQuery(Queries.cloudflareInfraZoneCounters, tenant, payload),
-								runQuery(Queries.cloudflareInfraZoneLatency, tenant, payload),
-							],
-							{ concurrency: 2 },
-						)
-						const latencyByService = new Map(
-							Arr.map(latencyRows, (row) => [row.serviceName, row]),
-						)
-						const data = Arr.map(counterRows, (row) => {
-							const latency = latencyByService.get(row.serviceName)
-							return {
-								serviceName: row.serviceName,
-								requests: row.requests,
-								errors5xx: row.errors5xx,
-								errors4xx: row.errors4xx,
-								requests2xx: row.requests2xx,
-								requests3xx: row.requests3xx,
-								cacheHits: row.cacheHits,
-								cacheableRequests: row.cacheableRequests,
-								bytes: row.bytes,
-								visits: row.visits,
-								ttfbP50Ms: latency?.ttfbP50Ms ?? 0,
-								ttfbP95Ms: latency?.ttfbP95Ms ?? 0,
-								ttfbP99Ms: latency?.ttfbP99Ms ?? 0,
-								originP50Ms: latency?.originP50Ms ?? 0,
-								originP95Ms: latency?.originP95Ms ?? 0,
-								originP99Ms: latency?.originP99Ms ?? 0,
-							}
-						})
-						return new CloudflareInfraZonesResponse({
-							data,
-							// The latency columns are zone-wide by construction, so a dimension filter
-							// narrows the counters but never the percentiles beside them.
-							ignoredFilters: Integrations.cloudflareIgnoredFiltersFor(filters, [
-								Integrations.CF_METRIC.requests,
-								Integrations.CF_METRIC.bytes,
-								Integrations.CF_METRIC.visits,
-							]),
-						})
-					}),
-				)
-				.handle("cloudflareInfraZoneTimeseries", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						const filters = toCloudflareFilters(payload)
-						const rows = yield* runQuery(Queries.cloudflareInfraZoneTimeseries, tenant, payload)
-						return new CloudflareInfraZoneTimeseriesResponse({
-							data: Arr.map(rows, (row) => ({ ...row })),
-							ignoredFilters: Integrations.cloudflareIgnoredFiltersFor(filters, [
-								Integrations.CF_METRIC.requests,
-							]),
-						})
-					}),
-				)
-				.handle("cloudflareInfraZoneDetail", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						const filters = toCloudflareFilters(payload)
-						yield* warehouse.warmRoute(tenant)
-						const [statusRows, cacheRows, latencyRows] = yield* Effect.all(
-							[
-								runQuery(Queries.cloudflareInfraZoneDetailStatus, tenant, payload),
-								runQuery(Queries.cloudflareInfraZoneDetailCache, tenant, payload),
-								runQuery(Queries.cloudflareInfraZoneDetailLatency, tenant, payload),
-							],
-							{ concurrency: 3 },
-						)
-						return new CloudflareInfraZoneDetailResponse({
-							statusBuckets: Arr.map(statusRows, (row) => ({ ...row })),
-							cacheBuckets: Arr.map(cacheRows, (row) => ({ ...row })),
-							latencyBuckets: Arr.map(latencyRows, (row) => ({ ...row })),
-							ignoredFilters: Integrations.cloudflareIgnoredFiltersFor(filters, [
-								Integrations.CF_METRIC.requests,
-							]),
-							latencyIgnoredFilters: Integrations.cloudflareIgnoredFiltersFor(filters, [
-								Integrations.CF_METRIC.edgeTtfb,
-								Integrations.CF_METRIC.originDuration,
-							]),
-						})
-					}),
-				)
-				.handle("cloudflareInfraWorkerDetail", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						yield* warehouse.warmRoute(tenant)
-						const [outcomeRows, latencyRows, durableObjectRows] = yield* Effect.all(
-							[
-								runQuery(Queries.cloudflareInfraWorkerDetailOutcomes, tenant, payload),
-								runQuery(Queries.cloudflareInfraWorkerDetailLatency, tenant, payload),
-								runQuery(Queries.cloudflareInfraWorkerDetailDurableObjects, tenant, payload),
-							],
-							{ concurrency: 3 },
-						)
-						return new CloudflareInfraWorkerDetailResponse({
-							outcomeBuckets: Arr.map(outcomeRows, (row) => ({ ...row })),
-							latencyBuckets: Arr.map(latencyRows, (row) => ({ ...row })),
-							durableObjectBuckets: Arr.map(durableObjectRows, (row) => ({ ...row })),
-						})
-					}),
-				)
-				.handle("cloudflareInfraZoneSecurity", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						const filters = toCloudflareFilters(payload)
-						yield* warehouse.warmRoute(tenant)
-						const [bucketRows, topRows] = yield* Effect.all(
-							[
-								runQuery(Queries.cloudflareInfraZoneFirewallTimeseries, tenant, payload),
-								runQuery(Queries.cloudflareInfraZoneFirewallTop, tenant, payload),
-							],
-							{ concurrency: 2 },
-						)
-						return new CloudflareInfraZoneSecurityResponse({
-							buckets: Arr.map(bucketRows, (row) => ({ ...row })),
-							top: Arr.map(topRows, (row) => ({ ...row })),
-							ignoredFilters: Integrations.cloudflareIgnoredFiltersFor(filters, [
-								Integrations.CF_METRIC.firewallEvents,
-							]),
-						})
-					}),
-				)
-				.handle("cloudflareInfraZoneDns", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						const filters = toCloudflareFilters(payload)
-						yield* warehouse.warmRoute(tenant)
-						const [bucketRows, nameRows] = yield* Effect.all(
-							[
-								runQuery(Queries.cloudflareInfraZoneDnsTimeseries, tenant, payload),
-								runQuery(Queries.cloudflareInfraZoneDnsBreakdown, tenant, payload),
-							],
-							{ concurrency: 2 },
-						)
-						return new CloudflareInfraZoneDnsResponse({
-							buckets: Arr.map(bucketRows, (row) => ({ ...row })),
-							names: Arr.map(nameRows, (row) => ({ ...row })),
-							ignoredFilters: Integrations.cloudflareIgnoredFiltersFor(filters, [
-								Integrations.CF_METRIC.dnsQueries,
-							]),
-						})
-					}),
-				)
-				.handle("cloudflareInfraZoneBreakdown", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						const filters = toCloudflareFilters(payload)
-						yield* warehouse.warmRoute(tenant)
-						const [totalRows, coverageRows, zoneRows] = yield* Effect.all(
-							[
-								runQuery(Queries.cloudflareInfraZoneBreakdownTotals, tenant, payload),
-								runQuery(Queries.cloudflareInfraZoneBreakdownCoverage, tenant, payload),
-								runQuery(Queries.cloudflareInfraZoneBreakdownZoneTotal, tenant, payload),
-							],
-							{ concurrency: 3 },
-						)
-						const topKeys = Arr.map(
-							Arr.filter(totalRows, (row) => row.key !== CLOUDFLARE_BREAKDOWN_OTHER_KEY).slice(
-								0,
-								Integrations.CLOUDFLARE_BREAKDOWN_SERIES_LIMIT,
-							),
-							(row) => row.key,
-						)
-						const bucketRows: ReadonlyArray<Integrations.CloudflareZoneBreakdownTimeseriesOutput> =
-							topKeys.length === 0
-								? []
-								: yield* runQuery(Queries.cloudflareInfraZoneBreakdownTimeseries, tenant, {
-										...payload,
-										topKeys,
-									})
-						const coverage = coverageRows[0]
-						const zoneRequests = Option.match(
-							Arr.findFirst(zoneRows, (row) => row.serviceName === payload.serviceName),
-							{ onNone: () => 0, onSome: (row) => row.requests ?? 0 },
-						)
-						// Breakdown metrics are a per-window top-N fold of what Cloudflare returned, so
-						// they can only ever undercount the zone. Clamp rather than surface a negative.
-						const unattributed = Math.max(0, zoneRequests - (coverage?.attributedRequests ?? 0))
-						return new CloudflareInfraZoneBreakdownResponse({
-							totals: Arr.map(totalRows, (row) => ({ ...row })),
-							buckets: Arr.map(bucketRows, (row) => ({ ...row })),
-							unattributed,
-							coverageStart:
-								coverage?.coverageStart != null && coverage.coverageStart !== ""
-									? coverage.coverageStart
-									: null,
-							ignoredFilters: Integrations.cloudflareIgnoredFiltersFor(
-								filters,
-								Integrations.cloudflareBreakdownMetrics(payload.dimension),
-							),
-						})
-					}),
-				)
-				.handle("cloudflareInfraZoneFacets", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						const rows = yield* runQuery(Queries.cloudflareInfraZoneFacets, tenant, payload)
-						const buckets = {
-							hosts: [] as Array<{ name: string; count: number }>,
-							cacheStatuses: [] as Array<{ name: string; count: number }>,
-							statusClasses: [] as Array<{ name: string; count: number }>,
-							paths: [] as Array<{ name: string; count: number }>,
-							countries: [] as Array<{ name: string; count: number }>,
-							methods: [] as Array<{ name: string; count: number }>,
-							protocols: [] as Array<{ name: string; count: number }>,
-							deviceTypes: [] as Array<{ name: string; count: number }>,
-						}
-						for (const row of rows) {
-							// `count` is decoded by the union's derived row schema; `|| 0` only
-							// covers a NaN sum.
-							const entry = { name: row.name, count: row.count }
-							switch (row.facetType) {
-								case "host":
-									buckets.hosts.push(entry)
-									break
-								case "cacheStatus":
-									buckets.cacheStatuses.push(entry)
-									break
-								case "statusClass":
-									buckets.statusClasses.push(entry)
-									break
-								case "path":
-									buckets.paths.push(entry)
-									break
-								case "country":
-									buckets.countries.push(entry)
-									break
-								case "method":
-									buckets.methods.push(entry)
-									break
-								case "protocol":
-									buckets.protocols.push(entry)
-									break
-								case "deviceType":
-									buckets.deviceTypes.push(entry)
-									break
-							}
-						}
-						return new CloudflareInfraZoneFacetsResponse({ data: buckets })
-					}),
-				)
-				.handle("cloudflareInfraPlatformResources", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						yield* warehouse.warmRoute(tenant)
-						const [queueRows, doRows] = yield* Effect.all(
-							[
-								runQuery(Queries.cloudflareInfraQueueGauges, tenant, payload),
-								runQuery(Queries.cloudflareInfraDurableObjects, tenant, payload),
-							],
-							{ concurrency: 2 },
-						)
-						return new CloudflareInfraPlatformResourcesResponse({
-							queues: Arr.map(queueRows, (row) => ({ ...row })),
-							durableObjects: Arr.map(doRows, (row) => ({ ...row })),
-						})
-					}),
-				)
-				.handle("cloudflareInfraWorkers", ({ payload }) =>
-					Effect.gen(function* () {
-						const tenant = yield* CurrentTenant.Context
-						yield* warehouse.warmRoute(tenant)
-						const [counterRows, latencyRows] = yield* Effect.all(
-							[
-								runQuery(Queries.cloudflareInfraWorkerCounters, tenant, payload),
-								runQuery(Queries.cloudflareInfraWorkerLatency, tenant, payload),
-							],
-							{ concurrency: 2 },
-						)
-						// Keyed by account too: same-named scripts in two accounts are different Workers.
-						const workerKey = (row: { serviceName: string; accountId: string }) =>
-							`${row.accountId}|${row.serviceName}`
-						const latencyByWorker = new Map(Arr.map(latencyRows, (row) => [workerKey(row), row]))
-						const data = Arr.map(counterRows, (row) => {
-							const latency = latencyByWorker.get(workerKey(row))
-							return {
-								serviceName: row.serviceName,
-								accountId: row.accountId,
-								requests: row.requests,
-								errors: row.errors,
-								subrequests: row.subrequests,
-								cpuP50Ms: latency?.cpuP50Ms ?? 0,
-								cpuP99Ms: latency?.cpuP99Ms ?? 0,
-								durationP50Ms: latency?.durationP50Ms ?? 0,
-								durationP99Ms: latency?.durationP99Ms ?? 0,
-							}
-						})
-						return new CloudflareInfraWorkersResponse({ data })
-					}),
-				)
+				.handle("cloudflareInfraZones", cloudflare.cloudflareInfraZones)
+				.handle("cloudflareInfraZoneTimeseries", cloudflare.cloudflareInfraZoneTimeseries)
+				.handle("cloudflareInfraZoneDetail", cloudflare.cloudflareInfraZoneDetail)
+				.handle("cloudflareInfraWorkerDetail", cloudflare.cloudflareInfraWorkerDetail)
+				.handle("cloudflareInfraZoneSecurity", cloudflare.cloudflareInfraZoneSecurity)
+				.handle("cloudflareInfraZoneDns", cloudflare.cloudflareInfraZoneDns)
+				.handle("cloudflareInfraZoneBreakdown", cloudflare.cloudflareInfraZoneBreakdown)
+				.handle("cloudflareInfraZoneFacets", cloudflare.cloudflareInfraZoneFacets)
+				.handle("cloudflareInfraPlatformResources", cloudflare.cloudflareInfraPlatformResources)
+				.handle("cloudflareInfraWorkers", cloudflare.cloudflareInfraWorkers)
 				.handle("serviceDetailOverview", ({ payload }) =>
 					Effect.gen(function* () {
 						const tenant = yield* CurrentTenant.Context
@@ -1383,6 +1149,22 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 								(env) => env !== "",
 							),
 						})
+					}),
+				)
+				.handle("deploymentTraffic", ({ payload }) =>
+					Effect.gen(function* () {
+						const tenant = yield* CurrentTenant.Context
+						const length = Num.subtract(
+							parseWarehouseDateTime(payload.endTime),
+							parseWarehouseDateTime(payload.startTime),
+						)
+						if (!(length > 0 && length <= Num.multiply(15, 60_000)))
+							return yield* new QueryEngineValidationError({
+								message: "Deployment traffic needs a positive window of at most 15 minutes.",
+								details: [],
+							})
+						const rows = yield* runQuery(Queries.deploymentTraffic, tenant, payload)
+						return new DeploymentTrafficResponse({ rows })
 					}),
 				)
 				.handle("serviceDeploys", ({ payload }) =>
@@ -1643,7 +1425,20 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 						})
 					}),
 				)
+				.handle("serviceProcessRuntimes", ({ payload }) =>
+					Effect.gen(function* () {
+						const tenant = yield* CurrentTenant.Context
+						const rows = yield* runQuery(Queries.serviceProcessRuntimes, tenant, payload)
+						return new ServiceProcessRuntimesResponse({ data: rows })
+					}),
+				)
 				.handle("profileSampleTypes", serveData(profiles.sampleTypes, ProfileSampleTypesResponse))
+				.handle("profileDimensions", ({ payload }) =>
+					Effect.gen(function* () {
+						const tenant = yield* CurrentTenant.Context
+						return yield* profiles.dimensions(tenant, payload)
+					}),
+				)
 				.handle("profileStacks", ({ payload }) =>
 					Effect.gen(function* () {
 						const tenant = yield* CurrentTenant.Context
@@ -1823,8 +1618,24 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 					}),
 				)
 				.handle("listLogs", serve.rows(Queries.listLogs, ListLogsResponse))
-				.handle("getLog", serve.rows(Queries.getLog, GetLogResponse))
-				.handle("listMetrics", serve.rows(Queries.listMetrics, ListMetricsResponse))
+				.handle(
+					"getLog",
+					serve.fallbackRows(
+						withLogFidelityFallback,
+						Queries.getLog,
+						Queries.getLogWithoutFidelity,
+						GetLogResponse,
+					),
+				)
+				.handle(
+					"listMetrics",
+					serve.fallbackRows(
+						withMetricTemporalityFallback,
+						Queries.listMetricsWithTemporality,
+						Queries.listMetrics,
+						ListMetricsResponse,
+					),
+				)
 				.handle("metricsSummary", serve.rows(Queries.metricsSummary, MetricsSummaryResponse))
 				.handle(
 					"metricDistribution",
@@ -1844,10 +1655,23 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 						})
 					}),
 				)
-				.handle("listHosts", serve.rows(Queries.listHosts, ListHostsResponse))
+				.handle(
+					"listHosts",
+					serve.fallbackRows(
+						withInfraMetricsHourlyFallback,
+						Queries.listHosts,
+						Queries.listHostsRaw,
+						ListHostsResponse,
+					),
+				)
 				.handle(
 					"hostDetailSummary",
-					serve.first(Queries.hostDetailSummary, HostDetailSummaryResponse),
+					serve.fallbackFirst(
+						withInfraMetricsHourlyFallback,
+						Queries.hostDetailSummary,
+						Queries.hostDetailSummaryRaw,
+						HostDetailSummaryResponse,
+					),
 				)
 				.handle("hostInfraTimeseries", ({ payload }) =>
 					Effect.gen(function* () {
@@ -1868,7 +1692,15 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 							})
 						}
 
-						const rows = yield* runQuery(Queries.hostInfraGaugeTimeseries, tenant, payload)
+						const [rows, totals] = yield* Effect.all(
+							[
+								runQuery(Queries.hostInfraGaugeTimeseries, tenant, payload),
+								spec.family === "filesystem"
+									? runQuery(Queries.hostInfraFilesystemTotals, tenant, payload)
+									: Effect.succeed([]),
+							],
+							{ concurrency: 2 },
+						)
 						return new HostInfraTimeseriesResponse({
 							data: Arr.map(rows, (row) => ({
 								bucket: DateTime.formatIso(row.bucket),
@@ -1877,6 +1709,17 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 							})),
 							groupByAttributeKey: spec.groupByAttributeKey,
 							unit: spec.unit,
+							...(spec.family === "filesystem"
+								? {
+										totals: Rec.fromEntries(
+											Arr.flatMap(totals, (row) =>
+												row.totalBytes > 0
+													? [[row.mountpoint, row.totalBytes] as const]
+													: [],
+											),
+										),
+									}
+								: undefined),
 						})
 					}),
 				)
@@ -1886,8 +1729,18 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 						yield* warehouse.warmRoute(tenant)
 						const [rows, countRow] = yield* Effect.all(
 							[
-								runQuery(Queries.listPods, tenant, payload),
-								runQueryFirst(Queries.listPodsCount, tenant, payload),
+								withInfraMetricsHourlyFallback(
+									(t, p: typeof payload) => runQuery(Queries.listPods, t, p),
+									(t, p: typeof payload) => runQuery(Queries.listPodsRaw, t, p),
+									tenant,
+									payload,
+								),
+								withInfraMetricsHourlyFallback(
+									(t, p: typeof payload) => runQueryFirst(Queries.listPodsCount, t, p),
+									(t, p: typeof payload) => runQueryFirst(Queries.listPodsCountRaw, t, p),
+									tenant,
+									payload,
+								),
 							],
 							{ concurrency: 2 },
 						)
@@ -1915,6 +1768,9 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 								cpuLimitPctPeak: row.cpuLimitPctPeak,
 								memoryLimitPctPeak: row.memoryLimitPctPeak,
 								saturation: row.saturation,
+								memoryBytesPeak: row.memoryBytesPeak,
+								memoryLimitBytes: row.memoryLimitBytes,
+								cpuLimitCores: row.cpuLimitCores,
 							})),
 							// The denominator has to match the predicate the list ran, or a scoped
 							// view reads "Top 17 of 541". The scope counts are already computed
@@ -1930,7 +1786,10 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 											: payload.lifecycle === "ended"
 												? countRow?.endedPods
 												: payload.lifecycle === "all"
-													? (countRow?.livePods ?? 0) + (countRow?.endedPods ?? 0)
+													? Num.sum(
+															countRow?.livePods ?? 0,
+															countRow?.endedPods ?? 0,
+														)
 													: countRow?.livePods,
 								// A failed count must not render as "0 of 0" under a list with rows.
 								rows.length,
@@ -1941,7 +1800,12 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 				.handle("podsSummary", ({ payload }) =>
 					Effect.gen(function* () {
 						const tenant = yield* CurrentTenant.Context
-						const row = yield* runQueryFirst(Queries.podsSummary, tenant, payload)
+						const row = yield* withInfraMetricsHourlyFallback(
+							(t, p: typeof payload) => runQueryFirst(Queries.podsSummary, t, p),
+							(t, p: typeof payload) => runQueryFirst(Queries.podsSummaryRaw, t, p),
+							tenant,
+							payload,
+						)
 						return new PodsSummaryResponse({
 							livePods: row?.livePods ?? 0,
 							endedPods: row?.endedPods ?? 0,
@@ -1951,7 +1815,15 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 						})
 					}),
 				)
-				.handle("podDetailSummary", serve.first(Queries.podDetailSummary, PodDetailSummaryResponse))
+				.handle(
+					"podDetailSummary",
+					serve.fallbackFirst(
+						withInfraMetricsHourlyFallback,
+						Queries.podDetailSummary,
+						Queries.podDetailSummaryRaw,
+						PodDetailSummaryResponse,
+					),
+				)
 				.handle("podRestarts", serve.rows(Queries.podRestarts, PodRestartsResponse))
 				.handle("podInfraTimeseries", ({ payload }) =>
 					Effect.gen(function* () {
@@ -1997,6 +1869,8 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 								cpuLimitCores: row.cpuLimitCores,
 								uptimeSeconds: row.uptimeSeconds,
 								saturation: row.saturation,
+								memoryBytesPeak: row.memoryBytesPeak,
+								memoryLimitBytes: row.memoryLimitBytes,
 							})),
 							// The denominator has to match the predicate the list ran (see listPods).
 							totalCount: countOrRowCount(
@@ -2153,7 +2027,12 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 				.handle("listWorkloads", ({ payload }) =>
 					Effect.gen(function* () {
 						const tenant = yield* CurrentTenant.Context
-						const rows = yield* runQuery(Queries.listWorkloads, tenant, payload)
+						const rows = yield* withInfraMetricsHourlyFallback(
+							(t, p: typeof payload) => runQuery(Queries.listWorkloads, t, p),
+							(t, p: typeof payload) => runQuery(Queries.listWorkloadsRaw, t, p),
+							tenant,
+							payload,
+						)
 						return new ListWorkloadsResponse({
 							data: Arr.map(rows, (row) => ({
 								workloadName: row.workloadName,
@@ -2170,6 +2049,8 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 								peakCpuLimitPct: row.peakCpuLimitPct,
 								peakMemoryLimitPct: row.peakMemoryLimitPct,
 								cpuUsage: row.cpuUsage,
+								cpuLimitCores: row.cpuLimitCores,
+								memoryLimitBytes: row.memoryLimitBytes,
 							})),
 						})
 					}),
@@ -2177,7 +2058,12 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 				.handle("workloadDetailSummary", ({ payload }) =>
 					Effect.gen(function* () {
 						const tenant = yield* CurrentTenant.Context
-						const row = yield* runQueryFirst(Queries.workloadDetailSummary, tenant, payload)
+						const row = yield* withInfraMetricsHourlyFallback(
+							(t, p: typeof payload) => runQueryFirst(Queries.workloadDetailSummary, t, p),
+							(t, p: typeof payload) => runQueryFirst(Queries.workloadDetailSummaryRaw, t, p),
+							tenant,
+							payload,
+						)
 						return new WorkloadDetailSummaryResponse({
 							data: row
 								? {
@@ -2191,6 +2077,9 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 										avgCpuLimitPct: row.avgCpuLimitPct,
 										avgMemoryLimitPct: row.avgMemoryLimitPct,
 										avgCpuUsage: row.avgCpuUsage,
+										avgMemoryUsage: row.avgMemoryUsage,
+										cpuLimitCores: row.cpuLimitCores,
+										memoryLimitBytes: row.memoryLimitBytes,
 									}
 								: null,
 						})
@@ -2836,4 +2725,4 @@ export const HttpQueryEngineLive = HttpApiBuilder.group(MapleInternalApi, "query
 				)
 		)
 	}),
-)
+).pipe(Layer.provide(Layer.mergeAll(CostReads.layer, ServiceMapCloudflareReads.layer)))

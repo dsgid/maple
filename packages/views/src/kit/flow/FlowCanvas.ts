@@ -1,10 +1,9 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import "../../service-map/xyflow/react-flow.css"
-import { Mount, type View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import { Mount, type View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { nonZeroOr } from "@maple/ui/lib/number"
-import { Array as Arr, Effect, Option, Queue, Stream } from "effect"
+import { getBezierPath, Position } from "@xyflow/system"
+import { Number as Num, Array as Arr, Effect, Option, Queue, Stream } from "effect"
 import {
 	ANIMATION_ATTRIBUTE,
 	attachFlowCanvas,
@@ -19,7 +18,12 @@ import {
 	VIEWPORT_ATTRIBUTE,
 	viewportAttribute,
 } from "../../service-map/xyflow/attach"
-import { Message as CanvasMessage, type Model as CanvasModel } from "../../service-map/xyflow/canvas"
+import {
+	type ConnectionLine,
+	Message as CanvasMessage,
+	type Model as CanvasModel,
+} from "../../service-map/xyflow/canvas"
+import { FLOW_ID } from "../../service-map/xyflow/connect"
 import type { PlacedNode, XY } from "../../service-map/xyflow/geometry"
 import { measuredBounds, viewportTransform } from "../../service-map/xyflow/viewport"
 import { Pressable } from "../Pressable"
@@ -40,18 +44,29 @@ const EDGE_DESCRIPTION =
  * On `.react-flow__renderer`: d3-zoom gestures, the pane size and node measurement, reported as
  * canvas Messages. Limit changes reach it through the renderer's `data-flow-limits`.
  */
+const canvasReports = (renderer: HTMLElement, limits: FlowLimits, connect: boolean) =>
+	Stream.callback<FlowCanvasReport>((queue) =>
+		Effect.acquireRelease(
+			Effect.sync(() =>
+				attachFlowCanvas(renderer, limits, (message) => Queue.offerUnsafe(queue, message), {
+					connect,
+				}),
+			),
+			(release) => Effect.sync(release),
+		).pipe(Effect.flatMap(() => Effect.never)),
+	)
+
 export const AttachFlowCanvas = Mount.makeStream(
 	"AttachFlowCanvas",
 	{ args: FlowLimits },
-	(renderer: HTMLElement, limits) =>
-		Stream.callback<FlowCanvasReport>((queue) =>
-			Effect.acquireRelease(
-				Effect.sync(() =>
-					attachFlowCanvas(renderer, limits, (message) => Queue.offerUnsafe(queue, message)),
-				),
-				(release) => Effect.sync(release),
-			).pipe(Effect.flatMap(() => Effect.never)),
-		),
+	(renderer: HTMLElement, limits) => canvasReports(renderer, limits, false),
+)
+
+/** The same for an editable graph: a drag from a connectable output handle reports a connection. */
+export const AttachConnectableFlowCanvas = Mount.makeStream(
+	"AttachConnectableFlowCanvas",
+	{ args: FlowLimits },
+	(renderer: HTMLElement, limits) => canvasReports(renderer, limits, true),
 )
 
 export type FlowNodeOptions<M> = Readonly<{
@@ -68,8 +83,8 @@ export type FlowNodeOptions<M> = Readonly<{
 }>
 
 /**
- * `NodeWrapper`: positioned, hidden until measured, focusable `group`. Foldkit stopped the click's
- * propagation; Effect UI handlers cannot, and no canvas here listens for pane clicks.
+ * `NodeWrapper`: positioned, hidden until measured, focusable `group`. Effect UI hands a click to the
+ * innermost handler only, so a card's click never also reaches the pane's.
  */
 export const FlowNode = <M>(h: Html.H<M>, node: FlowNodeOptions<M>) => {
 	const focusable = node.focusable !== false
@@ -92,26 +107,70 @@ export const FlowNode = <M>(h: Html.H<M>, node: FlowNodeOptions<M>) => {
 	return node.onClick === undefined ? element : element.on("click", node.onClick)
 }
 
-/** `<Handle isConnectable={false}>`; `className` is the node's own handle classes. */
+export type FlowHandleOptions = Readonly<{
+	/** `<Handle id>`: one of several handles on the node (an output port). */
+	handleId?: string | undefined
+	/** `isConnectable`: a source handle starts a connection on drag, a target handle accepts one. */
+	isConnectable?: boolean | undefined
+	/** Placement along the side, e.g. `{ left: "25%" }` for one of several bottom handles. */
+	style?: Readonly<Record<string, string>> | undefined
+	ariaLabel?: string | undefined
+}>
+
+/**
+ * An input accepts a connection dropped on it but starts none, so it takes no pointer events
+ * (`connectionindicator` turns them on): a press there selects the card.
+ */
+const connectableClasses = (type: "source" | "target", isConnectable: boolean): string =>
+	!isConnectable ? "" : type === "source" ? " connectable connectionindicator" : " connectable"
+
+/** `<Handle>`; `className` is the node's own handle classes. Not connectable unless asked. */
 export const FlowHandle = <M>(
 	h: Html.H<M>,
 	nodeId: string,
 	type: "source" | "target",
 	side: "top" | "right" | "bottom" | "left",
 	className: string,
+	options: FlowHandleOptions = {},
 ) =>
 	h.div.attrs({
-		class: `react-flow__handle react-flow__handle-${side} nodrag nopan ${className} ${type} connectablestart connectableend`,
+		class: `react-flow__handle react-flow__handle-${side} nodrag nopan ${className} ${type} connectablestart connectableend${connectableClasses(type, options.isConnectable === true)}`,
 		"data-handlepos": side,
-		"data-id": `1-${nodeId}-null-${type}`,
+		"data-id": `${FLOW_ID}-${nodeId}-${options.handleId ?? "null"}-${type}`,
 		"data-nodeid": nodeId,
+		"data-handleid": options.handleId,
+		style: Option.getOrUndefined(Option.map(Option.fromUndefinedOr(options.style), styleText)),
+		"aria-label": options.ariaLabel,
 	})
+
+/** `<ConnectionLine>`: the curve a handle drag draws from its handle to the pointer. */
+const FlowConnectionLine = <M>(h: Html.H<M>, connection: ConnectionLine) => {
+	const [path] = getBezierPath({
+		sourceX: connection.from.x,
+		sourceY: connection.from.y,
+		sourcePosition: Position.Bottom,
+		targetX: connection.to.x,
+		targetY: connection.to.y,
+		targetPosition: Position.Top,
+	})
+	return h.svg.attrs({ class: "react-flow__connectionline react-flow__container" }).children(
+		h.g.attrs({ class: "react-flow__connection" }).children(
+			h.path.attrs({
+				class: "react-flow__connection-path",
+				d: path,
+				"stroke-dasharray": "5 4",
+				style: styleText({ stroke: "var(--primary)", "stroke-width": "1.5" }),
+			}),
+		),
+	)
+}
 
 export type FlowEdgeOptions = Readonly<{
 	id: string
 	type: string
 	source: string
 	target: string
+	ariaLabel?: string | undefined
 	className?: string | undefined
 	/** `false` drops `tabindex`; the edge is then an `img`. */
 	focusable?: boolean | undefined
@@ -135,7 +194,7 @@ export const FlowEdge = <M, const C extends View.Children<M>>(
 					"data-testid": `rf__edge-${edge.id}`,
 					tabindex: focusable ? "0" : undefined,
 					role: focusable ? "group" : "img",
-					"aria-label": `Edge from ${edge.source} to ${edge.target}`,
+					"aria-label": edge.ariaLabel ?? `Edge from ${edge.source} to ${edge.target}`,
 					"aria-roledescription": "edge",
 					"aria-describedby": focusable ? "react-flow__edge-desc-1" : undefined,
 				})
@@ -162,6 +221,8 @@ export type FlowCanvasOptions<M, E, N, P, L = readonly []> = Readonly<{
 	onPaneClick?: M | undefined
 	ariaLabel?: string | undefined
 	gestures?: FlowGestures | undefined
+	/** Output handles start connections on drag (`ConnectedNodes`); off, the graph only reads. */
+	isConnectable?: boolean | undefined
 }>
 
 /** `<ReactFlow>`: wrapper, zoom pane, pane, viewport and the a11y descriptions. */
@@ -203,7 +264,12 @@ export const FlowCanvas = <
 					[MEASURE_EPOCH_ATTRIBUTE]: String(canvas.model.measureEpoch),
 					[LIMITS_ATTRIBUTE]: limitsAttribute(limits),
 				})
-				.onMount(AttachFlowCanvas(limits).pipe(Mount.map(canvas.toMessage)))
+				.onMount(
+					(canvas.isConnectable === true
+						? AttachConnectableFlowCanvas(limits)
+						: AttachFlowCanvas(limits)
+					).pipe(Mount.map(canvas.toMessage)),
+				)
 				.children(
 					(canvas.onPaneClick === undefined ? pane : pane.on("click", canvas.onPaneClick)).children(
 						h.div
@@ -213,9 +279,16 @@ export const FlowCanvas = <
 							})
 							.children(
 								canvas.edges,
+								Option.getOrUndefined(
+									Option.map(canvas.model.connection, (line) =>
+										FlowConnectionLine(h, line),
+									),
+								),
 								canvas.edgeLabels === undefined
 									? h.div.class("react-flow__edgelabel-renderer")
-									: h.div.class("react-flow__edgelabel-renderer").children(canvas.edgeLabels),
+									: h.div
+											.class("react-flow__edgelabel-renderer")
+											.children(canvas.edgeLabels),
 								canvas.nodes,
 								h.div.attrs({
 									class: "react-flow__viewport-portal",
@@ -324,33 +397,50 @@ export const FlowMiniMap = <M>(
 ) => {
 	const { viewport, pane } = model
 	const view = {
-		x: -viewport.x / viewport.zoom,
-		y: -viewport.y / viewport.zoom,
-		width: pane.width / viewport.zoom,
-		height: pane.height / viewport.zoom,
+		x: Num.divideUnsafe(-viewport.x, viewport.zoom),
+		y: Num.divideUnsafe(-viewport.y, viewport.zoom),
+		width: Num.divideUnsafe(pane.width, viewport.zoom),
+		height: Num.divideUnsafe(pane.height, viewport.zoom),
 	}
 	const nodeBounds = measuredBounds(nodes)
 	const bounds =
 		nodeBounds === undefined
 			? view
 			: {
-					x: Math.min(nodeBounds.x, view.x),
-					y: Math.min(nodeBounds.y, view.y),
-					width:
-						Math.max(nodeBounds.x + nodeBounds.width, view.x + view.width) -
-						Math.min(nodeBounds.x, view.x),
-					height:
-						Math.max(nodeBounds.y + nodeBounds.height, view.y + view.height) -
-						Math.min(nodeBounds.y, view.y),
+					x: Num.ReducerMin.combine(nodeBounds.x, view.x),
+					y: Num.ReducerMin.combine(nodeBounds.y, view.y),
+					width: Num.subtract(
+						Num.ReducerMax.combine(
+							Num.sum(nodeBounds.x, nodeBounds.width),
+							Num.sum(view.x, view.width),
+						),
+						Num.ReducerMin.combine(nodeBounds.x, view.x),
+					),
+					height: Num.subtract(
+						Num.ReducerMax.combine(
+							Num.sum(nodeBounds.y, nodeBounds.height),
+							Num.sum(view.y, view.height),
+						),
+						Num.ReducerMin.combine(nodeBounds.y, view.y),
+					),
 				}
-	const scale = Math.max(bounds.width / MINIMAP_WIDTH, bounds.height / MINIMAP_HEIGHT)
-	const viewWidth = scale * MINIMAP_WIDTH
-	const viewHeight = scale * MINIMAP_HEIGHT
-	const offset = OFFSET_SCALE * scale
-	const x = bounds.x - (viewWidth - bounds.width) / 2 - offset
-	const y = bounds.y - (viewHeight - bounds.height) / 2 - offset
-	const width = viewWidth + offset * 2
-	const height = viewHeight + offset * 2
+	const scale = Num.ReducerMax.combine(
+		Num.divideUnsafe(bounds.width, MINIMAP_WIDTH),
+		Num.divideUnsafe(bounds.height, MINIMAP_HEIGHT),
+	)
+	const viewWidth = Num.multiply(scale, MINIMAP_WIDTH)
+	const viewHeight = Num.multiply(scale, MINIMAP_HEIGHT)
+	const offset = Num.multiply(OFFSET_SCALE, scale)
+	const x = Num.subtract(
+		Num.subtract(bounds.x, Num.divideUnsafe(Num.subtract(viewWidth, bounds.width), 2)),
+		offset,
+	)
+	const y = Num.subtract(
+		Num.subtract(bounds.y, Num.divideUnsafe(Num.subtract(viewHeight, bounds.height), 2)),
+		offset,
+	)
+	const width = Num.sum(viewWidth, Num.multiply(offset, 2))
+	const height = Num.sum(viewHeight, Num.multiply(offset, 2))
 	return h.div
 		.attrs({
 			class: `react-flow__panel react-flow__minimap ${options.className} bottom right`,
@@ -388,7 +478,7 @@ export const FlowMiniMap = <M>(
 					),
 					h.path.attrs({
 						class: "react-flow__minimap-mask",
-						d: `M${x - offset},${y - offset}h${width + offset * 2}v${height + offset * 2}h${-width - offset * 2}z
+						d: `M${Num.subtract(x, offset)},${Num.subtract(y, offset)}h${Num.sum(width, Num.multiply(offset, 2))}v${Num.sum(height, Num.multiply(offset, 2))}h${Num.subtract(-width, Num.multiply(offset, 2))}z
         M${view.x},${view.y}h${view.width}v${view.height}h${-view.width}z`,
 						"fill-rule": "evenodd",
 						"pointer-events": "none",
@@ -400,9 +490,9 @@ export const FlowMiniMap = <M>(
 /** `<Background variant="dots" gap size>`: a dot pattern that tracks the camera. */
 export const DotBackground = <M>(h: Html.H<M>, model: CanvasModel, gap: number, size: number) => {
 	const { x, y, zoom } = model.viewport
-	const scaledGap = nonZeroOr(gap * zoom, 1)
-	const scaledSize = size * zoom
-	const offset = scaledGap / 2
+	const scaledGap = nonZeroOr(Num.multiply(gap, zoom), 1)
+	const scaledSize = Num.multiply(size, zoom)
+	const offset = Num.divideUnsafe(scaledGap, 2)
 	return h.svg
 		.attrs({
 			class: "react-flow__background",
@@ -413,8 +503,8 @@ export const DotBackground = <M>(h: Html.H<M>, model: CanvasModel, gap: number, 
 			h.pattern
 				.attrs({
 					id: "pattern-1",
-					x: String(x % scaledGap),
-					y: String(y % scaledGap),
+					x: String(Num.remainder(x, scaledGap)),
+					y: String(Num.remainder(y, scaledGap)),
 					width: String(scaledGap),
 					height: String(scaledGap),
 					patternUnits: "userSpaceOnUse",
@@ -422,9 +512,9 @@ export const DotBackground = <M>(h: Html.H<M>, model: CanvasModel, gap: number, 
 				})
 				.children(
 					h.circle.attrs({
-						cx: String(scaledSize / 2),
-						cy: String(scaledSize / 2),
-						r: String(scaledSize / 2),
+						cx: String(Num.divideUnsafe(scaledSize, 2)),
+						cy: String(Num.divideUnsafe(scaledSize, 2)),
+						r: String(Num.divideUnsafe(scaledSize, 2)),
 						class: "react-flow__background-pattern dots",
 					}),
 				),

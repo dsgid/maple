@@ -1,6 +1,4 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import {
 	cardActionStyles,
@@ -10,7 +8,7 @@ import {
 	cardPanelStyles,
 	cardStyles,
 	cardTitleStyles,
-} from "../ui/card.styles"
+} from "./card.styles"
 
 // `Card` (Effect UI): a bordered surface with header, title, description, panel, footer and
 // action slots, as `../ui/card`. Each part returns its builder for children.

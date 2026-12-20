@@ -8,8 +8,11 @@ import { OutputTimeRange } from "./shared"
 export const DeploymentVersionRow = Schema.Struct({
 	service: Schema.String,
 	environment: Schema.String,
-	/** `vcs.ref.head.revision` as the SDK reported it. */
+	/** The reported revision, or an empty string for service.version-only deployments. */
 	commitSha: Schema.String,
+	serviceVersion: Schema.optionalKey(Schema.String),
+	/** The observation is useful for listing, but cannot establish a rollout boundary. */
+	comparisonIssue: Schema.optionalKey(Schema.Literals(["mixed_identifiers", "trace_retention"])),
 	firstSeen: Schema.String,
 	/** Start of the last bucket this version served traffic in. */
 	lastSeen: Schema.String,
@@ -29,6 +32,28 @@ export const ServiceDeploymentsOutput = Schema.Struct({
 	lastSeenPrecision: Schema.Literals(["minute", "hour"]),
 	truncated: Schema.Boolean,
 	versions: Schema.Array(DeploymentVersionRow),
+	recordedUnavailable: Schema.optionalKey(Schema.Boolean),
+	recordedTruncated: Schema.optionalKey(Schema.Boolean),
+	recordedReadFailures: Schema.optionalKey(Schema.Number),
+	recorded: Schema.optionalKey(
+		Schema.Array(
+			Schema.Struct({
+				id: Schema.String,
+				stack: Schema.String,
+				stage: Schema.String,
+				environment: Schema.NullOr(Schema.String),
+				region: Schema.NullOr(Schema.String),
+				release: Schema.NullOr(Schema.String),
+				outcome: Schema.String,
+				startedAt: Schema.NullOr(Schema.String),
+				finishedAt: Schema.String,
+				services: Schema.Array(Schema.String),
+				overrides: Schema.Array(Schema.String),
+				unsettled: Schema.Array(Schema.String),
+				changes: Schema.Array(Schema.String),
+			}),
+		),
+	),
 })
 
 export const RouteUsageRow = Schema.Struct({

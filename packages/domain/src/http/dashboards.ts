@@ -321,21 +321,13 @@ export class DashboardTemplateMetadata extends Schema.Class<DashboardTemplateMet
 	 * never gated. An empty-string prefix means "any metric".
 	 */
 	requiredMetricPrefixes: Schema.Array(Schema.String),
+	/**
+	 * Prefixes of which one is enough: a metric family instrumentation renamed counts under any
+	 * of its names. Empty array = no such gate.
+	 */
+	anyOfMetricPrefixes: Schema.Array(Schema.String),
 	parameters: Schema.Array(DashboardTemplateParameter),
 	preview: Schema.Array(DashboardTemplatePreviewWidget),
-}) {}
-
-export class DashboardTemplatesListResponse extends Schema.Class<DashboardTemplatesListResponse>(
-	"DashboardTemplatesListResponse",
-)({
-	templates: Schema.Array(DashboardTemplateMetadata),
-}) {}
-
-export class DashboardTemplateInstantiateRequest extends Schema.Class<DashboardTemplateInstantiateRequest>(
-	"DashboardTemplateInstantiateRequest",
-)({
-	parameters: Schema.optionalKey(Schema.Record(DashboardTemplateParameterKey, Schema.String)),
-	name: Schema.optionalKey(Schema.String),
 }) {}
 
 export class DashboardTemplateNotFoundError extends HttpTaggedError<DashboardTemplateNotFoundError>()(

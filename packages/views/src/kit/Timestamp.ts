@@ -1,16 +1,16 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import * as DateTime from "effect/DateTime"
+import * as Option from "effect/Option"
+import type { Html } from "effect/ui/html"
 import { EMPTY_VALUE } from "@maple/ui/lib/format"
 import { toEpochMs } from "@maple/ui/lib/time-format"
 import { cn } from "@maple/ui/lib/utils"
-import { type TimestampBaseOptions, timestampText } from "../ui/timestamp.helpers"
+import { type TimestampBaseOptions, timestampText } from "./timestamp.helpers"
 import { timestampTrigger, type TriggerAttributes } from "./TooltipTrigger"
 
 // `Timestamp` (Effect UI): one instant as the page shows it, with the timezone card on hover, as
 // `../ui/timestamp` draws it. `trigger` is a page tooltip's attributes, which replace the card.
 
-export type { TimestampFormat } from "../ui/timestamp.helpers"
+export type { TimestampFormat } from "./timestamp.helpers"
 
 /** The shared options, with `trigger` as an attributes record. */
 export type TimestampOptions = TimestampBaseOptions & Readonly<{ trigger?: TriggerAttributes | undefined }>
@@ -19,7 +19,10 @@ export type TimestampOptions = TimestampBaseOptions & Readonly<{ trigger?: Trigg
 export const Timestamp = <M>(h: Html.H<M>, options: TimestampOptions) => {
 	const epochMs = toEpochMs(options.value)
 	// Finite is not enough: a Date past ±8.64e15 ms is invalid and its ISO string throws.
-	if (!Number.isFinite(epochMs) || Number.isNaN(new Date(epochMs).getTime()))
+	if (
+		!Number.isFinite(epochMs) ||
+		Number.isNaN(Option.getOrUndefined(DateTime.make(epochMs))?.epochMilliseconds ?? Number.NaN)
+	)
 		return h.span.class(cn("text-muted-foreground", options.className)).children(EMPTY_VALUE)
 	const text = options.label ?? timestampText(epochMs, options)
 	return h.time
@@ -29,7 +32,7 @@ export const Timestamp = <M>(h: Html.H<M>, options: TimestampOptions) => {
 				...timestampTrigger({ epochMs, timeZone: options.timeZone, nowMs: options.nowMs }),
 			}),
 			class: cn("cursor-default tabular-nums", options.mono === true && "font-mono", options.className),
-			datetime: new Date(epochMs).toISOString(),
+			datetime: DateTime.formatIso(DateTime.makeUnsafe(epochMs)),
 			"data-slot": "tooltip-trigger",
 		})
 		.children(options.prefix === undefined ? text : `${options.prefix} ${text}`)

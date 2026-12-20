@@ -3,7 +3,17 @@
 // `SearchConsoleTokenRejectedError`, which the Google OAuth service's refresh-and-retry keys on.
 import * as Gcp from "@distilled.cloud/gcp"
 import * as SearchConsole from "@distilled.cloud/gcp/searchconsole_v1"
-import { Effect, Layer, Option, Redacted, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+import {
+	Number as Num,
+	Effect,
+	Layer,
+	Option,
+	Redacted,
+	Schema,
+	Array as Arr,
+	Record as Rec,
+	String as Str,
+} from "effect"
 import type { HttpClient } from "effect/http"
 import type * as VendorHttp from "../vendor-http"
 import { VendorFailureKind } from "../vendor-http"
@@ -166,7 +176,8 @@ const searchConsoleClient = (httpClient: HttpClient.HttpClient, accessToken: str
 			Gcp.fromAccessToken({ accessToken: Redacted.make(accessToken) }),
 			Layer.succeed(Gcp.Retry.Retry, { while: () => false }),
 			// The SDK's default host is `searchconsole.googleapis.com`; this keeps the one Maple has used.
-			Gcp.Endpoint.of(SEARCH_CONSOLE_API_ORIGIN),
+			// Provided as a parsed URL: `Endpoint.of` would add a ConfigError for a constant that parses.
+			Layer.succeed(Gcp.Endpoint.Endpoint, Option.some(new URL(SEARCH_CONSOLE_API_ORIGIN))),
 		),
 		statusByTag: STATUS_BY_TAG,
 		toError: toSearchConsoleError(unexpected),
@@ -206,7 +217,7 @@ export const querySearchAnalytics = Effect.fn("SearchConsole.querySearchAnalytic
 	).call(
 		SearchAnalyticsResponse,
 		// The site URL is one path segment, encoded whole by the SDK.
-		SearchConsole.querySearchanalytics({ siteUrl, body: { ...body, dimensions: [...body.dimensions] } }),
+		SearchConsole.querySearchanalytics({ siteUrl, ...body, dimensions: [...body.dimensions] }),
 		// Not retried here: the import's own day-by-day backoff decides when a failed day runs again.
 		{ method: "POST", operation: "querying Search Analytics" },
 	)
@@ -215,6 +226,6 @@ export const querySearchAnalytics = Effect.fn("SearchConsole.querySearchAnalytic
 	return {
 		rows,
 		// A short page is the last one; a full page may have more behind it.
-		nextStartRow: rows.length < body.rowLimit ? null : body.startRow + rows.length,
+		nextStartRow: rows.length < body.rowLimit ? null : Num.sum(body.startRow, rows.length),
 	} satisfies SearchAnalyticsPage
 })

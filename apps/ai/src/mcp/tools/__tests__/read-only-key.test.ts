@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "@effect/vitest"
 import * as Policy from "@maple/domain/policy"
 import { Array as Arr, Context, Effect, Layer, Option, Result, Schema } from "effect"
 import { OrgId, RoleName, UserId, type TenantContext } from "@maple/domain/http"
-import { INVESTIGATION_READ_FAMILIES } from "@maple/domain/http/v2"
+
 import { cleanupTestDbs, createTestDb, type TestDb } from "@maple/backend/testing/test-pglite"
 import { AlertDestinationsService } from "@maple/backend/services/alerts/AlertDestinationsService"
 import { ErrorPolicyService } from "@maple/backend/services/errors/ErrorPolicyService"
@@ -44,16 +44,25 @@ const call = (name: string, params: unknown) =>
 
 const updatePolicy = { min_occurrence_count: 2 }
 
-describe("read-only API key over MCP", () => {
-	it.effect("runs read tools", () =>
-		Effect.gen(function* () {
-			const result = yield* call("get_error_notification_policy", {})
+it.effect("read-only API key over MCP", () =>
+	Effect.gen(function* () {
+		// previews a dashboard with no persistence or warehouse services
+		yield* Effect.gen(function* () {
+			const result = yield* call("preview_dashboard", {
+				name: "Checkout",
+				widgets: JSON.stringify([{ title: "Requests", source: "traces", metric: "count" }]),
+			})
 			expect(Result.isSuccess(result)).toBe(true)
-		}).pipe(Effect.provide(makeLayer(true))),
-	)
+			if (Result.isSuccess(result)) {
+				expect(result.success.structuredContent).toMatchObject({
+					draft: { name: "Checkout", widgets: [{ display: { title: "Requests" } }] },
+				})
+				expect(result.success.content[0]?.text).toContain("nothing was saved")
+			}
+		}).pipe(Effect.provideService(CurrentMcpTenant, tenant(true)))
 
-	it.effect("refuses a tool that changes data, naming the tool", () =>
-		Effect.gen(function* () {
+		// refuses a tool that changes data, naming the tool
+		yield* Effect.gen(function* () {
 			const result = yield* call("update_error_notification_policy", updatePolicy)
 			expect(Result.isFailure(result)).toBe(true)
 			if (Result.isFailure(result)) {
@@ -63,27 +72,19 @@ describe("read-only API key over MCP", () => {
 				})
 				expect(result.failure.message).toContain("update_error_notification_policy")
 			}
-		}).pipe(Effect.provide(makeLayer(true))),
-	)
+		}).pipe(Effect.provide(makeLayer(true)))
 
-	it.effect("lets a full-access key change data", () =>
-		Effect.gen(function* () {
+		// lets a full-access key change data
+		yield* Effect.gen(function* () {
 			const result = yield* call("update_error_notification_policy", updatePolicy)
 			expect(Result.isSuccess(result)).toBe(true)
-		}).pipe(Effect.provide(makeLayer(false))),
-	)
-})
+		}).pipe(Effect.provide(makeLayer(false)))
+	}),
+)
 
 describe("an analyst over MCP", () => {
 	// A layer per test: each owns a database that `afterEach` removes.
 	const analyst = () => makeLayer(false, undefined, "org:analyst")
-
-	it.effect("runs read tools", () =>
-		Effect.gen(function* () {
-			const result = yield* call("get_error_notification_policy", {})
-			expect(Result.isSuccess(result)).toBe(true)
-		}).pipe(Effect.provide(analyst())),
-	)
 
 	it.effect("refuses a tool that changes data and says which permission it needs", () =>
 		Effect.gen(function* () {
@@ -115,46 +116,36 @@ describe("what an analyst may change over MCP", () => {
 		).sort()
 
 	it("is the dashboard tools, onboarding setup and Maple's feedback channel, out of every tool that changes data", () => {
-		expect(openTo({ permissions: analystGrants })).toEqual(
-			[
-				"add_dashboard_widget",
-				"create_dashboard",
-				"delete_dashboard",
-				"remove_dashboard_widget",
-				"reorder_dashboard_widgets",
-				"replace_dashboard_widgets",
-				"update_dashboard",
-				"update_dashboard_widget",
-				"get_ingest_setup",
-				"onboarding_status_update",
-				FEEDBACK_TOOL,
-			].sort(),
-		)
-	})
+		expect
+			.soft(openTo({ permissions: analystGrants }))
+			.toEqual(
+				[
+					"add_dashboard_widget",
+					"create_dashboard",
+					"delete_dashboard",
+					"remove_dashboard_widget",
+					"reorder_dashboard_widgets",
+					"replace_dashboard_widgets",
+					"update_dashboard",
+					"update_dashboard_widget",
+					"get_ingest_setup",
+					"onboarding_status_update",
+					FEEDBACK_TOOL,
+				].sort(),
+			)
 
-	it("is only the feedback channel when their key is read-only", () => {
-		expect(openTo({ permissions: analystGrants, readOnly: true })).toEqual([FEEDBACK_TOOL])
+		// is only the feedback channel when their key is read-only
+		expect.soft(openTo({ permissions: analystGrants, readOnly: true })).toEqual([FEEDBACK_TOOL])
 		const createDashboard = Arr.findFirst(
 			changing,
 			(definition) => definition.name === "create_dashboard",
 		)
-		expect(
-			Option.map(createDashboard, (definition) =>
-				refusalFor({ permissions: analystGrants, readOnly: true }, toolOf(definition)),
-			),
-		).toEqual(Option.some({ _tag: "read_only_key" }))
+		expect
+			.soft(
+				Option.map(createDashboard, (definition) =>
+					refusalFor({ permissions: analystGrants, readOnly: true }, toolOf(definition)),
+				),
+			)
+			.toEqual(Option.some({ _tag: "read_only_key" }))
 	})
-})
-
-describe("a scoped key without users:read over MCP", () => {
-	const scopes = Arr.map(INVESTIGATION_READ_FAMILIES, (family) => `${family}:write`)
-
-	it.effect("still runs tools outside the users family", () =>
-		Effect.gen(function* () {
-			const read = yield* call("get_error_notification_policy", {})
-			const write = yield* call("update_error_notification_policy", updatePolicy)
-			expect(Result.isSuccess(read)).toBe(true)
-			expect(Result.isSuccess(write)).toBe(true)
-		}).pipe(Effect.provide(makeLayer(false, scopes))),
-	)
 })

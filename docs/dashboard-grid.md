@@ -20,9 +20,9 @@ resize and keyboard rearranging. It replaced react-grid-layout 2.3.0 (and its `r
 
 - **Parity with the old grid.** Stored boards can overlap or float (MCP writes, imports). The
   engine is a port of react-grid-layout's vertical compaction and push-down, so every stored
-  board draws in exactly the cells it drew in before. `test/golden.test.ts` holds 342 frozen
-  answers from the library (every built-in template under edits, plus generated dirty boards at
-  each tier).
+  board draws in exactly the cells it drew in before. `test/golden.test.ts` compares one edit
+  sequence per original template against the old library's output. Generated boards also cover
+  overlaps, clamping and tile displacement across the grid tiers.
 - **Moves settle.** The library's drag step is not idempotent: re-applying it for the same cell
   can carry a tile one more slot down a column, so how far a tile went depended on mouse jitter.
   `moveItem` runs the step to its settled point (where enough jitter would have taken it), so the
@@ -43,12 +43,12 @@ resize and keyboard rearranging. It replaced react-grid-layout 2.3.0 (and its `r
 
 ## Tests
 
-| Layer                                                                                              | Where                                                 | Run                                                                |
-| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------ |
-| Engine invariants (fast-check): no overlaps, in bounds, packed, idempotent, identity kept, settles | `lib/grid-engine/test/properties.test.ts`             | `bun run --cwd lib/grid-engine test`                               |
-| Frozen react-grid-layout answers                                                                   | `lib/grid-engine/test/golden.test.ts`                 | same                                                               |
-| Geometry by hand and round-trip                                                                    | `lib/grid-engine/test/geometry.test.ts`               | same                                                               |
-| Dashboard view: grid, narrow tiers, sections, share, history (Story tests)                         | `apps/web/src/native/pages/dashboards/view/*.test.ts` | `bunx vitest run src/native/pages/dashboards/view` (in `apps/web`) |
+| Layer                                                                                                     | Where                                                 | Run                                                                |
+| --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------ |
+| Engine invariants (Effect Arbitrary) · no overlaps, in bounds, packed, idempotent, identity kept, settles | `lib/grid-engine/test/properties.test.ts`             | `bun run --cwd lib/grid-engine test`                               |
+| Frozen react-grid-layout answers                                                                          | `lib/grid-engine/test/golden.test.ts`                 | same                                                               |
+| Geometry by hand and round-trip                                                                           | `lib/grid-engine/test/geometry.test.ts`               | same                                                               |
+| Dashboard view: grid, narrow tiers, sections, share, history (Story tests)                                | `apps/web/src/native/pages/dashboards/view/*.test.ts` | `bunx vitest run src/native/pages/dashboards/view` (in `apps/web`) |
 
 ## Benchmark
 

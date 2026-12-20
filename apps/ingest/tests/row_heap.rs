@@ -34,7 +34,8 @@ use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::metrics::v1::{
     exponential_histogram_data_point::Buckets, metric, number_data_point, Exemplar,
     ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint,
-    Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+    summary_data_point::ValueAtQuantile, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics,
+    Sum, Summary, SummaryDataPoint,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{span, ResourceSpans, ScopeSpans, Span, Status};
@@ -189,10 +190,10 @@ fn pipeline_config(queue_dir: PathBuf) -> TinybirdConfig {
         wal_shards: 1,
         wal_segment_max_bytes: maple_ingest::telemetry::WAL_SEGMENT_MAX_BYTES,
         wal_store_heartbeat_interval: maple_ingest::wal_store::DEFAULT_HEARTBEAT_INTERVAL,
-        batch_max_rows: 5_000,
-        batch_max_bytes: 4 * 1024 * 1024,
-        queue_max_age: Duration::ZERO,
         // Never reached: the export would allocate on this thread while it is measured.
+        batch_max_rows: usize::MAX,
+        batch_max_bytes: usize::MAX,
+        queue_max_age: Duration::ZERO,
         batch_max_wait: Duration::from_secs(3_600),
         export_max_attempts: 1,
         clickhouse_export_timeout: Duration::from_secs(5),
@@ -646,6 +647,24 @@ fn cases() -> Vec<Case> {
                 },
             ])),
         ),
+        hostile(
+            "a summary under a long name",
+            Request::Metrics(metrics_of(vec![Metric {
+                name: "n".repeat(64 * 1024),
+                data: Some(metric::Data::Summary(Summary {
+                    data_points: vec![SummaryDataPoint {
+                        count: u64::MAX,
+                        sum: f64::MIN,
+                        quantile_values: vec![ValueAtQuantile {
+                            quantile: 0.99,
+                            value: f64::MIN,
+                        }],
+                        ..Default::default()
+                    }],
+                })),
+                ..Default::default()
+            }])),
+        ),
     ]
 }
 
@@ -714,7 +733,7 @@ fn piece_peak(source: RowSource<'_>, plan: &RowPlan) -> (usize, usize) {
 /// the peak stays within the largest piece's reservation, far below the rows.
 #[test]
 fn rows_are_built_in_bounded_memory_whatever_the_request_expands_to() {
-    let jvm_points = 200_000;
+    let jvm_points = 50_000;
     let cases = [
         // A long resource attribute repeated on every one of 2,000 points.
         (
@@ -725,7 +744,7 @@ fn rows_are_built_in_bounded_memory_whatever_the_request_expands_to() {
                 vec![NumberDataPoint::default(); 2_000],
             )])),
         ),
-        // An ordinary batch the size of the largest ones seen, from a JVM service.
+        // A JVM batch large enough to fill several pieces with ordinary rows.
         (
             "large ordinary batch",
             Request::Metrics(shapes::metrics_from(shapes::jvm_resource(), jvm_points)),

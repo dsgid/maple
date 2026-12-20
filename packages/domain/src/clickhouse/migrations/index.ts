@@ -77,7 +77,16 @@ import { migration_0074_service_identity } from "./0074_service_identity"
 import { migration_0075_retention_days } from "./0075_retention_days"
 import { migration_0076_ai_evaluation_boolean_verdicts } from "./0076_ai_evaluation_boolean_verdicts"
 import { migration_0077_retention_storage } from "./0077_retention_storage"
-import { Array as Arr } from "effect"
+import { migration_0078_infra_metrics_hourly } from "./0078_infra_metrics_hourly"
+import { migration_0079_user_active_days } from "./0079_user_active_days"
+import { migration_0080_infra_rollup_semconv_state } from "./0080_infra_rollup_semconv_state"
+import { migration_0081_infra_rollup_k8s_semconv } from "./0081_infra_rollup_k8s_semconv"
+import { migration_0082_trace_index_span_count_and_links } from "./0082_trace_index_span_count_and_links"
+import { migration_0083_dependency_edge_targets } from "./0083_dependency_edge_targets"
+import { migration_0084_metric_catalog_key_rollups } from "./0084_metric_catalog_key_rollups"
+import { migration_0085_span_log_fidelity } from "./0085_span_log_fidelity"
+import { migration_0086_ai_trace_index_provider_operation } from "./0086_ai_trace_index_provider_operation"
+import { Number as Num, Array as Arr } from "effect"
 
 /**
  * A migration statement is either a raw SQL string (structural DDL), a
@@ -196,12 +205,21 @@ export const migrations: ReadonlyArray<ClickHouseMigration> = [
 	migration_0075_retention_days,
 	migration_0076_ai_evaluation_boolean_verdicts,
 	migration_0077_retention_storage,
+	migration_0078_infra_metrics_hourly,
+	migration_0079_user_active_days,
+	migration_0080_infra_rollup_semconv_state,
+	migration_0081_infra_rollup_k8s_semconv,
+	migration_0082_trace_index_span_count_and_links,
+	migration_0083_dependency_edge_targets,
+	migration_0084_metric_catalog_key_rollups,
+	migration_0085_span_log_fidelity,
+	migration_0086_ai_trace_index_provider_operation,
 ] as const
 
 /** Highest migration `version` bundled — i.e. the schema level a fully-applied
  * ClickHouse instance reaches. */
 export const latestMigrationVersion: number = Arr.reduce(migrations, 0, (max, migration) =>
-	Math.max(max, migration.version),
+	Num.ReducerMax.combine(max, migration.version),
 )
 
 /**
@@ -224,6 +242,6 @@ export const latestMigrationVersion: number = Arr.reduce(migrations, 0, (max, mi
  */
 export const clickHouseSchemaVersion: string = String(
 	Arr.reduce(migrations, 0, (max, migration) =>
-		migration.requiredForIngest === false ? max : Math.max(max, migration.version),
+		migration.requiredForIngest === false ? max : Num.ReducerMax.combine(max, migration.version),
 	),
 )

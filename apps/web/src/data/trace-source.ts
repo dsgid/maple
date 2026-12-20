@@ -1,4 +1,4 @@
-import { formatWarehouseDateTime, parseWarehouseDateTime } from "@maple/query-engine"
+import { formatWarehouseDateTime, parseWarehouseDateTime } from "@maple/query-client"
 import { toLoadFailure } from "@maple/views/data/load-failure"
 import {
 	type SpanLogsRequest,
@@ -9,53 +9,36 @@ import {
 } from "@maple/views/traces/trace-source"
 import { listLogs } from "@maple/web-data/warehouse/logs"
 import { getProfile } from "@maple/web-data/warehouse/profiles"
-import { getSpanDetail } from "@maple/web-data/warehouse/traces"
+import { getSpanDetail, getSpanLinkedFrom } from "@maple/web-data/warehouse/traces"
 import {
 	MapleApiV2Http,
 	MapleInternalHttp,
 	WarehouseExecutor,
 } from "@maple/web-data/warehouse/warehouse-services"
-import { Context, Effect, Layer, Option, Array as Arr } from "effect"
-import { isClerkAuthEnabled } from "../platform/auth-mode"
-import { organizationFlagsOf } from "../platform/clerk"
+import { Number as Num, Context, Effect, Layer, Option, Array as Arr } from "effect"
 
-// The trace views' reads over the API: `getSpanDetail`, `listLogs` and the span's profile, on the
-// warehouse services.
+// The trace views' reads over the API: `getSpanDetail`, `listLogs`, the span's profile and the
+// spans that link to it, on the warehouse services.
 
 /** The profile's rows carry a slice's first sample time; a slow export can stamp it a little off. */
 const PROFILE_PAD_MS = 60_000
 
 /**
- * Whether an org has the `profiling` rollout: self-hosted has every rollout, hosted reads Clerk,
- * with the features this app turns on for every org.
- */
-export const hasProfilingRollout = (isClerkAuth: boolean, publicMetadata: unknown): boolean =>
-	!isClerkAuth || organizationFlagsOf(publicMetadata).profiling
-
-/** The org's `profiling` rollout flag, read on every call: this layer outlives an org switch. */
-const readProfilingFlag: Effect.Effect<boolean> = Effect.sync(() =>
-	hasProfilingRollout(isClerkAuthEnabled, window.Clerk?.organization?.publicMetadata),
-)
-
-/**
  * The stacks sampled while a span and its descendants ran: the sample types linked to them, then
- * the stacks of one. None when nothing is linked, and for an org outside the `profiling` rollout,
- * which sends no request.
+ * the stacks of one. None when nothing is linked.
  */
-export const fetchSpanProfile = (
-	request: SpanProfileRequest,
-	isProfilingEnabled: Effect.Effect<boolean> = readProfilingFlag,
-) =>
+export const fetchSpanProfile = (request: SpanProfileRequest) =>
 	Effect.gen(function* () {
 		const startMs = parseWarehouseDateTime(request.startTime)
 		if (!Number.isFinite(startMs) || request.spanIds.length === 0) return Option.none<SpanProfile>()
-		if (!(yield* isProfilingEnabled)) return Option.none<SpanProfile>()
 		const profile = yield* getProfile({
 			data: {
 				traceId: request.traceId,
 				spanIds: request.spanIds,
-				startTime: formatWarehouseDateTime(startMs - PROFILE_PAD_MS),
-				endTime: formatWarehouseDateTime(startMs + Math.max(0, request.durationMs) + PROFILE_PAD_MS),
+				startTime: formatWarehouseDateTime(Num.subtract(startMs, PROFILE_PAD_MS)),
+				endTime: formatWarehouseDateTime(
+					Num.sum(Num.sum(startMs, Num.ReducerMax.combine(0, request.durationMs)), PROFILE_PAD_MS),
+				),
 			},
 		})
 		return Option.map(profile, ({ sampleType, sampleUnit, totalValue, stacks }): SpanProfile => ({
@@ -112,6 +95,15 @@ export const TraceSourceLive = Layer.effect(
 								spanAttributes: detail.spanAttributes,
 								resourceAttributes: detail.resourceAttributes,
 								events: detail.events,
+								links: detail.links,
+								scope: detail.scope,
+								traceState: detail.traceState,
+								sampleRate: detail.sampleRate,
+								resourceSchemaUrl: detail.resourceSchemaUrl,
+								flags: detail.flags,
+								droppedAttributesCount: detail.droppedAttributesCount,
+								droppedEventsCount: detail.droppedEventsCount,
+								droppedLinksCount: detail.droppedLinksCount,
 							}),
 						onFailure: toLoadFailure,
 					}),
@@ -121,6 +113,11 @@ export const TraceSourceLive = Layer.effect(
 				fetchSpanLogs(request).pipe(Effect.mapError(toLoadFailure), Effect.provideContext(services)),
 			spanProfile: (request) =>
 				fetchSpanProfile(request).pipe(
+					Effect.mapError(toLoadFailure),
+					Effect.provideContext(services),
+				),
+			spanLinkedFrom: (request) =>
+				getSpanLinkedFrom({ data: request }).pipe(
 					Effect.mapError(toLoadFailure),
 					Effect.provideContext(services),
 				),

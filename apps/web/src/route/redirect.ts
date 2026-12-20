@@ -63,7 +63,10 @@ const anomaliesViewSearch = (search: typeof AnomaliesSearch.Type): typeof Alerts
 	const serviceName = anomalyServiceOf(search)
 	return {
 		signal: "anomaly",
-		...(serviceName === undefined ? undefined : { serviceName }),
+		...Option.match(Option.fromUndefinedOr(serviceName), {
+			onNone: () => undefined,
+			onSome: (serviceName) => ({ serviceName }),
+		}),
 		...(search.status === "resolved" || search.status === "all"
 			? { anomalyStatus: search.status }
 			: undefined),
@@ -223,6 +226,8 @@ export const routeRedirect = (route: AppRoute): Option.Option<Redirect> =>
 
 const isLlmEvalsRoute = AppRoute.isAnyOf(["AgentSessionEvals", "AgentSessionEvaluator"])
 
+const isAlertFlowsRoute = AppRoute.isAnyOf(["AlertFlows", "AlertFlowNew", "AlertFlow", "AlertFlowRun"])
+
 const isCodeStatusTab = Schema.is(SecurityFindingStatusTab)
 const isCodeSeverity = Schema.is(Schema.Literals(["critical", "high", "medium", "low", "informational"]))
 
@@ -230,7 +235,10 @@ const isCodeSeverity = Schema.is(Schema.Literals(["critical", "high", "medium", 
 const codeFindingsOf = ({ search }: typeof AppRoute.SecurityFindings.Type) =>
 	AppRoute.SecurityCodeFindings({
 		search: {
-			...(search.q === undefined ? undefined : { q: search.q }),
+			...Option.match(Option.fromUndefinedOr(search.q), {
+				onNone: () => undefined,
+				onSome: (q) => ({ q }),
+			}),
 			...(isCodeStatusTab(search.status) ? { status: search.status } : undefined),
 			...(isCodeSeverity(search.severity) ? { severity: search.severity } : undefined),
 		},
@@ -239,11 +247,16 @@ const codeFindingsOf = ({ search }: typeof AppRoute.SecurityFindings.Type) =>
 /**
  * Where a rollout decides the page: `/security` opens All findings with `securityPosture`, the code
  * audit without it, which also takes `/security/findings` (its old address). A route an org outside
- * its rollout cannot open goes home (`/agent-sessions/evals` without `llmEvals`).
+ * its rollout cannot open goes home (`/agent-sessions/evals` without `llmEvals`, `/alerts/flows`
+ * without `alertFlows`, `/alerts/smart` without `smartAlertsShadow`, `/deployments` without
+ * `deployments`).
  */
 export const flaggedRouteRedirect = (
 	route: AppRoute,
-	flags: Pick<OrganizationFeatureFlags, "llmEvals" | "securityPosture">,
+	flags: Pick<
+		OrganizationFeatureFlags,
+		"llmEvals" | "securityPosture" | "alertFlows" | "smartAlertsShadow" | "deployments"
+	>,
 ): Option.Option<Redirect> => {
 	if (route._tag === "Security")
 		return redirect(
@@ -259,7 +272,10 @@ export const flaggedRouteRedirect = (
 		!flags.securityPosture
 	)
 		return redirect(AppRoute.SecurityCode(), true)
-	return !flags.llmEvals && isLlmEvalsRoute(route)
+	return (!flags.llmEvals && isLlmEvalsRoute(route)) ||
+		(!flags.alertFlows && isAlertFlowsRoute(route)) ||
+		(flags.smartAlertsShadow !== true && route._tag === "SmartAlerts") ||
+		(!flags.deployments && route._tag === "Deployments")
 		? redirect(AppRoute.Home({ search: {} }), true)
 		: Option.none()
 }
@@ -289,6 +305,15 @@ const isSecurityRoute = AppRoute.isAnyOf([
 /** The Security Center needs `security:manage`: anyone else opening it goes home. */
 export const securityRouteRedirect = (route: AppRoute, canReadSecurity: boolean): Option.Option<Redirect> =>
 	!canReadSecurity && isSecurityRoute(route) ? redirect(AppRoute.Home({ search: {} }), true) : Option.none()
+
+/** Smart Alerts reads telemetry: a role without `telemetry:read` opening it goes home. */
+export const smartAlertsRouteRedirect = (
+	route: AppRoute,
+	canReadTelemetry: boolean,
+): Option.Option<Redirect> =>
+	!canReadTelemetry && route._tag === "SmartAlerts"
+		? redirect(AppRoute.Home({ search: {} }), true)
+		: Option.none()
 
 // What a role limited to namespaces can open: the telemetry pages whose reads the API keeps to
 // its namespaces, the account, sign-in and plan pages every member has, and the status pages a

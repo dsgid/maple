@@ -1,6 +1,6 @@
 ---
 title: "Trace CrewAI crews and flows with OpenTelemetry"
-description: "Send CrewAI crews and flows to Maple with OpenInference, one Agent Session per conversation."
+description: "Send CrewAI crews, flows, tool calls, and tokens to Maple with OpenInference, grouped into one Agent Session per conversation."
 group: "AI Frameworks"
 order: 21
 navLabel: "CrewAI"
@@ -50,7 +50,7 @@ Install only the ones your crews use. The LiteLLM instrumentor records nothing f
 export OTEL_SERVICE_NAME=support-crew
 export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production
 export OTEL_EXPORTER_OTLP_ENDPOINT=https://ingest.maple.dev
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer YOUR_INGEST_KEY"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20YOUR_INGEST_KEY"
 export CREWAI_DISABLE_TELEMETRY=true
 export CREWAI_TRACING_ENABLED=false
 ```
@@ -182,3 +182,4 @@ Send two or three messages with the same conversation id, one of them using a to
 
 - [Agent Sessions overview](/docs/agent-sessions/overview): what Maple builds from these spans.
 - [LiteLLM](/docs/agent-tracing/litellm) and [OpenRouter](/docs/agent-tracing/openrouter): if your models go through either gateway.
+- [All agent tracing guides](/docs/agent-tracing): compare supported frameworks, provider SDKs, and gateways.

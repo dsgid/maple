@@ -1,8 +1,6 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { markerContentStyles, markerIconStyles, markerVariants } from "../ui/marker.styles"
+import { markerContentStyles, markerIconStyles, markerVariants } from "./marker.styles"
 
 // `Marker` (Effect UI): an inline event marker in a timeline or thread.
 // Each returns its root builder: the caller adds the children.

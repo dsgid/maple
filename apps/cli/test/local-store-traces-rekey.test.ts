@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Effect, Schema, Array as Arr, String as Str } from "effect"
+import { DateTime, Effect, Schema, Array as Arr, String as Str } from "effect"
 import { Chdb, configureRawTelemetryRetentionDays } from "@maple/local-server/chdb"
 import { decodeJsonEachRow } from "@maple/local-server/chdb-rows"
 import type { MigrationModuleContext } from "@maple/local-server/local-store-migration-module"
@@ -12,7 +12,8 @@ import { migrationStep, openStore } from "./local-store-step-test-support"
 
 const DAY_MS = 86_400_000
 const RETENTION_DAYS = 120
-const iso = (ms: number) => Str.replace("Z", "")(Str.replace("T", " ")(new Date(ms).toISOString()))
+const iso = (ms: number) =>
+	Str.replace("Z", "")(Str.replace("T", " ")(DateTime.formatIso(DateTime.makeUnsafe(ms))))
 const SPAN_COLUMNS =
 	"OrgId, Timestamp, TraceId, SpanId, ParentSpanId, SpanName, SpanKind, ServiceName, Duration, StatusCode, SpanAttributes"
 const span = (atMs: number, n: number) =>
@@ -60,7 +61,7 @@ describeWithChdb("v33 -> v34 traces re-sort", () => {
 	let sourceDataDir = ""
 	let targetDataDir = ""
 	let context: MigrationModuleContext
-	const nowMs = Date.now()
+	const nowMs = DateTime.nowUnsafe().epochMilliseconds
 
 	beforeAll(async () => {
 		root = await mkdtemp(join(tmpdir(), "maple-traces-rekey-"))
@@ -90,40 +91,44 @@ describeWithChdb("v33 -> v34 traces re-sort", () => {
 	})
 
 	test("re-sorts traces without re-firing a view, and a re-run converges", async () => {
-		const before = await openStore(sourceDataDir, snapshot)
-		expect(before?.traces).toBe("6")
+		{
+			const before = await openStore(sourceDataDir, snapshot)
+			expect(before?.traces).toBe("6")
 
-		const state = await Effect.runPromise(migration.preflight(context))
-		await Effect.runPromise(migration.prepareTarget(context, state))
-		const progress = await Effect.runPromise(migration.apply(context, state, undefined))
-		await Effect.runPromise(migration.verify(context, state, progress))
-		// A crash after the swap re-runs apply on the already re-sorted target.
-		const resumed = await Effect.runPromise(migration.apply(context, state, progress))
-		await Effect.runPromise(migration.verify(context, state, resumed))
-		expect(resumed).toEqual({ rekeyedTraces: "6" })
+			const state = await Effect.runPromise(migration.preflight(context))
+			await Effect.runPromise(migration.prepareTarget(context, state))
+			const progress = await Effect.runPromise(migration.apply(context, state, undefined))
+			await Effect.runPromise(migration.verify(context, state, progress))
+			// A crash after the swap re-runs apply on the already re-sorted target.
+			const resumed = await Effect.runPromise(migration.apply(context, state, progress))
+			await Effect.runPromise(migration.verify(context, state, resumed))
+			expect(resumed).toEqual({ rekeyedTraces: "6" })
 
-		const after = await openStore(targetDataDir, (db) => ({
-			snapshot: snapshot(db),
-			table: tracesTable(db),
-		}))
-		expect(after.snapshot).toEqual(before)
-		expect(after.table?.sortingKey).toBe("OrgId, ServiceName, toStartOfFiveMinutes(Timestamp), TraceId")
-		expect(Str.split(",")(after.table?.indexes ?? "")).toContain("idx_span_name")
-		expect(after.table?.definition).toContain(`toIntervalDay(${RETENTION_DAYS})`)
-	})
-
-	test("views on traces still fire for spans ingested after the swap", async () => {
-		const [before, after] = await openStore(
-			targetDataDir,
-			(db) => {
-				const prior = snapshot(db)
-				db.exec(`INSERT INTO traces (${SPAN_COLUMNS}) VALUES ${span(nowMs, 99)}`)
-				return [prior, snapshot(db)] as const
-			},
-			{ schemaSql: localSchemaSnapshot(34).sql, bootstrapSchema: false },
-		)
-		expect(Number(after?.traces)).toBe(Number(before?.traces) + 1)
-		expect(Number(after?.usage)).toBe(Number(before?.usage) + 1)
-		expect(Number(after?.traceIndex)).toBeGreaterThan(Number(before?.traceIndex))
+			const after = await openStore(targetDataDir, (db) => ({
+				snapshot: snapshot(db),
+				table: tracesTable(db),
+			}))
+			expect(after.snapshot).toEqual(before)
+			expect(after.table?.sortingKey).toBe(
+				"OrgId, ServiceName, toStartOfFiveMinutes(Timestamp), TraceId",
+			)
+			expect(Str.split(",")(after.table?.indexes ?? "")).toContain("idx_span_name")
+			expect(after.table?.definition).toContain(`toIntervalDay(${RETENTION_DAYS})`)
+		}
+		{
+			// views on traces still fire for spans ingested after the swap
+			const [before, after] = await openStore(
+				targetDataDir,
+				(db) => {
+					const prior = snapshot(db)
+					db.exec(`INSERT INTO traces (${SPAN_COLUMNS}) VALUES ${span(nowMs, 99)}`)
+					return [prior, snapshot(db)] as const
+				},
+				{ schemaSql: localSchemaSnapshot(34).sql, bootstrapSchema: false },
+			)
+			expect(Number(after?.traces)).toBe(Number(before?.traces) + 1)
+			expect(Number(after?.usage)).toBe(Number(before?.usage) + 1)
+			expect(Number(after?.traceIndex)).toBeGreaterThan(Number(before?.traceIndex))
+		}
 	})
 })

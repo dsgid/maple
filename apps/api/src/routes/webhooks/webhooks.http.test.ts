@@ -135,8 +135,9 @@ const recordingRevocation = (fail = false) => {
 	const layer = Layer.succeed(MembershipRevocationService, {
 		revokeMembership: (orgId, userId) => run(`revoke:${orgId}:${userId}`),
 		revokeUser: (userId) => run(`revokeUser:${userId}`),
-		demoteMembership: (orgId, userId, current) =>
-			run(`demote:${orgId}:${userId}:${Arr.join(current, ",")}`).pipe(
+		demoteMembership: (orgId, userId, current, namespaces) => {
+			const suffix = namespaces === undefined ? "" : `@${Arr.join(namespaces, ",")}`
+			return run(`demote:${orgId}:${userId}:${Arr.join(current, ",")}${suffix}`).pipe(
 				Effect.map(() => ({
 					apiKeysRevoked: 0,
 					mcpFamiliesRevoked: 0,
@@ -145,7 +146,8 @@ const recordingRevocation = (fail = false) => {
 					digestSubscriptionsDisabled: 0,
 					mobileDevicesDeleted: 0,
 				})),
-			),
+			)
+		},
 		invalidateMembership: (userId) =>
 			fail
 				? Effect.void
@@ -200,7 +202,10 @@ const recordingSso = (owns = true) => {
 /** Every custom role a membership names still matches its definition. */
 const matchingRoles = Layer.mock(RolesService)({
 	settleMembership: (_orgId, _userId, held) =>
-		Effect.succeed(Policy.decodeCustomPermissions(held.permissions)),
+		Effect.succeed({
+			permissions: Policy.decodeCustomPermissions(held.permissions),
+			...(held.namespaces === undefined ? undefined : { namespaces: held.namespaces }),
+		}),
 })
 
 /** Records the ad conversion writes the route asks for. */
@@ -430,6 +435,49 @@ describe("ClerkWebhookRouter", () => {
 		}),
 	)
 
+	it.live("writes the org's signup_email_class from its creator's join and from no later one", () =>
+		Effect.gen(function* () {
+			const events = recordingProductEvents()
+			const configured = HttpRouter.toWebHandler(
+				makeRouterLayer(
+					ClerkWebhookRoute,
+					{ CLERK_WEBHOOK_SECRET: CLERK_SECRET },
+					events.layer,
+					recordingRevocation().layer,
+					recordingAudit().layer,
+				),
+				{ disableLogger: true },
+			)
+			const join = (userId: string, identifier: string) =>
+				Effect.gen(function* () {
+					const body = JSON.stringify({
+						type: "organizationMembership.created",
+						timestamp: 1_700_000_000_000,
+						data: {
+							organization: { id: "org_42", created_by: "user_founder" },
+							public_user_data: { user_id: userId, identifier },
+							role: "org:admin",
+						},
+					})
+					const headers = yield* signedHeaders(CLERK_SECRET, body, yield* Clock.currentTimeMillis)
+					return yield* post(configured.handler, "/webhooks/clerk", body, headers)
+				})
+			yield* Effect.gen(function* () {
+				assert.strictEqual((yield* join("user_founder", "founder@gmail.com")).status, 200)
+				assert.strictEqual((yield* join("user_hire", "hire@acme.io")).status, 200)
+				assert.deepStrictEqual(
+					Arr.map(events.tracked, (event) => [event.userId, event.groupId, event.groupSetOnce]),
+					[
+						["user_founder", "org_42", { signup_email_class: "personal" }],
+						["user_hire", "org_42", undefined],
+					],
+				)
+				// Only the class leaves the webhook, never the address it was read from.
+				assert.notInclude(JSON.stringify(events.tracked), "founder@")
+			}).pipe(Effect.ensuring(Effect.promise(() => configured.dispose())))
+		}),
+	)
+
 	it.live("sweeps a removal that arrives after a rejoin only as a demotion to the new role", () =>
 		Effect.gen(function* () {
 			const deliver = (
@@ -480,6 +528,17 @@ describe("ClerkWebhookRouter", () => {
 				status: 200,
 				calls: [`demote:org_9:user_9:${Arr.join(member, ",")}`],
 			})
+			// Rejoined onto a scoped custom role: namespaces flow into demoteMembership too.
+			const scoped = Policy.grantsOf(["org:custom"], [Policy.SCOPED_READ])
+			assert.deepStrictEqual(
+				yield* deliver(
+					Effect.succeedSome({ id: "orgmem_scoped", grants: scoped, namespaces: ["staging"] }),
+				),
+				{
+					status: 200,
+					calls: [`demote:org_9:user_9:${Arr.join(scoped, ",")}@staging`],
+				},
+			)
 			assert.deepStrictEqual(yield* deliver(Effect.succeedNone), {
 				status: 200,
 				calls: ["revoke:org_9:user_9"],
@@ -744,7 +803,11 @@ describe("ClerkWebhookRouter", () => {
 							name: "signup_completed",
 							userId: "user_2abc",
 							timestamp: 1_700_000_000_000,
-							attributes: { sign_up_source: "github", email_domain: "example.com" },
+							attributes: {
+								sign_up_source: "github",
+								email_domain: "example.com",
+								email_class: "personal",
+							},
 						},
 					])
 
@@ -831,6 +894,31 @@ describe("ClerkWebhookRouter", () => {
 				assert.strictEqual(
 					revocation.calls.at(-1),
 					`demote:org_9:user_9:${Arr.join(Policy.grantsOf(["org:custom"], ["telemetry:read", "alerts:manage"]), ",")}`,
+				)
+
+				// A scoped custom role's namespaces are forwarded to demoteMembership too.
+				const scopedCustom = JSON.stringify({
+					type: "organizationMembership.updated",
+					data: {
+						organization: { id: "org_9" },
+						public_user_data: { user_id: "user_9" },
+						role: "org:custom",
+						public_metadata: {
+							maple_role: {
+								id: "role_scoped000000",
+								permissions: Policy.encodePermissions([Policy.SCOPED_READ, "support:join"]),
+								namespaces: ["checkout"],
+							},
+						},
+					},
+				})
+				const scopedHeaders = yield* signedHeaders(CLERK_SECRET, scopedCustom, now, "msg_upd_scoped")
+				const scopedResponse = yield* post(handler, "/webhooks/clerk", scopedCustom, scopedHeaders)
+				assert.strictEqual(scopedResponse.status, 200)
+				const scopedGrants = Policy.grantsOf(["org:custom"], [Policy.SCOPED_READ, "support:join"])
+				assert.strictEqual(
+					revocation.calls.at(-1),
+					`demote:org_9:user_9:${Arr.join(scopedGrants, ",")}@checkout`,
 				)
 
 				// No role in the payload: we cannot tell demotion from promotion, so

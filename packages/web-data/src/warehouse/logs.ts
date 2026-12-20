@@ -1,6 +1,6 @@
 // BOUNDARY: This module intentionally carries opaque values; callers decode them before domain use.
 import { Clock, Effect, Schema, Array as Arr } from "effect"
-import { coerceLogRow, coerceLogRows, formatWarehouseDateTime, type LogRow } from "@maple/query-engine"
+import { coerceLogRow, coerceLogRows, type LogRow } from "@maple/query-client"
 import { LogsFacetDimension, QueryEngineExecuteRequest } from "@maple/domain/query-engine"
 import { AttributeFilter, TraceId } from "@maple/domain"
 import {
@@ -10,46 +10,29 @@ import {
 	ServiceName,
 	ServiceNamespace,
 } from "@maple/domain/http"
-import { MapleInternalHttp } from "./warehouse-services"
 import {
 	WarehouseDateTimeString,
 	decodeInput,
 	executeQueryEngine,
+	extractAttributeValues,
 	extractCount,
 	extractFacets,
-	runWarehouseQuery,
 } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
+import { default24hTimeRange as defaultLogsTimeRange } from "./timeseries-utils"
 
 const ListLogsInputSchema = Schema.Struct({
+	...ListLogsRequest.fields,
 	limit: Schema.optional(
 		Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(1000)),
 	),
-	service: Schema.optional(ServiceName),
-	severity: Schema.optional(Schema.String),
-	services: Schema.optional(Schema.Array(ServiceName)),
-	severities: Schema.optional(Schema.Array(Schema.String)),
-	deploymentEnvs: Schema.optional(Schema.Array(DeploymentEnvironment)),
-	namespaces: Schema.optional(Schema.Array(ServiceNamespace)),
-	excludedServices: Schema.optional(Schema.Array(ServiceName)),
-	excludedSeverities: Schema.optional(Schema.Array(Schema.String)),
-	excludedDeploymentEnvs: Schema.optional(Schema.Array(DeploymentEnvironment)),
-	excludedNamespaces: Schema.optional(Schema.Array(ServiceNamespace)),
 	minSeverity: Schema.optional(
 		Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(255)),
 	),
 	startTime: Schema.optional(WarehouseDateTimeString),
 	endTime: Schema.optional(WarehouseDateTimeString),
 	traceId: Schema.optional(TraceId),
-	spanId: Schema.optional(Schema.String),
 	cursor: Schema.optional(Schema.String),
-	search: Schema.optional(Schema.String),
-	deploymentEnv: Schema.optional(DeploymentEnvironment),
-	deploymentEnvMatchMode: Schema.optional(Schema.Literal("contains")),
-	namespace: Schema.optional(ServiceNamespace),
-	namespaceMatchMode: Schema.optional(Schema.Literal("contains")),
-	attributeFilters: Schema.optional(Schema.Array(AttributeFilter)),
-	resourceAttributeFilters: Schema.optional(Schema.Array(AttributeFilter)),
-	order: Schema.optional(Schema.Literals(["asc", "desc"])),
 })
 
 export type ListLogsInput = (typeof ListLogsInputSchema)["Encoded"]
@@ -81,38 +64,14 @@ const listLogsEffect = Effect.fn("QueryEngine.listLogs")(function* ({ data }: { 
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultLogsTimeRange(now)
 
-	const logsResult = yield* runWarehouseQuery("listLogs", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.listLogs({
-				payload: new ListLogsRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-					limit,
-					service: input.service,
-					severity: input.severity,
-					services: input.services,
-					severities: input.severities,
-					deploymentEnvs: input.deploymentEnvs,
-					namespaces: input.namespaces,
-					excludedServices: input.excludedServices,
-					excludedSeverities: input.excludedSeverities,
-					excludedDeploymentEnvs: input.excludedDeploymentEnvs,
-					excludedNamespaces: input.excludedNamespaces,
-					minSeverity: input.minSeverity,
-					traceId: input.traceId,
-					spanId: input.spanId,
-					cursor: input.cursor,
-					search: input.search,
-					deploymentEnv: input.deploymentEnv,
-					deploymentEnvMatchMode: input.deploymentEnvMatchMode,
-					namespace: input.namespace,
-					namespaceMatchMode: input.namespaceMatchMode,
-					attributeFilters: input.attributeFilters,
-					resourceAttributeFilters: input.resourceAttributeFilters,
-					order: input.order,
-				}),
-			})
+	const logsResult = yield* runInternalHttp("listLogs", (client) =>
+		client.queryEngine.listLogs({
+			payload: new ListLogsRequest({
+				...input,
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+				limit,
+			}),
 		}),
 	)
 
@@ -154,18 +113,8 @@ export function getLog({ data }: { data: GetLogInput }) {
 const getLogEffect = Effect.fn("QueryEngine.getLog")(function* ({ data }: { data: GetLogInput }) {
 	const input = yield* decodeInput(GetLogInputSchema, data ?? {}, "getLog")
 
-	const response = yield* runWarehouseQuery("getLog", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.getLog({
-				payload: new GetLogRequest({
-					timestamp: input.timestamp,
-					serviceName: input.serviceName,
-					traceId: input.traceId,
-					spanId: input.spanId,
-				}),
-			})
-		}),
+	const response = yield* runInternalHttp("getLog", (client) =>
+		client.queryEngine.getLog({ payload: new GetLogRequest(input) }),
 	)
 
 	return {
@@ -175,13 +124,6 @@ const getLogEffect = Effect.fn("QueryEngine.getLog")(function* ({ data }: { data
 
 export function getLogsCount({ data }: { data: ListLogsInput }) {
 	return getLogsCountEffect({ data })
-}
-
-const defaultLogsTimeRange = (nowMillis: number) => {
-	return {
-		startTime: formatWarehouseDateTime(nowMillis - 24 * 60 * 60 * 1000),
-		endTime: formatWarehouseDateTime(nowMillis),
-	}
 }
 
 const getLogsCountEffect = Effect.fn("QueryEngine.getLogsCount")(function* ({
@@ -208,6 +150,7 @@ const getLogsCountEffect = Effect.fn("QueryEngine.getLogsCount")(function* ({
 					severities: input.severities,
 					traceId: input.traceId,
 					search: input.search,
+					eventNames: input.eventNames,
 					environments:
 						input.deploymentEnvs !== undefined && input.deploymentEnvs.length > 0
 							? input.deploymentEnvs
@@ -404,6 +347,51 @@ const getLogAttributeKeysEffect = Effect.fn("QueryEngine.getLogAttributeKeys")(f
 	return {
 		data: Arr.map(result.data, (row) => ({
 			attributeKey: row.key,
+			usageCount: Number(row.count),
+		})),
+	}
+})
+
+const GetLogAttributeValuesInputSchema = Schema.Struct({
+	startTime: Schema.optional(WarehouseDateTimeString),
+	endTime: Schema.optional(WarehouseDateTimeString),
+	attributeKey: Schema.String,
+})
+
+export type GetLogAttributeValuesInput = typeof GetLogAttributeValuesInputSchema.Type
+
+/** The values of one log record attribute, from the same rollup as `getLogAttributeKeys`. */
+export function getLogAttributeValues({ data }: { data: GetLogAttributeValuesInput }) {
+	return getLogAttributeValuesEffect({ data })
+}
+
+const getLogAttributeValuesEffect = Effect.fn("QueryEngine.getLogAttributeValues")(function* ({
+	data,
+}: {
+	data: GetLogAttributeValuesInput
+}) {
+	const input = yield* decodeInput(GetLogAttributeValuesInputSchema, data ?? {}, "getLogAttributeValues")
+	yield* Effect.annotateCurrentSpan("attributeKey", input.attributeKey)
+	if (!input.attributeKey) return { data: [] }
+
+	const now = yield* Clock.currentTimeMillis
+	const fallback = defaultLogsTimeRange(now)
+	const response = yield* executeQueryEngine(
+		"queryEngine.getLogAttributeValues",
+		new QueryEngineExecuteRequest({
+			startTime: input.startTime ?? fallback.startTime,
+			endTime: input.endTime ?? fallback.endTime,
+			query: {
+				kind: "attributeValues" as const,
+				source: "logs" as const,
+				scope: "log" as const,
+				attributeKey: input.attributeKey,
+			},
+		}),
+	)
+	return {
+		data: Arr.map(extractAttributeValues(response), (row) => ({
+			attributeValue: row.value,
 			usageCount: Number(row.count),
 		})),
 	}

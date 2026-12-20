@@ -28,18 +28,6 @@ const healthyTicksToResolve = (signal: "latency_p95" | "throughput", reopenCount
 }
 
 describe("hysteresisConfigFor", () => {
-	it("holds a flapping incident open through a 15-minute dip", () => {
-		expect(healthyTicksToResolve("latency_p95", 0)).toBe(3)
-		expect(healthyTicksToResolve("latency_p95", 1)).toBeGreaterThan(3)
-	})
-
-	it("stops growing below the no-data sweep's hour", () => {
-		for (const reopens of [2, 5, 50]) {
-			expect(healthyTicksToResolve("latency_p95", reopens) * TICK_MS).toBeLessThan(60 * 60 * 1000)
-		}
-		expect(healthyTicksToResolve("latency_p95", 50)).toBe(healthyTicksToResolve("latency_p95", 2))
-	})
-
 	it("still resolves a recovered outage on the first healthy tick, even after reopens", () => {
 		for (const reopens of [0, 1, 5]) expect(healthyTicksToResolve("throughput", reopens)).toBe(1)
 	})

@@ -8,7 +8,6 @@ import {
 	suggestNames,
 	type DataSourceDriver,
 	type DriverConnection,
-	type QueryContext,
 	type QueryWorkload,
 	type SearchableSource,
 } from "@maple/data-sources"
@@ -22,7 +21,6 @@ import {
 	DataSourceNotFoundError,
 	DataSourcePersistenceError,
 	type DataSourceQueryResult,
-	DataSourceRateLimitedError,
 	type DataSourceSearchHit,
 	type DataSourceTestResult,
 	DataSourceTimeoutError,
@@ -46,13 +44,13 @@ import {
 } from "@maple/db/tables"
 import * as PG from "@maple-dev/effect-orm/postgres"
 import {
+	Number as Num,
 	Array as Arr,
 	Clock,
 	Context,
 	Duration,
 	Effect,
 	Layer,
-	MutableHashMap,
 	Option,
 	Order,
 	Record as Rec,
@@ -66,6 +64,7 @@ import { externalDataSourceSecretSlot } from "@maple/backend/platform/secret-slo
 import { Database } from "@maple/backend/platform/DatabaseLive"
 import { makeDbExecute, makePersistenceErrorMapper } from "@maple/backend/platform/db-execute"
 import { Env } from "@maple/backend/platform/Env"
+import { makeSourceCaller } from "./source-caller"
 import { DataSourceCallBudget, DataSourceDrivers } from "./DataSourceDrivers"
 import { DataSourceCallBudgetLive } from "./DataSourceCallBudgetLive"
 import { DATA_SOURCE_DRIVERS } from "./drivers"
@@ -322,48 +321,7 @@ export class ExternalDataSourceService extends Context.Service<
 		const marksPersonalData = (kind: ExternalDataSourceRow["kind"]): boolean =>
 			drivers.get(kind)?.marksPersonalData ?? false
 
-		// A source that answered 429 is left alone until its Retry-After passes. Per isolate: it stops a
-		// burst of widgets or retries from one Worker, the rate-limit bindings cover the fleet.
-		const cooldowns = MutableHashMap.empty<ExternalDataSourceId, number>()
-
-		/** Runs a driver call against one source: Maple's HTTP client, and its 429s remembered. */
-		const callSource = <A, E>(
-			row: Pick<ExternalDataSourceRow, "id">,
-			effect: Effect.Effect<A, E, HttpClient.HttpClient>,
-		) =>
-			Effect.provideService(effect, HttpClient.HttpClient, httpClient).pipe(
-				Effect.tapError((error) =>
-					// Only the source's own answer starts a wait: a refusal Maple made must not extend one.
-					Schema.is(DataSourceRateLimitedError)(error) &&
-					error.limitedBy !== "maple" &&
-					error.retryAfterSeconds !== undefined
-						? Effect.map(Clock.currentTimeMillis, (now) => {
-								MutableHashMap.set(
-									cooldowns,
-									row.id,
-									now + (error.retryAfterSeconds ?? 0) * 1000,
-								)
-							})
-						: Effect.void,
-				),
-			)
-
-		const contextFor = (row: Pick<ExternalDataSourceRow, "id" | "config">): QueryContext => ({
-			spend: (calls) =>
-				Effect.flatMap(Clock.currentTimeMillis, (now) => {
-					const until = Option.getOrElse(MutableHashMap.get(cooldowns, row.id), () => 0)
-					return until > now
-						? Effect.fail(
-								new DataSourceRateLimitedError({
-									message:
-										"The source asked Maple to slow down; waiting for its Retry-After before calling again.",
-									retryAfterSeconds: Math.ceil((until - now) / 1000),
-									limitedBy: "maple",
-								}),
-							)
-						: budget.spend({ id: row.id, config: row.config }, calls)
-				}),
-		})
+		const callSource = makeSourceCaller(httpClient, budget)
 
 		const loadRows = (orgId: OrgId) =>
 			dbExecute((db) =>
@@ -524,7 +482,10 @@ export class ExternalDataSourceService extends Context.Service<
 			const { orgId, id } = source
 			// Strictly after the last refresh, so "seen by the latest refresh" never ties with an older one.
 			const clock = yield* Clock.currentTimeMillis
-			const now = previousRefreshAt === null ? clock : Math.max(clock, previousRefreshAt + 1)
+			const now =
+				previousRefreshAt === null
+					? clock
+					: Num.ReducerMax.combine(clock, Num.increment(previousRefreshAt))
 			const entries: ReadonlyArray<CatalogEntry> = Arr.take(catalog.entries, MAX_CATALOG_ENTRIES)
 			yield* Effect.annotateCurrentSpan({ "maple.data_source.catalog_entries": entries.length })
 			yield* dbExecute((db) =>
@@ -618,7 +579,7 @@ export class ExternalDataSourceService extends Context.Service<
 			})
 			const driver = yield* driverFor(row.kind)
 			const connection = yield* connectionFor(row)
-			const catalog = yield* callSource(row, driver.catalog(connection, contextFor(row))).pipe(
+			const catalog = yield* callSource(row, (context) => driver.catalog(connection, context)).pipe(
 				Effect.timeoutOrElse({
 					duration: CATALOG_TIMEOUT,
 					orElse: () =>
@@ -677,7 +638,7 @@ export class ExternalDataSourceService extends Context.Service<
 		) =>
 			Effect.gen(function* () {
 				const started = yield* Clock.currentTimeMillis
-				const outcome = yield* callSource(row, driver.test(connection, contextFor(row))).pipe(
+				const outcome = yield* callSource(row, (context) => driver.test(connection, context)).pipe(
 					Effect.timeoutOrElse({
 						duration: TEST_TIMEOUT,
 						orElse: () =>
@@ -690,7 +651,8 @@ export class ExternalDataSourceService extends Context.Service<
 					}),
 					Effect.result,
 				)
-				const latencyMs = (yield* Clock.currentTimeMillis) - started
+				const currentTimeMs = yield* Clock.currentTimeMillis
+				const latencyMs = Num.subtract(currentTimeMs, started)
 				return outcome._tag === "Success"
 					? ({
 							ok: true,
@@ -1120,10 +1082,13 @@ export class ExternalDataSourceService extends Context.Service<
 				input.granularitySeconds ?? defaultGranularitySeconds(input.startMs, input.endMs)
 			if (
 				!(granularitySeconds >= 1) ||
-				(input.endMs - input.startMs) / 1000 / granularitySeconds > MAX_TIME_BUCKETS
+				Num.divideUnsafe(
+					Num.divideUnsafe(Num.subtract(input.endMs, input.startMs), 1000),
+					granularitySeconds,
+				) > MAX_TIME_BUCKETS
 			) {
 				return yield* new DataSourceValidationError({
-					message: `A ${Math.round(granularitySeconds)}s granularity over this window makes more than ${MAX_TIME_BUCKETS} time buckets; use a coarser granularity or a shorter window.`,
+					message: `A ${Num.round(granularitySeconds, 0)}s granularity over this window makes more than ${MAX_TIME_BUCKETS} time buckets; use a coarser granularity or a shorter window.`,
 					field: "granularitySeconds",
 				})
 			}
@@ -1161,13 +1126,13 @@ export class ExternalDataSourceService extends Context.Service<
 					executed: false,
 				} satisfies DataSourceQueryResult
 			}
-			const table = yield* callSource(row, prepared.run(contextFor(row))).pipe(
+			const table = yield* callSource(row, (context) => prepared.run(context)).pipe(
 				Effect.timeoutOrElse({
 					duration: Duration.millis(limits.timeoutMs),
 					orElse: () =>
 						Effect.fail(
 							new DataSourceTimeoutError({
-								message: `The query did not finish within ${limits.timeoutMs / 1000} seconds`,
+								message: `The query did not finish within ${Num.divideUnsafe(limits.timeoutMs, 1000)} seconds`,
 								timeoutMs: limits.timeoutMs,
 							}),
 						),
@@ -1178,7 +1143,7 @@ export class ExternalDataSourceService extends Context.Service<
 			)
 			if (new TextEncoder().encode(encoded).length > limits.maxBytes) {
 				return yield* new DataSourceLimitError({
-					message: `The result is larger than ${Math.round(limits.maxBytes / 1_000_000)} MB; select fewer or narrower columns, or aggregate.`,
+					message: `The result is larger than ${Num.round(Num.divideUnsafe(limits.maxBytes, 1_000_000), 0)} MB; select fewer or narrower columns, or aggregate.`,
 				})
 			}
 			if (table.rows.length > limits.maxRows) {

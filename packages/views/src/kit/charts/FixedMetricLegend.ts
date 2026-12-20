@@ -1,6 +1,4 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { Array as Arr } from "effect"
 import type { FixedMetricSeries } from "../../charts/fixed-metric-series"
 import { HStack } from "../Stack"
@@ -13,7 +11,7 @@ import { Typography } from "../Typography"
 export { latencySeries } from "../../charts/fixed-metric-legend"
 
 export const FixedMetricLegend = <M>(h: Html.H<M>, series: ReadonlyArray<FixedMetricSeries>) =>
-	HStack(h, { align: "stretch", wrap: true, className: "gap-x-3 gap-y-0.5 pt-2 text-xs" }).children(
+	HStack(h, { align: "stretch", wrap: true, className: "gap-x-4 gap-y-1 pt-2 text-2xs" }).children(
 		Arr.map(series, (entry) =>
 			HStack(h, {
 				gap: "1.5",
@@ -24,7 +22,12 @@ export const FixedMetricLegend = <M>(h: Html.H<M>, series: ReadonlyArray<FixedMe
 			})
 				.key(entry.key)
 				.children(
-					Swatch(h, { color: entry.color, dashed: entry.dashed }),
+					Swatch(h, {
+						color: entry.color,
+						dashed: entry.dashed,
+						round: true,
+						className: "size-1.5",
+					}),
 					Typography(h, { truncate: true }).children(entry.label),
 				),
 		),

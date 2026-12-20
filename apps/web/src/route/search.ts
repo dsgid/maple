@@ -17,6 +17,7 @@ import {
 	PrReviewSeverity,
 	VcsRepositoryId,
 } from "@maple/domain/http"
+import { SmartAlertsShadowDecisionKind } from "@maple/domain/smart-alerts-shadow"
 import { PushSourcePlatform } from "@maple/primitives"
 import {
 	FunnelBreakdownBy,
@@ -30,7 +31,8 @@ import {
 } from "@maple/query-model"
 import { TOOL_METRICS, TOOL_PERCENTILES } from "@maple/web-data/lib/tool-analytics"
 import { VARIABLE_PARAM_PREFIX } from "./dashboard-controls"
-import { HUB_SORTS, HUB_VIEWS, LEGACY_HUB_VIEWS, SEVERITY_FILTERS } from "../native/pages/errors/hub-params"
+import { FRAMEWORK_IDS } from "../kit/sdk-snippets"
+import { HUB_SORTS, HUB_VIEWS, LEGACY_HUB_VIEWS, SEVERITY_FILTERS } from "../pages/errors/hub-params"
 
 /**
  * A string as a link wrote it. The search format reads an unquoted `404`, `true` or `null` as
@@ -302,6 +304,21 @@ export const ServiceMapSearch = Schema.Struct({
 	...TimeRangeSearchFields,
 })
 
+const optionalSupportedLiteral = <const Values extends ReadonlyArray<string>>(values: Values) =>
+	Schema.optional(
+		Schema.Union([
+			Schema.Literals(values),
+			LenientString.pipe(
+				Schema.decodeTo(Schema.Undefined, {
+					decode: SchemaGetter.transform(() => undefined),
+					encode: SchemaGetter.forbidden(() => "Only supported values can be encoded"),
+				}),
+			),
+		]),
+	)
+
+const INGESTION_SETUP_TABS = ["install", "instrument", "agent"] as const
+
 const settingsSearchFields = {
 	checkout: Schema.optional(Schema.Literal("complete")),
 	range: StringParam,
@@ -317,6 +334,9 @@ const settingsSearchFields = {
 	affected: StringParam,
 	request: StringParam,
 	entry: StringParam,
+	// Ingestion deep links from empty states: preselect a supported framework or setup tab.
+	framework: optionalSupportedLiteral(FRAMEWORK_IDS),
+	setupTab: optionalSupportedLiteral(INGESTION_SETUP_TABS),
 	// Data sources deep links from `/integrations`: one source, or the connect form of a kind.
 	source: StringParam,
 	connect: Schema.optional(Schema.Literals(DATA_SOURCE_KINDS)),
@@ -397,6 +417,17 @@ export const AlertsScheduleSearch = Schema.Struct({})
 
 /** `/alerts/escalation-chains/new` and `/:chainId`. */
 export const AlertsEscalationChainSearch = Schema.Struct({})
+
+/** `/alerts/flows/new`: `template` opens a template's graph; `fromRule` seeds it from one rule. */
+export const AlertFlowNewSearch = Schema.Struct({
+	template: StringParam,
+	fromRule: StringParam,
+})
+
+/** `/alerts/smart`: `decision` keeps the list to one kind of shadow decision. */
+export const SmartAlertsSearch = Schema.Struct({
+	decision: Schema.optional(SmartAlertsShadowDecisionKind),
+})
 
 /** `/settings/ingestion/rules/new`: `template` prefills the editor from an empty-state template. */
 export const IngestRuleNewSearch = Schema.Struct({
@@ -501,6 +532,8 @@ export const MetricSearch = Schema.Struct({
 	bd: StringParam,
 	/** A histogram's chart: absent is the aggregation's line, `distribution` the bucket heatmap. */
 	display: Schema.optional(Schema.Literals(["distribution"])),
+	/** The line chart also draws the window before this one. */
+	compare: Schema.optional(Schema.Literals(["previous_period"])),
 	...TimeRangeSearchFields,
 })
 
@@ -523,6 +556,14 @@ export const ServiceSearch = Schema.Struct({
 	/** The open deploy's environment, when its commit shipped to several. */
 	deployEnv: StringParam,
 	environments: OptionalStringArrayParam,
+	/** The Profiles tab's sample type, and its unit where one type came in two. */
+	profileType: StringParam,
+	profileUnit: StringParam,
+	/** The Profiles tab's filters: one process, pod and thread, and one `key=value` attribute. */
+	profileInstance: StringParam,
+	profilePod: StringParam,
+	profileThread: StringParam,
+	profileAttr: StringParam,
 	...TimeRangeSearchFields,
 })
 
@@ -553,6 +594,8 @@ export const AgentSessionsSearch = Schema.Struct({
 	models: OptionalStringArrayParam,
 	agents: OptionalStringArrayParam,
 	tools: OptionalStringArrayParam,
+	providers: OptionalStringArrayParam,
+	operations: OptionalStringArrayParam,
 	q: StringParam,
 	hasErrors: BooleanParam,
 	grouped: BooleanParam,
@@ -724,7 +767,7 @@ const attributeFilterParamFields = {
 	key: Schema.String,
 	value: Schema.String,
 	// Inside a JSON param: an unset key is absent, never undefined.
-	matchMode: Schema.optionalKey(Schema.Literals(["contains", "exists", "gt", "gte", "lt", "lte"])),
+	matchMode: Schema.optionalKey(Schema.Literals(["contains", "has", "exists", "gt", "gte", "lt", "lte"])),
 	negated: Schema.optionalKey(Schema.Union([Schema.Boolean, BooleanFromStringParam])),
 }
 
@@ -744,6 +787,11 @@ export const LogsSearch = Schema.Struct({
 	excludedSeverities: OptionalStringArrayParam,
 	excludedDeploymentEnvs: OptionalStringArrayParam,
 	excludedNamespaces: OptionalStringArrayParam,
+	/** A severity floor: only logs whose severity number is this or above. */
+	minSeverity: NumberParam,
+	/** Exact OTel event names, and the events view (only records with an event name). */
+	eventNames: OptionalStringArrayParam,
+	eventsOnly: Schema.optional(Schema.Union([Schema.Boolean, BooleanFromStringParam])),
 	attrs: OptionalStringArrayParam,
 	/** The advanced filter's clause; the facet params it sets are synced into their own params. */
 	whereClause: StringParam,
@@ -796,6 +844,14 @@ export const UsersSearch = Schema.Struct({
 	groups: OptionalStringArrayParam,
 	/** `group`: one row per `identify()` group instead of per user. */
 	groupBy: Schema.optional(Schema.Literal("group")),
+	/** The services the analytics view is narrowed to, under the namespaces in effect. */
+	services: OptionalStringArrayParam,
+	/** `analytics`: active users, retention and engagement instead of the directory. */
+	view: Schema.optional(Schema.Literal("analytics")),
+	/** The retention grid's cohort interval on the analytics view; absent is `week`. */
+	retention: Schema.optional(Schema.Literals(["day", "week", "month"])),
+	/** The lifecycle chart's bucket on the analytics view; absent is `day`. */
+	lifecycle: Schema.optional(Schema.Literals(["day", "week", "month"])),
 	...TimeRangeSearchFields,
 })
 
@@ -810,6 +866,18 @@ export const UserDetailSearch = Schema.Struct({
 	...TimeRangeSearchFields,
 })
 
+/** The services table's sortable columns. */
+export const ServicesSortKey = Schema.Literals([
+	"serviceName",
+	"p50LatencyMs",
+	"p95LatencyMs",
+	"p99LatencyMs",
+	"errorRate",
+	"throughput",
+	"lastDeploy",
+])
+export type ServicesSortKey = typeof ServicesSortKey.Type
+
 export const ServicesSearch = Schema.Struct({
 	environments: OptionalStringArrayParam,
 	namespaces: OptionalStringArrayParam,
@@ -819,6 +887,8 @@ export const ServicesSearch = Schema.Struct({
 	excludedCommitShas: OptionalStringArrayParam,
 	health: Schema.optional(Schema.Literals(["healthy", "degraded", "unhealthy"])),
 	groupBy: Schema.optional(Schema.Literals(["namespace", "environment"])),
+	sortBy: Schema.optional(ServicesSortKey),
+	sortDir: SortDirParam,
 	...TimeRangeSearchFields,
 })
 
@@ -835,6 +905,9 @@ export const TracesSearch = Schema.Struct({
 	rootOnly: Schema.optional(Schema.Union([Schema.Boolean, BooleanFromStringParam])),
 	hideNoise: Schema.optional(Schema.Union([Schema.Boolean, BooleanFromStringParam])),
 	minSpanCount: Schema.optional(Schema.Union([Schema.Number, Schema.NumberFromString])),
+	maxSpanCount: Schema.optional(Schema.Union([Schema.Number, Schema.NumberFromString])),
+	/** `missing`: only traces whose root span was never stored. `any`: those beside the rest. */
+	root: Schema.optional(Schema.Literals(["missing", "any"])),
 	whereClause: StringParam,
 	attributeFilters: Schema.optional(Schema.Array(AttributeFilterParam)),
 	resourceAttributeFilters: Schema.optional(Schema.Array(AttributeFilterParam)),
@@ -852,7 +925,7 @@ export const TracesSearch = Schema.Struct({
 	excludedNamespaces: OptionalStringArrayParam,
 	excludedHttpMethods: OptionalStringArrayParam,
 	excludedHttpStatusCodes: OptionalStringArrayParam,
-	sortBy: Schema.optional(Schema.Literals(["timestamp", "durationMs"])),
+	sortBy: Schema.optional(Schema.Literals(["timestamp", "durationMs", "spanCount"])),
 	sortDir: SortDirParam,
 	...TimeRangeSearchFields,
 })
@@ -1024,6 +1097,9 @@ export const InfraGcpSearch = Schema.Struct({
 export const InfraHostsSearch = Schema.Struct({
 	q: StringParam,
 	scope: Schema.optional(Schema.Literals(["saturated", "elevated", "stale"])),
+	osTypes: OptionalStringArrayParam,
+	arches: OptionalStringArrayParam,
+	clouds: OptionalStringArrayParam,
 	...TimeRangeSearchFields,
 })
 
@@ -1085,7 +1161,10 @@ export const InfraGcpResourceSearch = Schema.Struct({
 	...TimeRangeSearchFields,
 })
 
-export const InfraKubernetesNodeSearch = Schema.Struct(TimeRangeSearchFields)
+export const InfraKubernetesNodeSearch = Schema.Struct({
+	cluster: StringParam,
+	...TimeRangeSearchFields,
+})
 
 export const InfraKubernetesPodSearch = Schema.Struct({
 	namespace: StringParam,
@@ -1247,6 +1326,10 @@ export const SecurityCloudFindingSearch = Schema.Struct({
 	id: StringParam,
 })
 export type SecurityCloudFindingSearch = typeof SecurityCloudFindingSearch.Type
+
+/** `/deployments`: `id` names the deploy the detail shows; without it, the newest. */
+export const DeploymentsSearch = Schema.Struct({ id: StringParam })
+export type DeploymentsSearch = typeof DeploymentsSearch.Type
 
 /**
  * `/security/detections/new`: `detectionId` edits that detection. The rest prefill a new one: a

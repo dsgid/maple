@@ -1,9 +1,10 @@
 import { cellText } from "./series/breakdown-rows"
 import { EMPTY_VALUE } from "@maple/ui/lib/format"
-import { Option, Array as Arr, Record as Rec } from "effect"
+import { Number as Num, Option, Array as Arr, Record as Rec } from "effect"
 import { type CategoricalBin, ChartSpec, ChartTooltip, type NumericBin } from "./chart-spec"
 import { formatBound } from "./histogram-format"
 import { resolveColor, type ThemeColors } from "./theme-colors"
+import { asFiniteNumber } from "./timeseries-rows"
 
 // The query-builder histogram's view. Definitions are in ./definitions/histogram.ts.
 
@@ -22,11 +23,6 @@ export interface HistogramChartInputs {
 
 const DEFAULT_BIN_COUNT = 30
 export const HISTOGRAM_BAR_TOKEN = "--chart-1"
-
-const asFiniteNumber = (value: unknown): number => {
-	const parsed = typeof value === "number" ? value : Number(value)
-	return Number.isFinite(parsed) ? parsed : 0
-}
 
 const isPrebucketed = (rows: ReadonlyArray<Record<string, unknown>>): boolean =>
 	rows.length > 0 &&
@@ -57,19 +53,22 @@ const numericBins = (
 		(value): value is number => typeof value === "number" && Number.isFinite(value),
 	)
 	if (values.length === 0) return []
-	const min = Math.min(...values)
-	const max = Math.max(...values)
-	const span = max - min
-	const width = binWidth ?? (span > 0 ? span / binCount : 1)
+	const min = Num.ReducerMin.combineAll(values)
+	const max = Num.ReducerMax.combineAll(values)
+	const span = Num.subtract(max, min)
+	const width = binWidth ?? (span > 0 ? Num.divideUnsafe(span, binCount) : 1)
 	const safeWidth = width > 0 ? width : 1
 	const counts = new Map<number, number>()
 	for (const value of values) {
-		const index = Math.min(Math.floor((value - min) / safeWidth), binCount - 1)
-		counts.set(index, (counts.get(index) ?? 0) + 1)
+		const index = Num.ReducerMin.combine(
+			Math.floor(Num.divideUnsafe(Num.subtract(value, min), safeWidth)),
+			Num.decrement(binCount),
+		)
+		counts.set(index, Num.increment(counts.get(index) ?? 0))
 	}
 	return Array.from({ length: binCount }, (_, index) => {
-		const lower = min + index * safeWidth
-		return { x1: lower, x2: lower + safeWidth, value: counts.get(index) ?? 0 }
+		const lower = Num.sum(min, Num.multiply(index, safeWidth))
+		return { x1: lower, x2: Num.sum(lower, safeWidth), value: counts.get(index) ?? 0 }
 	})
 }
 

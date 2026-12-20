@@ -16,10 +16,15 @@ import {
 } from "@maple/domain/http/v2"
 import { redactUrlCredentials } from "@maple/domain/url-redaction"
 import type { V2ScrapeTarget, V2ScrapeTargetCheck } from "@maple/domain/http/v2"
-import { Effect, Array as Arr } from "effect"
+import { DateTime, Number as Num, Effect, Array as Arr } from "effect"
 import { auditDiff, redactAuditUrl } from "@/routes/v2/audit-changes"
+import { toCamelKeys, toSnakeKeys } from "@/routes/v2/wire-keys"
 import { recordHttpAudit } from "@maple/backend/services/audit/AuditLogService"
 import { ScrapeTargetsService } from "@maple/backend/services/integrations/ScrapeTargetsService"
+import {
+	ScrapeTargetRuntimeService,
+	createAndProbeScrapeTarget,
+} from "@maple/backend/services/integrations/ScrapeTargetRuntimeService"
 import * as Policy from "@maple/domain/policy"
 import { timestampMs } from "@maple/backend/platform/time"
 
@@ -41,25 +46,8 @@ const forReader = (target: V2ScrapeTarget, canManage: boolean): V2ScrapeTarget =
 	canManage ? target : { ...target, url: redactUrlCredentials(target.url, SCRAPE_TARGET_REDACTED_VALUE) }
 
 const toV2ScrapeTarget = (target: ScrapeTargetResponse): V2ScrapeTarget => ({
-	id: target.id,
 	object: "scrape_target",
-	name: target.name,
-	service_name: target.serviceName,
-	url: target.url,
-	target_type: target.targetType,
-	organization: target.organization,
-	include_branches: target.includeBranches,
-	exclude_branches: target.excludeBranches,
-	scrape_interval_seconds: target.scrapeIntervalSeconds,
-	labels_json: target.labelsJson,
-	auth_type: target.authType,
-	has_credentials: target.hasCredentials,
-	managed_by: target.managedBy,
-	enabled: target.enabled,
-	last_scrape_at: target.lastScrapeAt,
-	last_scrape_error: target.lastScrapeError,
-	created_at: target.createdAt,
-	updated_at: target.updatedAt,
+	...toSnakeKeys(target),
 })
 
 /** Update-payload fields diffable through the wire shape; credentials never appear. */
@@ -86,6 +74,7 @@ const targetAuditDiff = auditDiff({
 export const HttpV2ScrapeTargetsLive = HttpApiBuilder.group(MapleApiV2, "scrapeTargets", (handlers) =>
 	Effect.gen(function* () {
 		const service = yield* ScrapeTargetsService
+		const runtime = yield* ScrapeTargetRuntimeService
 
 		return handlers
 			.handle("list", ({ query }) =>
@@ -114,48 +103,11 @@ export const HttpV2ScrapeTargetsLive = HttpApiBuilder.group(MapleApiV2, "scrapeT
 					yield* Policy.check(tenant.permissions, "scrape_targets:manage", (denial) =>
 						V2InsufficientPermissions.make(denial.message),
 					)
-					const created = yield* service.create(
+					const created = yield* createAndProbeScrapeTarget(
+						service,
+						runtime,
 						tenant.orgId,
-						new CreateScrapeTargetRequest({
-							name: payload.name,
-							...(payload.url !== undefined ? { url: payload.url } : undefined),
-							...(payload.target_type !== undefined
-								? { targetType: payload.target_type }
-								: undefined),
-							...(payload.organization !== undefined
-								? { organization: payload.organization }
-								: undefined),
-							...(payload.include_branches !== undefined
-								? {
-										includeBranches: payload.include_branches,
-									}
-								: undefined),
-							...(payload.exclude_branches !== undefined
-								? {
-										excludeBranches: payload.exclude_branches,
-									}
-								: undefined),
-							...(payload.scrape_interval_seconds !== undefined
-								? {
-										scrapeIntervalSeconds: payload.scrape_interval_seconds,
-									}
-								: undefined),
-							...(payload.labels_json !== undefined
-								? { labelsJson: payload.labels_json }
-								: undefined),
-							...(payload.auth_type !== undefined
-								? { authType: payload.auth_type }
-								: undefined),
-							...(payload.service_name !== undefined
-								? { serviceName: payload.service_name }
-								: undefined),
-							...(payload.auth_credentials !== undefined
-								? {
-										authCredentials: payload.auth_credentials,
-									}
-								: undefined),
-							...(payload.enabled !== undefined ? { enabled: payload.enabled } : undefined),
-						}),
+						new CreateScrapeTargetRequest(toCamelKeys(payload)),
 					)
 
 					yield* recordHttpAudit("scrape_target.created", {
@@ -176,43 +128,7 @@ export const HttpV2ScrapeTargetsLive = HttpApiBuilder.group(MapleApiV2, "scrapeT
 					const updated = yield* service.update(
 						tenant.orgId,
 						params.id,
-						new UpdateScrapeTargetRequest({
-							...(payload.name !== undefined ? { name: payload.name } : undefined),
-							...(payload.url !== undefined ? { url: payload.url } : undefined),
-							...(payload.organization !== undefined
-								? { organization: payload.organization }
-								: undefined),
-							...(payload.include_branches !== undefined
-								? {
-										includeBranches: payload.include_branches,
-									}
-								: undefined),
-							...(payload.exclude_branches !== undefined
-								? {
-										excludeBranches: payload.exclude_branches,
-									}
-								: undefined),
-							...(payload.scrape_interval_seconds !== undefined
-								? {
-										scrapeIntervalSeconds: payload.scrape_interval_seconds,
-									}
-								: undefined),
-							...(payload.labels_json !== undefined
-								? { labelsJson: payload.labels_json }
-								: undefined),
-							...(payload.auth_type !== undefined
-								? { authType: payload.auth_type }
-								: undefined),
-							...(payload.service_name !== undefined
-								? { serviceName: payload.service_name }
-								: undefined),
-							...(payload.auth_credentials !== undefined
-								? {
-										authCredentials: payload.auth_credentials,
-									}
-								: undefined),
-							...(payload.enabled !== undefined ? { enabled: payload.enabled } : undefined),
-						}),
+						new UpdateScrapeTargetRequest(toCamelKeys(payload)),
 					)
 
 					// Read-then-write with no CAS: a concurrent update can make `before`
@@ -248,7 +164,7 @@ export const HttpV2ScrapeTargetsLive = HttpApiBuilder.group(MapleApiV2, "scrapeT
 					yield* Policy.check(tenant.permissions, "scrape_targets:manage", (denial) =>
 						V2InsufficientPermissions.make(denial.message),
 					)
-					const result = yield* service.probe(tenant.orgId, params.id)
+					const result = yield* runtime.probe(tenant.orgId, params.id)
 
 					return {
 						object: "scrape_target.probe_result" as const,
@@ -277,11 +193,15 @@ export const HttpV2ScrapeTargetsLive = HttpApiBuilder.group(MapleApiV2, "scrapeT
 								Effect.map((rows): ReadonlyArray<V2ScrapeTargetCheck> =>
 									Arr.map(rows, (row) => ({
 										object: "scrape_target.check" as const,
-										timestamp: timestamp(new Date(row.checkedAt).toISOString()),
+										timestamp: timestamp(
+											DateTime.formatIso(DateTime.makeUnsafe(row.checkedAt)),
+										),
 										success: row.error === null,
 										sub_target_key: row.subTargetKey === "" ? null : row.subTargetKey,
 										duration_seconds:
-											row.durationMs === null ? null : row.durationMs / 1000,
+											row.durationMs === null
+												? null
+												: Num.divideUnsafe(row.durationMs, 1000),
 										samples_scraped: row.samplesScraped,
 										samples_post_metric_relabeling: row.samplesPostRelabel,
 										message: row.error,

@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as CH from "@maple/query-engine/ch"
-import { Array as Arr, Schema, String as Str } from "effect"
+import { DateTime, Array as Arr, Schema, String as Str } from "effect"
 import schemaSql from "@maple/local-server/schema/local-schema.sql" with { type: "text" }
 import { Chdb } from "@maple/local-server/chdb"
 import { decodeJsonEachRow } from "@maple/local-server/chdb-rows"
@@ -15,7 +15,8 @@ import { describeWithChdb } from "./libchdb-test-support"
 
 const DAY_MS = 86_400_000
 const ORG = "org_facets_retention"
-const iso = (ms: number) => Str.slice(0, 19)(Str.replace("T", " ")(new Date(ms).toISOString()))
+const iso = (ms: number) =>
+	Str.slice(0, 19)(Str.replace("T", " ")(DateTime.formatIso(DateTime.makeUnsafe(ms))))
 const asJsonEachRow = (sql: string) => Str.replace(/\s+FORMAT\s+\w+\s*$/, "")(sql) + "\nFORMAT JSONEachRow"
 
 const decodeFacets = decodeJsonEachRow(
@@ -28,7 +29,7 @@ const decodeStats = decodeJsonEachRow(
 describeWithChdb("trace facets past the rollup's retention", () => {
 	let root = ""
 	let db: Chdb
-	const nowMs = Date.now()
+	const nowMs = DateTime.nowUnsafe().epochMilliseconds
 	// One root span 45 days back (kept by a 90-day period) and one a day back.
 	const oldMs = nowMs - 45 * DAY_MS
 	const recentMs = nowMs - DAY_MS
@@ -59,16 +60,18 @@ describeWithChdb("trace facets past the rollup's retention", () => {
 	})
 
 	test("facets count hours the rollup has dropped from the raw rows", () => {
-		const sql = CH.compileUnionUnsafe(CH.tracesFacetsQuery({ facet: "service" }), params).sql
-		const rows = decodeFacets(db.query(asJsonEachRow(sql)))
-		expect(Arr.map(rows, (r) => [r.name, Number(r.count)])).toEqual([["api", 2]])
-	})
-
-	test("duration stats see the dropped hour's spans", () => {
-		const sql = CH.compileUnsafe(CH.tracesDurationStatsQuery({}), params).sql
-		const [stats] = decodeStats(db.query(asJsonEachRow(sql)))
-		expect(Number(stats?.minDurationMs)).toBe(100)
-		expect(Number(stats?.maxDurationMs)).toBe(900)
+		{
+			const sql = CH.compileUnionUnsafe(CH.tracesFacetsQuery({ facet: "service" }), params).sql
+			const rows = decodeFacets(db.query(asJsonEachRow(sql)))
+			expect(Arr.map(rows, (r) => [r.name, Number(r.count)])).toEqual([["api", 2]])
+		}
+		{
+			// duration stats see the dropped hour's spans
+			const sql = CH.compileUnsafe(CH.tracesDurationStatsQuery({}), params).sql
+			const [stats] = decodeStats(db.query(asJsonEachRow(sql)))
+			expect(Number(stats?.minDurationMs)).toBe(100)
+			expect(Number(stats?.maxDurationMs)).toBe(900)
+		}
 	})
 })
 
@@ -78,7 +81,7 @@ const decodePeriods = decodeJsonEachRow(Schema.Struct({ days: CH.CHNumber, trace
 describeWithChdb("trace facets keep each source's period", () => {
 	let root = ""
 	let db: Chdb
-	const nowMs = Date.now()
+	const nowMs = DateTime.nowUnsafe().epochMilliseconds
 	const hourMs = Math.floor((nowMs - 2 * DAY_MS) / 3_600_000) * 3_600_000
 	const params = { orgId: ORG, startTime: iso(nowMs - 7 * DAY_MS), endTime: iso(nowMs) }
 	const insertRoots = (rows: ReadonlyArray<readonly [ms: number, traceId: string, days: number]>) =>
@@ -122,9 +125,8 @@ describeWithChdb("trace facets keep each source's period", () => {
 			[7, 1],
 			[30, 1],
 		])
-	})
 
-	test("facets sum the period rows of an hour", () => {
+		// facets sum the period rows of an hour
 		const sql = CH.compileUnionUnsafe(CH.tracesFacetsQuery({ facet: "service" }), params).sql
 		const rows = decodeFacets(db.query(asJsonEachRow(sql)))
 		// t-expired still sits in the local trace_list_mv, whose TTL is fixed at 30 days, but its

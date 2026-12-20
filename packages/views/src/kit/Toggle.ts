@@ -1,15 +1,13 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import type { VariantProps } from "@maple/ui/lib/variants"
-import { toggleVariants } from "../ui/toggle.styles"
+import { toggleVariants } from "./toggle.styles"
 
 // `Toggle` (Effect UI): a two-state pressed button, alone or as a segment, as `../ui/toggle`.
 // Controlled: the owner keeps `isPressed` and flips it on `onClick`.
 
-export { segmentItemHeight } from "../ui/toggle.helpers"
+export { segmentItemHeight } from "./toggle.helpers"
 
 export type TogglePrimitiveOptions<M> = Readonly<{
 	isPressed: boolean

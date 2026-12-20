@@ -1,0 +1,36 @@
+/** The Supabase list on fixture data, for its tests and lab entries: no API, no writes. */
+import { Effect, Layer } from "effect"
+import { appRequestsLayer } from "../../../app-requests"
+
+import { SupabaseStatus } from "../../../queries/integrations"
+import {
+	ListSupabaseLogIssues,
+	ListSupabaseProjects,
+	ReadSupabaseFleetInsights,
+	RefreshSupabase,
+	RefreshSupabaseStatus,
+	RetrySupabaseInsights,
+	RetrySupabaseIssues,
+} from "../../../queries/supabase"
+import { fixtureInfraWindow } from "../../infra/hosts-list/fixtures"
+import { answerEffect } from "../railway-list/fixtures"
+import { NOW, type SupabaseAnswers } from "./fixture-data"
+
+const supabaseData = (answers: SupabaseAnswers) =>
+	Layer.mergeAll(
+		fixtureInfraWindow(NOW),
+		SupabaseStatus.toLayer(() => answerEffect(answers.status)),
+		ListSupabaseProjects.toLayer(() => answerEffect(answers.projects)),
+		ListSupabaseLogIssues.toLayer(() => answerEffect(answers.issues)),
+		ReadSupabaseFleetInsights.toLayer(() =>
+			answers.insights === undefined ? Effect.never : Effect.succeed(answers.insights),
+		),
+		RefreshSupabase.toLayer(() => Effect.void),
+		RefreshSupabaseStatus.toLayer(() => Effect.void),
+		RetrySupabaseIssues.toLayer(() => Effect.void),
+		RetrySupabaseInsights.toLayer(() => Effect.void),
+	)
+
+/** The reads with the real app requests, for the shell lab's island. */
+export const supabaseIslandLayers = (answers: SupabaseAnswers) =>
+	[supabaseData(answers), ...appRequestsLayer] as const

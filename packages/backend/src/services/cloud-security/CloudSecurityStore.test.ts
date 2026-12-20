@@ -1,9 +1,9 @@
 import { afterEach, assert, describe, it } from "@effect/vitest"
-import { Array as Arr, ConfigProvider, Effect, Layer, Option, Order, Result, Schema } from "effect"
+import { DateTime, Array as Arr, ConfigProvider, Effect, Layer, Option, Order, Result, Schema } from "effect"
 import { HttpClient } from "effect/http"
 import { AwsAccountId, AwsRegion, GcpLocation, GcpProjectId, OrgId, UserId } from "@maple/primitives"
 import { Env } from "@maple/backend/platform/Env"
-import { cleanupTestDbs, createTestDb, type TestDb } from "@maple/backend/testing/test-pglite"
+import { cleanupTestDbs, createTestDb, useFreshTestDb, type TestDb } from "@maple/backend/testing/test-pglite"
 import { AwsConnectionService } from "../integrations/AwsConnectionService"
 import { GcpConnectorService } from "../integrations/GcpConnectorService"
 import { MAPLE_TEST_OIDC_KEY, makeFakeAws } from "../integrations/aws/fake-aws"
@@ -15,6 +15,8 @@ import {
 	CloudSecurityStore,
 } from "./CloudSecurityStore"
 
+const freshDb = useFreshTestDb()
+// The test that changes the schema needs a separate database.
 const trackedDbs: TestDb[] = []
 afterEach(() => cleanupTestDbs(trackedDbs))
 
@@ -40,8 +42,7 @@ const region = Schema.decodeSync(AwsRegion)("us-east-1")
 
 const queryRows = <T>(db: TestDb, sql: string) => db.pglite.query<T>(sql).then((result) => result.rows)
 
-const makeWorld = () => {
-	const testDb = createTestDb(trackedDbs)
+const makeWorld = (testDb = freshDb()) => {
 	const layer = Layer.mergeAll(
 		CloudSecurityStore.layer,
 		Layer.effect(AwsConnectionService, AwsConnectionService.make),
@@ -243,7 +244,7 @@ describe("CloudSecurityStore", () => {
 	})
 
 	it.effect("drops a GCP connector's findings and states with the connector, and keeps AWS rows", () => {
-		const world = makeWorld()
+		const world = makeWorld(createTestDb(trackedDbs))
 		return Effect.gen(function* () {
 			const store = yield* CloudSecurityStore
 			const gcp = yield* GcpConnectorService
@@ -255,31 +256,33 @@ describe("CloudSecurityStore", () => {
 				projectId: project,
 				logsEnabled: true,
 				metricsEnabled: false,
-				securityEnabled: false,
+				securityEnabled: true,
 			})
 			const location = Schema.decodeSync(GcpLocation)("global")
-			const scc: CloudFindingWrite = {
-				...finding(aws, orgId),
-				provider: "gcp",
-				connectionId: connector.id,
-				accountId: project,
-				region: location,
-				source: "security_command_center",
-				findingId: "organizations/1/sources/2/locations/global/findings/abc",
-			}
-			yield* store.upsertFindings([finding(aws, orgId), scc], 1)
-			yield* store.recordServiceState({
+			const feed = {
 				orgId,
 				provider: "gcp",
 				connectionId: connector.id,
+				securityGeneration: 0,
 				region: location,
 				source: "security_command_center",
+			} as const
+			const scc: CloudFindingWrite = {
+				...finding(aws, orgId),
+				...feed,
+				accountId: project,
+				findingId: "organizations/1/sources/2/locations/global/findings/abc",
+			}
+			const state = {
+				...feed,
 				state: "enabled",
 				cursorAt: null,
 				windowMs: null,
 				lastError: null,
 				checkedAt: 1,
-			})
+			} as const
+			yield* store.upsertFindings([finding(aws, orgId), scc], 1)
+			yield* store.recordServiceState(state)
 			const gcpOnly = yield* store.listFindings(
 				orgId,
 				{ status: "active", providers: ["gcp"] },
@@ -289,19 +292,69 @@ describe("CloudSecurityStore", () => {
 				Arr.map(gcpOnly.rows, (row) => [row.provider, row.source]),
 				[["gcp", "security_command_center"]],
 			)
+			// Fail the second delete. Neither the first delete nor the generation bump may commit.
+			yield* Effect.promise(() =>
+				world.testDb.pglite.exec(`
+				CREATE FUNCTION reject_state_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN RAISE EXCEPTION 'state delete failed'; END $$;
+				CREATE TRIGGER reject_state_delete BEFORE DELETE ON cloud_security_service_states
+				FOR EACH ROW EXECUTE FUNCTION reject_state_delete()
+			`),
+			)
+			const failure = yield* Effect.result(gcp.update(orgId, connector.id, { securityEnabled: false }))
+			assert.isTrue(Result.isFailure(failure))
+			assert.strictEqual((yield* gcp.status(orgId)).connectors[0]?.securityEnabled, true)
+			assert.isTrue(yield* store.recordServiceState(state))
+			assert.deepStrictEqual(
+				yield* store.listFindings(
+					orgId,
+					{ status: "active", providers: ["gcp"] },
+					{ limit: 10, offset: 0 },
+				),
+				gcpOnly,
+			)
+			yield* Effect.promise(() =>
+				world.testDb.pglite.exec("DROP TRIGGER reject_state_delete ON cloud_security_service_states"),
+			)
 			// Switching findings off clears them: nothing would close them any more.
-			yield* gcp.update(orgId, connector.id, { securityEnabled: true })
-			yield* store.upsertFindings([scc], 2)
 			yield* gcp.update(orgId, connector.id, { securityEnabled: false })
+			const refreshed = finding(aws, orgId, { title: "Refreshed" })
+			assert.isFalse(yield* store.upsertFindings([scc, refreshed], 2))
 			assert.deepStrictEqual(yield* store.serviceStates(orgId, connector.id), [])
 			assert.deepStrictEqual(
 				Arr.map(
 					(yield* store.listFindings(orgId, { status: "active" }, { limit: 10, offset: 0 })).rows,
-					(row) => row.provider,
+					(row) => [row.provider, row.title],
 				),
-				["aws"],
+				[["aws", "Refreshed"]],
 			)
-			yield* store.upsertFindings([scc], 3)
+			yield* gcp.update(orgId, connector.id, { securityEnabled: true })
+			const closed = { ...scc, findingId: "never-opened", status: "resolved" as const }
+			assert.isFalse(yield* store.upsertFindings([closed], 3))
+			assert.isTrue(yield* store.upsertFindings([{ ...closed, securityGeneration: 1 }], 3))
+			const fresh = { ...scc, securityGeneration: 1, title: "Fresh" }
+			assert.isFalse(yield* store.upsertFindings([fresh, closed], 3))
+			// A stale copy of the same finding cannot displace the new one, even in one batch.
+			assert.isFalse(yield* store.upsertFindings([fresh, scc], 3))
+			assert.isTrue(yield* store.recordServiceState({ ...state, securityGeneration: 1, checkedAt: 3 }))
+			assert.strictEqual(yield* store.resolve(feed, { except: [] }, 4), 0)
+			assert.isFalse(yield* store.recordPush(feed, 4))
+			const [current] = yield* store.serviceStates(orgId, connector.id)
+			assert.strictEqual(current?.pushedAt, null)
+			const active = yield* store.listFindings(
+				orgId,
+				{ status: "active", providers: ["gcp"] },
+				{ limit: 10, offset: 0 },
+			)
+			assert.deepStrictEqual(
+				Arr.map(active.rows, (row) => row.title),
+				["Fresh"],
+			)
+			const currentFeed = { ...feed, securityGeneration: 1 }
+			yield* store.upsertFindings([{ ...fresh, findingId: "to-prune" }], 4)
+			assert.strictEqual(yield* store.resolve(currentFeed, { only: ["to-prune"] }, 5), 1)
+			assert.strictEqual(yield* store.pruneClosed(feed, 6), 0)
+			assert.strictEqual(yield* store.pruneClosed(currentFeed, 6), 1)
 			yield* gcp.delete(orgId, connector.id)
 			assert.deepStrictEqual(yield* store.serviceStates(orgId, connector.id), [])
 			const rows = yield* Effect.promise(() =>
@@ -666,7 +719,10 @@ describe("CloudSecurityStore", () => {
 			)
 			const [first] = yield* closedAt()
 			assert.strictEqual(
-				first?.closed_at === null ? null : new Date(first?.closed_at ?? 0).getTime(),
+				first?.closed_at === null
+					? null
+					: (Option.getOrUndefined(DateTime.make(first?.closed_at ?? 0))?.epochMilliseconds ??
+							Number.NaN),
 				100,
 			)
 			yield* store.upsertFindings([finding(connection, orgId, { providerUpdatedAt: 30 })], 1000)

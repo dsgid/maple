@@ -1,9 +1,7 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { getServiceColor } from "@maple/ui/lib/colors"
 import { formatDuration, formatPercent } from "@maple/ui/lib/format"
-import { Array as Arr } from "effect"
+import { Number as Num, Array as Arr } from "effect"
 import type { ServiceShare } from "../../traces/service-shares"
 import { HStack } from "../Stack"
 import { styleText } from "../style-text"
@@ -26,7 +24,7 @@ export const ServiceSpectrumBar = <M>(h: Html.H<M>, shares: ReadonlyArray<Servic
 						"data-base-ui-tooltip-trigger": "",
 						"data-slot": "tooltip-trigger",
 						...tooltipTrigger(
-							`${share.serviceName} · ${formatDuration(share.durationMs)} · ${formatPercent(share.percent / 100)}`,
+							`${share.serviceName} · ${formatDuration(share.durationMs)} · ${formatPercent(Num.divideUnsafe(share.percent, 100))}`,
 						),
 						style: styleText({
 							width: `${share.percent}%`,

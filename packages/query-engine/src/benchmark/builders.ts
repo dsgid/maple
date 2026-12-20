@@ -33,9 +33,9 @@ import {
 	ServiceUsageRequest,
 	ServiceWorkloadsRequest,
 	WorkloadDetailSummaryRequest,
-} from "@maple/domain/http"
+} from "@maple/domain/http/query-engine"
 import { utcSecondsParam } from "../ch/tables"
-import { Array as Arr, DateTime, Effect, Result, Schema } from "effect"
+import { Number as Num, Array as Arr, DateTime, Effect, Result, Schema } from "effect"
 import type { QueryBuilderError } from "@maple-dev/effect-orm/clickhouse"
 import {
 	type BuilderFixture,
@@ -57,6 +57,27 @@ const runCompile = <A>(compiled: Effect.Effect<A, QueryBuilderError>): A => Effe
 /** The same window for builders whose bounds are `DateTime.Utc`. */
 const START_UTC = DateTime.makeUnsafe("2026-01-01T10:30:00Z")
 const END_UTC = DateTime.makeUnsafe("2026-01-03T14:15:00Z")
+const PROMQL_START_MS = DateTime.toEpochMillis(START_UTC)
+const PROMQL_END_MS = DateTime.toEpochMillis(END_UTC)
+const PROMQL_RANGE_PARAMS = { orgId: ORG_ID, startMs: PROMQL_START_MS, endMs: PROMQL_END_MS }
+const PROMQL_SELECTOR_PARAMS = {
+	...PROMQL_RANGE_PARAMS,
+	originMs: PROMQL_START_MS,
+	timeOriginMs: PROMQL_START_MS,
+}
+
+// User analytics fixtures: a quarter of days ending on the fixture window's last day; lifecycle and
+// retention look back the year the table keeps, to tell a first day.
+const USER_ANALYTICS_SCOPE = { namespaces: [], services: [] } as const
+const USER_ANALYTICS_SERVICE_SCOPE = {
+	namespaces: ["storefront"],
+	services: ["storefront-web"],
+	eventServices: ["storefront-web"],
+} as const
+const FIXTURE_END_DAY = Math.floor(Num.divideUnsafe(DateTime.toEpochMillis(END_UTC), 86_400_000))
+const USER_ANALYTICS_DAYS = { startDay: Num.subtract(FIXTURE_END_DAY, 90), endDay: FIXTURE_END_DAY }
+const USER_ANALYTICS_HISTORY = { ...USER_ANALYTICS_DAYS, historyDay: Num.subtract(FIXTURE_END_DAY, 366) }
+const USER_ANALYTICS_PARAMS = { orgId: ORG_ID }
 const SESSION_ID = "sess_0af7651916cd43dd"
 const TRACE_ID = "0af7651916cd43dd8448eb211c80319c"
 const SPAN_ID = "b7ad6b7169203331"
@@ -84,7 +105,7 @@ const USERS_NAMESPACE_SCOPE = { ...USERS_SCOPE, namespaces: ["storefront"], serv
 // routing predicate, and `routeCoverage()` in benchmark/catalog.ts requires a
 // predicate to be exercised both ways — but the stronger reason is that the two
 // paths are required to return identical numbers, so both SQL shapes belong in
-// the reviewable baseline side by side. Generated rather than written out so a
+// the catalog side by side. Generated rather than written out so a
 // fixture cannot exist for one source and not the other.
 const WEB_ANALYTICS_ALL_FILTERS = {
 	host: "maple.dev",
@@ -190,14 +211,14 @@ const webAnalyticsFixtures: ReadonlyArray<BuilderFixture> = [
 		),
 	),
 	...webAnalyticsVariants("webAnalyticsBreakdownsQuery", "default", (useProductEvents) =>
-		CH.compileUnionUnsafe(CH.webAnalyticsBreakdownsQuery({ useProductEvents }), window),
+		CH.compileUnsafe(CH.webAnalyticsBreakdownsQuery({ useProductEvents }), window),
 	),
 	// Every dimension selected at once: each branch must exclude its own filter,
 	// so this is the fixture that would catch a branch that forgot to. On the
 	// rollup variant it is also the one that shows the navigation semi-join being
 	// inlined into all twelve branches — the shape the rollup exists to make cheap.
 	...webAnalyticsVariants("webAnalyticsBreakdownsQuery", "all-dimensions-filtered", (useProductEvents) =>
-		CH.compileUnionUnsafe(
+		CH.compileUnsafe(
 			CH.webAnalyticsBreakdownsQuery({ ...WEB_ANALYTICS_ALL_FILTERS, useProductEvents }),
 			window,
 		),
@@ -284,6 +305,12 @@ const securityTelemetryFixtures: ReadonlyArray<BuilderFixture> = [
 		name: "runtimeVersionsQuery",
 		label: "default",
 		compile: () => CH.compileUnsafe(CH.runtimeVersionsQuery(), window),
+	},
+	{
+		module: "security-telemetry",
+		name: "serviceProcessRuntimesQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.serviceProcessRuntimesQuery(), { ...window, serviceName: "api" }),
 	},
 ]
 
@@ -399,7 +426,7 @@ const productEventsFixtures: ReadonlyArray<BuilderFixture> = [
 					CH.productEventsFunnelQuery({
 						steps: FUNNEL_STEPS,
 						keyBy: "person",
-						windowSeconds: 7 * 86_400,
+						windowSeconds: Num.multiply(7, 86_400),
 					}),
 				),
 				window,
@@ -415,7 +442,7 @@ const productEventsFixtures: ReadonlyArray<BuilderFixture> = [
 					CH.productEventsFunnelQuery({
 						steps: REFERRAL_STEPS,
 						keyBy: "person",
-						windowSeconds: 7 * 86_400,
+						windowSeconds: Num.multiply(7, 86_400),
 						filters: WEB_ANALYTICS_ALL_FILTERS,
 					}),
 				),
@@ -464,7 +491,7 @@ const productEventsFixtures: ReadonlyArray<BuilderFixture> = [
 					CH.productEventsFunnelBreakdownQuery({
 						steps: FUNNEL_STEPS,
 						keyBy: "person",
-						windowSeconds: 7 * 86_400,
+						windowSeconds: Num.multiply(7, 86_400),
 						breakdownBy: "utmSource",
 						limit: 10,
 					}),
@@ -482,7 +509,7 @@ const productEventsFixtures: ReadonlyArray<BuilderFixture> = [
 					CH.productEventsFunnelBreakdownQuery({
 						steps: FUNNEL_STEPS,
 						keyBy: "person",
-						windowSeconds: 7 * 86_400,
+						windowSeconds: Num.multiply(7, 86_400),
 						breakdownBy: "user:plan",
 						userPropertyFilters: [{ key: "role", value: "admin", mode: "equals" }],
 						groupPropertyFilters: [{ key: "tier", value: "gold", mode: "equals", negated: true }],
@@ -502,7 +529,7 @@ const productEventsFixtures: ReadonlyArray<BuilderFixture> = [
 					CH.productEventsFunnelBreakdownQuery({
 						steps: REFERRAL_STEPS,
 						keyBy: "user",
-						windowSeconds: 7 * 86_400,
+						windowSeconds: Num.multiply(7, 86_400),
 						breakdownBy: "attribute:plan",
 						limit: 5,
 					}),
@@ -520,7 +547,7 @@ const productEventsFixtures: ReadonlyArray<BuilderFixture> = [
 					CH.productEventsFunnelQuery({
 						steps: FUNNEL_STEPS,
 						keyBy: "group",
-						windowSeconds: 7 * 86_400,
+						windowSeconds: Num.multiply(7, 86_400),
 					}),
 				),
 				window,
@@ -536,7 +563,7 @@ const productEventsFixtures: ReadonlyArray<BuilderFixture> = [
 					CH.productEventsFunnelCoverageQuery({
 						steps: REFERRAL_STEPS,
 						keyBy: "person",
-						windowSeconds: 7 * 86_400,
+						windowSeconds: Num.multiply(7, 86_400),
 					}),
 				),
 				window,
@@ -635,7 +662,7 @@ const productEventsFixtures: ReadonlyArray<BuilderFixture> = [
 					CH.productEventsFunnelTimingQuery({
 						steps: FUNNEL_STEPS,
 						keyBy: "person",
-						windowSeconds: 7 * 86_400,
+						windowSeconds: Num.multiply(7, 86_400),
 					}),
 				),
 				window,
@@ -651,7 +678,7 @@ const productEventsFixtures: ReadonlyArray<BuilderFixture> = [
 					CH.productEventsFunnelLeaversQuery({
 						steps: FUNNEL_STEPS,
 						keyBy: "visitor",
-						windowSeconds: 7 * 86_400,
+						windowSeconds: Num.multiply(7, 86_400),
 						filters: WEB_ANALYTICS_ALL_FILTERS,
 					}),
 				),
@@ -899,6 +926,20 @@ const alertingFixtures: ReadonlyArray<BuilderFixture> = [
 			),
 	},
 	{
+		// backend AlertFlowBacktestService, a week of a flow's rules' checks, oldest first.
+		module: "alert-checks",
+		name: "flowBacktestChecksQuery",
+		label: "twoRules",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.flowBacktestChecksQuery({
+					ruleIds: [RULE_ID, "rule_other"],
+					limit: CH.FLOW_BACKTEST_CHECKS_CAP,
+				}),
+				{ orgId: ORG_ID, since: START_UTC, until: END_UTC },
+			),
+	},
+	{
 		// backend AlertReadModelsService, top groups for the checks chart.
 		module: "alert-checks",
 		name: "alertCheckGroupTotalsQuery",
@@ -1068,12 +1109,33 @@ const infraFixtures: ReadonlyArray<BuilderFixture> = [
 			),
 	},
 	{
+		// A cluster without infra_metrics_hourly (migration 0078).
+		module: "infra",
+		name: "listHostsQuery",
+		label: "rawTier",
+		compile: () =>
+			viaRegistry(
+				Queries.listHostsRaw,
+				sample(ListHostsRequest, { ...span, search: "ip-10", limit: 50, offset: 50 }),
+			),
+	},
+	{
 		module: "infra",
 		name: "hostDetailSummaryQuery",
 		label: "default",
 		compile: () =>
 			viaRegistry(
 				Queries.hostDetailSummary,
+				sample(HostDetailSummaryRequest, { ...span, hostName: "ip-10-0-1-42" }),
+			),
+	},
+	{
+		module: "infra",
+		name: "hostDetailSummaryQuery",
+		label: "rawTier",
+		compile: () =>
+			viaRegistry(
+				Queries.hostDetailSummaryRaw,
 				sample(HostDetailSummaryRequest, { ...span, hostName: "ip-10-0-1-42" }),
 			),
 	},
@@ -1165,6 +1227,63 @@ const infraFixtures: ReadonlyArray<BuilderFixture> = [
 			),
 	},
 	{
+		// The pod and workload reads on a cluster without infra_metrics_hourly (migration 0078).
+		module: "infra",
+		name: "listPodsQuery",
+		label: "rawTier",
+		compile: () => viaRegistry(Queries.listPodsRaw, sample(ListPodsRequest, { ...span, limit: 50 })),
+	},
+	{
+		module: "infra",
+		name: "podDetailSummaryQuery",
+		label: "rawTier",
+		compile: () =>
+			viaRegistry(
+				Queries.podDetailSummaryRaw,
+				sample(PodDetailSummaryRequest, { ...span, podName: "checkout-7d9f", namespace: "prod" }),
+			),
+	},
+	{
+		module: "infra",
+		name: "listPodsSummaryQuery",
+		label: "rawTier",
+		compile: () =>
+			viaRegistry(
+				Queries.listPodsCountRaw,
+				sample(ListPodsRequest, { ...span, namespaces: ["prod"], clusters: ["eu-1"] }),
+			),
+	},
+	{
+		module: "infra",
+		name: "listWorkloadsQuery",
+		label: "rawTier",
+		compile: () =>
+			viaRegistry(
+				Queries.listWorkloadsRaw,
+				sample(ListWorkloadsRequest, {
+					...span,
+					kind: "deployment",
+					namespaces: ["prod"],
+					limit: 50,
+				}),
+			),
+	},
+	{
+		module: "infra",
+		name: "workloadDetailSummaryQuery",
+		label: "rawTier",
+		compile: () =>
+			viaRegistry(
+				Queries.workloadDetailSummaryRaw,
+				sample(WorkloadDetailSummaryRequest, {
+					...span,
+					kind: "deployment",
+					workloadName: "checkout",
+					namespace: "prod",
+				}),
+			),
+	},
+	{
 		module: "service-infra",
 		name: "serviceWorkloadsSQL",
 		label: "default",
@@ -1219,6 +1338,25 @@ const remainderFixtures: ReadonlyArray<BuilderFixture> = [
 		module: "logs",
 		name: "getLogByKeyQuery",
 		label: "bySpan",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.getLogByKeyQuery({
+					serviceName: "api",
+					traceId: TRACE_ID,
+					spanId: SPAN_ID,
+					fidelity: true,
+				}),
+				{
+					...window,
+					timestamp: START_TIME,
+				},
+			),
+	},
+	{
+		// The same route on a warehouse below migration 0085.
+		module: "logs",
+		name: "getLogByKeyQuery",
+		label: "bySpanWithoutFidelity",
 		compile: () =>
 			CH.compileUnsafe(
 				CH.getLogByKeyQuery({ serviceName: "api", traceId: TRACE_ID, spanId: SPAN_ID }),
@@ -1376,6 +1514,67 @@ const remainderFixtures: ReadonlyArray<BuilderFixture> = [
 			),
 	},
 	{
+		// Rootless traces: stage 1 groups `trace_index`, service filters match any span.
+		module: "traces",
+		name: "traceListQuery",
+		label: "index-missing-root",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.traceListQuery({ root: "missing", serviceName: "api", rootOnly: false, limit: 25 }),
+				window,
+			),
+	},
+	{
+		// Span count sort and bounds over stored roots: the root filters narrow the index page.
+		module: "traces",
+		name: "traceListQuery",
+		label: "index-span-count",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.traceListQuery({
+					serviceName: "api",
+					rootOnly: false,
+					limit: 25,
+					offset: 25,
+					sortBy: "spanCount",
+					minSpanCount: 20,
+					maxSpanCount: 5000,
+				}),
+				window,
+			),
+	},
+	{
+		module: "traces",
+		name: "traceRootFacetQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.traceRootFacetQuery({ serviceName: "api" }), window),
+	},
+	{
+		module: "traces",
+		name: "traceIndexMeasuresQuery",
+		label: "page-enrichment",
+		compile: () =>
+			CH.compileUnsafe(CH.traceIndexMeasuresQuery({ traceIds: [TRACE_ID, "trace-b"] }), window),
+	},
+	{
+		// The trace list's GenAI columns: the page's ids against the GenAI span index.
+		module: "trace-genai",
+		name: "traceGenAiMeasuresQuery",
+		label: "page-enrichment",
+		compile: () =>
+			CH.compileUnsafe(CH.traceGenAiMeasuresQuery({ traceIds: [TRACE_ID, "trace-b"] }), window),
+	},
+	{
+		module: "traces",
+		name: "spanLinkedFromQuery",
+		label: "one-span",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.spanLinkedFromQuery({ traceId: TRACE_ID, spanId: "00f067aa0ba902b7", limit: 51 }),
+				window,
+			),
+	},
+	{
 		// The unbounded fallback.
 		module: "errors",
 		name: "traceTimeProbeQuery",
@@ -1413,6 +1612,21 @@ const remainderFixtures: ReadonlyArray<BuilderFixture> = [
 			),
 	})),
 	{
+		// observability metricDistribution: the units of the datapoints a distribution read.
+		module: "metrics",
+		name: "histogramUnitsQuery",
+		label: "filtered",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.histogramUnitsQuery({
+					metricType: "histogram",
+					serviceName: "api",
+					environments: ["production"],
+				}),
+				{ ...window, metricName: "http.server.request.duration" },
+			),
+	},
+	{
 		// apps/api route `metricExemplars`: the traces behind the metric chart.
 		module: "metrics",
 		name: "metricExemplarsQuery",
@@ -1444,6 +1658,59 @@ const remainderFixtures: ReadonlyArray<BuilderFixture> = [
 				}),
 			),
 	},
+	// The catalog with each metric's temporalities, and one metric's from its raw points for the
+	// hours written before the catalog column.
+	...Arr.map(
+		[
+			["org-wide", {}],
+			["one metric", { exactName: "http.server.request.duration", metricType: "histogram" }],
+		] as const,
+		([label, opts]): BuilderFixture => ({
+			module: "metrics",
+			name: "listMetricsWithTemporalityQuery",
+			label,
+			compile: () => CH.compileUnsafe(CH.listMetricsWithTemporalityQuery(opts), window),
+		}),
+	),
+	...Arr.map(
+		[
+			["sum", "sum", undefined, undefined],
+			["histogram of one service", "histogram", "api", undefined],
+			// 2026-01-01 11:00 to 12:00 UTC: the two hours the catalog could not name.
+			["sum, unknown hours only", "sum", undefined, { fromSec: 1767265200, toSec: 1767268800 }],
+		] as const,
+		([label, metricType, serviceName, unknownHours]): BuilderFixture => ({
+			module: "metrics",
+			name: "metricTemporalityRawQuery",
+			label,
+			compile: () =>
+				CH.compileUnsafe(CH.metricTemporalityRawQuery({ metricType, serviceName, unknownHours }), {
+					...window,
+					metricName: "http.server.request.duration",
+				}),
+		}),
+	),
+	// query_data's unit line: every unit a metric declared in range, newest first.
+	...Arr.map(
+		[
+			["org-wide", undefined],
+			["one service", "api"],
+		] as const,
+		([label, serviceName]): BuilderFixture => ({
+			module: "metrics",
+			name: "metricDeclaredUnitsQuery",
+			label,
+			compile: () =>
+				CH.compileUnsafe(
+					CH.metricDeclaredUnitsQuery({
+						metricName: "http.server.request.duration",
+						metricType: "histogram",
+						serviceName,
+					}),
+					window,
+				),
+		}),
+	),
 ]
 
 const searchConsoleWindow = {
@@ -2108,7 +2375,7 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 
 	// Error fixtures reached through ErrorsService, v2 telemetry, and observability.
 	{
-		// telemetry.http.ts v2GetSpan / observability/span-detail.ts
+		// telemetry.http.ts v2GetSpan, and the read below on a warehouse under migration 0085.
 		module: "errors",
 		name: "spanDetailQuery",
 		label: "default",
@@ -2116,30 +2383,38 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 			CH.compileUnsafe(CH.spanDetailQuery({ traceId: TRACE_ID, spanId: SPAN_ID }), { orgId: ORG_ID }),
 	},
 	{
+		// query-engine.http.ts spanDetail / observability/span-detail.ts
 		module: "errors",
 		name: "spanDetailQuery",
 		label: "narrowByTime",
 		compile: () =>
 			CH.compileUnsafe(
-				CH.spanDetailQuery({ traceId: TRACE_ID, spanId: SPAN_ID, narrowByTime: true }),
+				CH.spanDetailQuery({
+					traceId: TRACE_ID,
+					spanId: SPAN_ID,
+					narrowByTime: true,
+					fidelity: true,
+				}),
 				window,
 			),
 	},
 	{
-		// query-engine.http.ts spanDetail, after the detail row resolves the span's keys
+		// dashboard-reads spanHierarchy / inspect-trace, counting a trace past the span cap
 		module: "errors",
-		name: "spanEventsQuery",
+		name: "traceSpanCountQuery",
 		label: "default",
+		compile: () => viaRegistry(Queries.spanHierarchyCount, { traceId: TRACE_ID }),
+	},
+	{
+		module: "errors",
+		name: "traceSpanCountQuery",
+		label: "narrowByTime",
 		compile: () =>
-			CH.compileUnsafe(
-				CH.spanEventsQuery({
-					traceId: TRACE_ID,
-					spanId: SPAN_ID,
-					serviceName: "api",
-					spanName: "GET",
-				}),
-				window,
-			),
+			viaRegistry(Queries.spanHierarchyCount, {
+				traceId: TRACE_ID,
+				startTime: START_TIME,
+				endTime: END_TIME,
+			}),
 	},
 	{
 		// query-engine.http.ts traceSpanEvents, the trace timeline's event markers
@@ -2147,6 +2422,20 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 		name: "spanEventsByTraceQuery",
 		label: "default",
 		compile: () => CH.compileUnsafe(CH.spanEventsByTraceQuery({ traceId: TRACE_ID }), window),
+	},
+	{
+		// inspect-trace: per-span event counts, first exception and sampling weight
+		module: "errors",
+		name: "traceSpanSignalsQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.traceSpanSignalsQuery({ traceId: TRACE_ID }), { orgId: ORG_ID }),
+	},
+	{
+		module: "errors",
+		name: "traceSpanSignalsQuery",
+		label: "narrowByTime",
+		compile: () =>
+			CH.compileUnsafe(CH.traceSpanSignalsQuery({ traceId: TRACE_ID, narrowByTime: true }), window),
 	},
 	{
 		// ErrorsService errorIssuesScan (the scheduled sweep)
@@ -2175,6 +2464,17 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 		name: "errorTickFirstErrorMinuteQuery",
 		label: "first-error-minute",
 		compile: () => CH.compileUnsafe(CH.errorTickFirstErrorMinuteQuery(), window),
+	},
+	{
+		// ErrorsService triggering-environment lookup for fingerprints firing in a tick window.
+		module: "errors",
+		name: "errorTickEnvironmentsQuery",
+		label: "fingerprints",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.errorTickEnvironmentsQuery({ fingerprintHashes: ["11640393269246331608"] }),
+				window,
+			),
 	},
 	{
 		// ErrorsService errorIssueEnvFingerprints
@@ -2290,6 +2590,17 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 			CH.compileUnsafe(CH.errorFingerprintSummaryQuery({ fingerprintHash: FINGERPRINT }), window),
 	},
 	{
+		// error_detail (MCP): a fingerprint's occurrences that have no span to sample a trace by.
+		module: "errors",
+		name: "errorDetailSpanlessOccurrencesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.errorDetailSpanlessOccurrencesQuery({ fingerprintHash: FINGERPRINT }),
+				window,
+			),
+	},
+	{
 		// error_detail (MCP): other fingerprints raised inside the sampled traces.
 		module: "errors",
 		name: "errorCooccurringFingerprintsQuery",
@@ -2336,11 +2647,6 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 		label: "default",
 		compile: () => CH.compileUnsafe(CH.errorsWindowTotalsQuery({}), window),
 	},
-
-	// Batch ④ — the modules the query-engine refactor touches. These exist so a
-	// refactor that claims "no SQL changed" is actually checkable: without a
-	// fixture, a builder contributes nothing to `__sql_baseline__/catalog.sql`
-	// and its SQL can drift silently.
 
 	// Service-operation splice across raw, minutely, and hourly sources.
 	{
@@ -2571,7 +2877,66 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 		compile: () => CH.compileUnsafe(CH.runningCommitsQuery(), window),
 	},
 
-	// MCP `service_deployments`, `route_usage` and `ingest_freshness`.
+	{
+		module: "deployment-traffic",
+		name: "deploymentTrafficQuery",
+		label: "regionalRollout",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.deploymentTrafficQuery({
+					environment: "production",
+					region: "eu",
+					targets: [
+						{ service: "api", release: "a123456" },
+						{ service: "web", release: "b123456" },
+					],
+				}),
+				window,
+			),
+	},
+
+	// MCP compare_periods uses a single statement for both windows.
+	{
+		module: "services",
+		name: "servicePeriodQuery",
+		label: "comparePeriods",
+		compile: () =>
+			runCompile(
+				CH.compilePeriodCompare(
+					CH.servicePeriodQuery({ serviceName: "api", environments: ["production"] }),
+					{
+						orgId: ORG_ID,
+						currentStart: START_TIME,
+						currentEnd: END_TIME,
+						previousStart: "2025-12-30 06:45:00",
+						previousEnd: START_TIME,
+					},
+					CH.servicePeriodRowSchema,
+				),
+			),
+	},
+	// MCP service_deployments and since_deploy include service.version alongside revisions.
+	{
+		module: "releases",
+		name: "serviceVersionsQuery",
+		label: "minutePrecision",
+		compile: () =>
+			CH.compileUnsafe(CH.serviceVersionsQuery({ serviceName: "api", minutePrecision: true }), window, {
+				rowSchema: CH.serviceVersionsRowSchema,
+			}),
+	},
+	{
+		module: "releases",
+		name: "serviceVersionsQuery",
+		label: "hourInterior",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.serviceVersionsQuery({ environments: ["production"], minutePrecision: false }),
+				window,
+				{ rowSchema: CH.serviceVersionsRowSchema },
+			),
+	},
+	// Git comparisons only use revisions.
 	{
 		module: "releases",
 		name: "serviceDeploymentsQuery",
@@ -2735,6 +3100,17 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 		label: "hourly",
 		compile: () =>
 			CH.compileUnsafe(CH.mcpCallSeriesQuery(), {
+				...window,
+				serviceName: "maple-ai",
+				bucketSeconds: 3_600,
+			}),
+	},
+	{
+		module: "mcp",
+		name: "mcpErrorSeriesQuery",
+		label: "hourly",
+		compile: () =>
+			CH.compileUnsafe(CH.mcpErrorSeriesQuery(), {
 				...window,
 				serviceName: "maple-ai",
 				bucketSeconds: 3_600,
@@ -3302,6 +3678,13 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 		compile: () => CH.compileUnsafe(CH.hostFilesystemsQuery({ hostName: "ip-10-0-1-42" }), window),
 	},
 	{
+		// apps/api route `hostInfraTimeseries` filesystem metric: each mount's size beside its percent.
+		module: "infra",
+		name: "hostFilesystemTotalsQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.hostFilesystemTotalsQuery({ hostName: "ip-10-0-1-42" }), window),
+	},
+	{
 		// apps/api route `hostInfraTimeseries` filesystem metric.
 		module: "infra",
 		name: "hostFilesystemTimeseriesQuery",
@@ -3377,7 +3760,7 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 				CH.podGaugeTimeseriesQuery({
 					podName: "api-7d9f8b6c5-x2n4k",
 					namespace: "backend",
-					metricName: "k8s.pod.cpu.utilization",
+					metricName: "k8s.pod.cpu.usage",
 				}),
 				{ ...window, bucketSeconds: 300 },
 			),
@@ -3417,7 +3800,7 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 			CH.compileUnsafe(
 				CH.nodeGaugeTimeseriesQuery({
 					nodeName: "ip-10-0-1-42.ec2.internal",
-					metricName: "k8s.node.cpu.utilization",
+					metricName: "k8s.node.cpu.usage",
 				}),
 				{ ...window, bucketSeconds: 300 },
 			),
@@ -3432,7 +3815,7 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 					kind: "deployment",
 					workloadName: "api",
 					namespace: "backend",
-					metricName: "k8s.pod.cpu.utilization",
+					metricName: "k8s.pod.cpu.usage",
 				}),
 				{ ...window, bucketSeconds: 300 },
 			),
@@ -3533,6 +3916,21 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 				{ ...window, serviceName: "checkout" },
 			),
 	},
+	// A signal's resource attributes: logs and metrics probe their own scope and fall back to the
+	// trace-fed one where it is empty. Trace values are the `resource_attribute_values` pipe.
+	...Arr.map(["traces", "logs", "metrics"] as const, (signal): BuilderFixture => ({
+		module: "attribute-keys",
+		name: "resourceAttributeKeysQuery",
+		label: signal,
+		compile: () => CH.compileUnsafe(CH.resourceAttributeKeysQuery({ signal, limit: 50 }), window),
+	})),
+	...Arr.map(["logs", "metrics"] as const, (signal): BuilderFixture => ({
+		module: "attribute-keys",
+		name: "resourceAttributeValuesQuery",
+		label: signal,
+		compile: () =>
+			CH.compileUnsafe(CH.resourceAttributeValuesQuery({ attributeKey: "host.name", signal }), window),
+	})),
 	{
 		module: "containers",
 		name: "containerDetailSummaryQuery",
@@ -3580,13 +3978,13 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 			),
 	},
 	{
-		// Network splits direction into metric names → multiIf series labels.
+		// Network splits direction into metric names → multiIf series labels, reset-aware rates.
 		module: "containers",
-		name: "containerSumTimeseriesQuery",
+		name: "containerCounterRateTimeseriesQuery",
 		label: "network",
 		compile: () =>
 			CH.compileUnsafe(
-				CH.containerSumTimeseriesQuery({
+				CH.containerCounterRateTimeseriesQuery({
 					containerName: "api",
 					metricNames: [
 						"container.network.io.usage.rx_bytes",
@@ -3617,13 +4015,13 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 			),
 	},
 	{
-		// Block IO groups by the `operation` datapoint attribute instead.
+		// Block IO groups by the `operation` datapoint attribute, reset-aware rates.
 		module: "containers",
-		name: "containerSumTimeseriesQuery",
+		name: "containerCounterRateTimeseriesQuery",
 		label: "blockio",
 		compile: () =>
 			CH.compileUnsafe(
-				CH.containerSumTimeseriesQuery({
+				CH.containerCounterRateTimeseriesQuery({
 					containerName: "api",
 					metricNames: ["container.blockio.io_service_bytes_recursive"],
 					groupByAttributeKey: "operation",
@@ -3714,6 +4112,13 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 		label: "default",
 		compile: () =>
 			CH.compileUnsafe(CH.serviceDependenciesForServiceQuery({ serviceName: "web" }), window),
+	},
+	{
+		module: "service-map",
+		name: "serviceDependenciesCallingServiceQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(CH.serviceDependenciesCallingServiceQuery({ serviceName: "web" }), window),
 	},
 	{
 		module: "service-map",
@@ -3866,6 +4271,515 @@ export const builderFixtures: ReadonlyArray<BuilderFixture> = [
 		sampleValues: { orgId: ORG_ID },
 	},
 
+	// User analytics (`/users?view=analytics`): each read once over every row and once narrowed to a
+	// namespace and a service, which splits the scope predicate by the row's origin.
+	{
+		module: "user-analytics",
+		name: "usersActiveSeriesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersActiveSeriesQuery(USER_ANALYTICS_SCOPE, USER_ANALYTICS_DAYS),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersActiveSeriesQuery",
+		label: "scoped",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersActiveSeriesQuery(USER_ANALYTICS_SERVICE_SCOPE, USER_ANALYTICS_DAYS),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersEngagementQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersEngagementQuery(USER_ANALYTICS_SCOPE, { endDay: FIXTURE_END_DAY }),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersLifecycleQuery",
+		label: "daily",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersLifecycleQuery(USER_ANALYTICS_SCOPE, { interval: "day", ...USER_ANALYTICS_HISTORY }),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersLifecycleQuery",
+		label: "monthly-scoped",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersLifecycleQuery(USER_ANALYTICS_SERVICE_SCOPE, {
+					interval: "month",
+					...USER_ANALYTICS_HISTORY,
+				}),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersRetentionQuery",
+		label: "weekly",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersRetentionQuery(USER_ANALYTICS_SCOPE, {
+					interval: "week",
+					periods: 12,
+					...USER_ANALYTICS_HISTORY,
+				}),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersRetentionQuery",
+		label: "daily-no-events",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersRetentionQuery(
+					{ namespaces: ["storefront"], services: [], eventServices: [] },
+					{ interval: "day", periods: 14, ...USER_ANALYTICS_HISTORY },
+				),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersActiveRowsQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersActiveRowsQuery(USER_ANALYTICS_SCOPE, {
+					fromDay: USER_ANALYTICS_HISTORY.historyDay,
+					toDay: FIXTURE_END_DAY,
+				}),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersActiveRowsQuery",
+		label: "scoped",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersActiveRowsQuery(USER_ANALYTICS_SERVICE_SCOPE, {
+					fromDay: USER_ANALYTICS_HISTORY.historyDay,
+					toDay: FIXTURE_END_DAY,
+				}),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	// A sixteenth of the users: the read an org too large to count whole gets.
+	{
+		module: "user-analytics",
+		name: "usersLifecycleQuery",
+		label: "weekly-sampled",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.usersLifecycleQuery(
+					{ ...USER_ANALYTICS_SCOPE, buckets: 64 },
+					{ interval: "week", ...USER_ANALYTICS_HISTORY },
+				),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersScopesQuery",
+		label: "sampled",
+		compile: () =>
+			CH.compileUnionUnsafe(
+				CH.usersScopesQuery({
+					namespaces: [],
+					serviceNamespaces: USERS_SCOPE.serviceNamespaces,
+					buckets: 64,
+					...USER_ANALYTICS_DAYS,
+				}),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersScopesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnionUnsafe(
+				CH.usersScopesQuery({
+					namespaces: [],
+					serviceNamespaces: USERS_SCOPE.serviceNamespaces,
+					...USER_ANALYTICS_DAYS,
+				}),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+	{
+		module: "user-analytics",
+		name: "usersScopesQuery",
+		label: "pinned",
+		compile: () =>
+			CH.compileUnionUnsafe(
+				CH.usersScopesQuery({
+					namespaces: ["storefront"],
+					serviceNamespaces: USERS_SCOPE.serviceNamespaces,
+					...USER_ANALYTICS_DAYS,
+				}),
+				USER_ANALYTICS_PARAMS,
+			),
+	},
+
+	// ai-evaluations
+	{
+		module: "ai-evaluations",
+		name: "aiEvaluationsSummaryQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.aiEvaluationsSummaryQuery(), window),
+	},
+	{
+		module: "ai-evaluations",
+		name: "aiEvaluationTimeseriesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(CH.aiEvaluationTimeseriesQuery(), {
+				...window,
+				name: "relevance",
+				bucketSeconds: 3600,
+			}),
+	},
+	{
+		module: "ai-evaluations",
+		name: "aiEvaluationBreakdownQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.aiEvaluationBreakdownQuery(), { ...window, name: "relevance" }),
+	},
+	{
+		module: "ai-evaluations",
+		name: "aiEvaluationScoresQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(CH.aiEvaluationScoresQuery({ name: "relevance", verdict: "fail" }), window),
+	},
+	// ingest-rule-preview
+	{
+		module: "ingest-rule-preview",
+		name: "ingestRuleLogMatchesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.ingestRuleLogMatchesQuery({
+					conditions: [{ field: "service_name", op: "eq", value: "api" }],
+				}),
+				window,
+			),
+	},
+	{
+		module: "ingest-rule-preview",
+		name: "ingestRuleSpanMatchesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.ingestRuleSpanMatchesQuery({
+					conditions: [{ field: "name", op: "prefix", value: "GET " }],
+				}),
+				window,
+			),
+	},
+	{
+		module: "ingest-rule-preview",
+		name: "ingestRuleHourlyVolumeQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.ingestRuleHourlyVolumeQuery(), window),
+	},
+	{
+		module: "ingest-rule-preview",
+		name: "ingestRuleLogVolumeQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.ingestRuleLogVolumeQuery(), window),
+	},
+	{
+		module: "ingest-rule-preview",
+		name: "ingestRuleSpanVolumeQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.ingestRuleSpanVolumeQuery(), window),
+	},
+	{
+		module: "ingest-rule-preview",
+		name: "ingestRuleSpanWeightQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.ingestRuleSpanWeightQuery(), window),
+	},
+	// profiles
+	{
+		module: "profiles",
+		name: "profileStacksQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(CH.profileStacksQuery({ service: true, unit: true }), {
+				...window,
+				serviceName: "api",
+				sampleType: "cpu",
+				sampleUnit: "nanoseconds",
+			}),
+	},
+	{
+		module: "profiles",
+		name: "profileSampleTypesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(CH.profileSampleTypesQuery({ service: true }), {
+				...window,
+				serviceName: "api",
+			}),
+	},
+	{
+		module: "profiles",
+		name: "profileDimensionsQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(CH.profileDimensionsQuery({ service: true }), {
+				...window,
+				serviceName: "api",
+			}),
+	},
+	{
+		module: "profiles",
+		name: "profileStacksQuery",
+		label: "filtered",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.profileStacksQuery({
+					service: true,
+					unit: true,
+					instance: true,
+					function: true,
+					attributes: [{ key: "k8s.pod.name", value: "api-7d9f" }],
+				}),
+				{
+					...window,
+					serviceName: "api",
+					sampleType: "cpu",
+					sampleUnit: "nanoseconds",
+					serviceInstanceId: "api-1",
+					functionName: "handleRequest",
+				},
+			),
+	},
+	// promql
+	{
+		module: "promql",
+		name: "promqlSelectorQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlSelectorQuery({
+					table: "metrics_sum",
+					component: "value",
+					targets: [{ metricName: "http.server.requests", unit: "1" }],
+					widthMs: 60_000,
+					needsValues: false,
+					accumulateDeltas: true,
+					limit: 1001,
+					conditions: () => [],
+					boundConditions: () => [],
+				}),
+				PROMQL_SELECTOR_PARAMS,
+			),
+	},
+	{
+		module: "promql",
+		name: "promqlSelectorQuery",
+		label: "target_info",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlSelectorQuery({
+					table: "target_info",
+					component: "value",
+					targets: [],
+					widthMs: 60_000,
+					needsValues: false,
+					accumulateDeltas: false,
+					limit: 1001,
+					conditions: () => [],
+					boundConditions: () => [],
+				}),
+				PROMQL_SELECTOR_PARAMS,
+			),
+	},
+	{
+		// A warehouse without `metric_resources`: the same answer from raw points alone.
+		module: "promql",
+		name: "promqlSelectorQuery",
+		label: "target_info without the rollup",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlSelectorQuery({
+					table: "target_info",
+					component: "value",
+					targets: [],
+					targetInfoRollup: false,
+					widthMs: 60_000,
+					needsValues: false,
+					accumulateDeltas: false,
+					limit: 1001,
+					conditions: () => [],
+					boundConditions: () => [],
+				}),
+				PROMQL_SELECTOR_PARAMS,
+			),
+	},
+	{
+		module: "promql",
+		name: "promqlCatalogQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.promqlCatalogQuery({ limit: 50_000 }), window),
+	},
+	{
+		module: "promql",
+		name: "promqlPushdownSeriesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlPushdownSeriesQuery({
+					table: "metrics_sum",
+					component: "value",
+					targets: [{ metricName: "http.server.requests", unit: "1" }],
+					widthMs: 60_000,
+					func: "rate",
+					rangeMs: 300_000,
+					steps: 60,
+					stepBuckets: 1,
+					rangeBuckets: 5,
+					limit: 1001,
+					conditions: () => [],
+					boundConditions: () => [],
+				}),
+				PROMQL_SELECTOR_PARAMS,
+			),
+	},
+	{
+		module: "promql",
+		name: "promqlPushdownGroupQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlPushdownGroupQuery(
+					{
+						table: "metrics_sum",
+						component: "value",
+						targets: [{ metricName: "http.server.requests", unit: "1" }],
+						widthMs: 60_000,
+						func: "rate",
+						rangeMs: 300_000,
+						steps: 60,
+						stepBuckets: 1,
+						rangeBuckets: 5,
+						limit: 1001,
+						conditions: () => [],
+						boundConditions: () => [],
+					},
+					{ op: "sum", labels: ($) => [$.ServiceName], byLe: false },
+				),
+				PROMQL_SELECTOR_PARAMS,
+			),
+	},
+	{
+		module: "promql",
+		name: "promqlMetadataQuery",
+		label: "default",
+		compile: () => CH.compileUnsafe(CH.promqlMetadataQuery({ limit: 10_000 }), window),
+	},
+	{
+		module: "promql",
+		name: "promqlSeriesLabelsQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlSeriesLabelsQuery({
+					table: "metrics_sum",
+					metrics: [{ metricName: "http.server.requests", unit: "1" }],
+					conditions: () => [],
+					limit: 10_000,
+				}),
+				PROMQL_RANGE_PARAMS,
+			),
+	},
+	{
+		module: "promql",
+		name: "promqlExemplarsQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlExemplarsQuery({
+					table: "metrics_histogram",
+					metrics: [{ metricName: "http.server.duration", unit: "s" }],
+					conditions: () => [],
+					slotMs: 12_000,
+					limit: 101,
+				}),
+				PROMQL_RANGE_PARAMS,
+			),
+	},
+	{
+		module: "promql",
+		name: "promqlIdentityValuesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlIdentityValuesQuery({ table: "metrics_sum", label: "job", limit: 10_000 }),
+				PROMQL_RANGE_PARAMS,
+			),
+	},
+	{
+		module: "promql",
+		name: "promqlAttributeValuesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlAttributeValuesQuery({ scope: "metric", keys: ["http.route"], limit: 10_000 }),
+				window,
+			),
+	},
+	{
+		module: "promql",
+		name: "promqlMetricResourceValuesQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(
+				CH.promqlMetricResourceValuesQuery({ key: "k8s.pod.name", limit: 10_000 }),
+				PROMQL_RANGE_PARAMS,
+			),
+	},
+	// uptime
+	{
+		module: "uptime",
+		name: "uptimePhaseTimingsQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(CH.uptimePhaseTimingsQuery(), {
+				...window,
+				monitorId: "mon_1",
+				bucketSeconds: 300,
+			}),
+	},
+	{
+		module: "uptime",
+		name: "uptimeChecksQuery",
+		label: "default",
+		compile: () =>
+			CH.compileUnsafe(CH.uptimeChecksQuery({ limit: 50 }), {
+				...window,
+				monitorId: "mon_1",
+			}),
+	},
 	...alertingFixtures,
 	...infraFixtures,
 	...remainderFixtures,

@@ -1,5 +1,5 @@
 ---
-title: "Trace agents built on the OpenAI, Anthropic and Gemini SDKs"
+title: "Trace OpenAI, Anthropic & Gemini with OTel"
 description: "Trace your own agent loop on the OpenAI, Anthropic or Google Gen AI SDK so each conversation becomes one Maple Agent Session, in Python or TypeScript."
 group: "AI Frameworks"
 order: 50
@@ -31,7 +31,7 @@ Use the **Public key** (`maple_pk_…`) from **Settings → Ingestion**. The age
 
 ```bash
 export OTEL_EXPORTER_OTLP_ENDPOINT="https://ingest.maple.dev"
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer YOUR_INGEST_KEY"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20YOUR_INGEST_KEY"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
 export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT="SPAN_ONLY"
 ```

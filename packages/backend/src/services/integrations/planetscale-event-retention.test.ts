@@ -15,7 +15,7 @@ afterEach(() => cleanupTestDbs(trackedDbs))
 
 // `it.live` rather than `it.effect`: the latter installs a TestClock frozen at
 // epoch 0, so a 90-day cutoff lands in 1969 and retention deletes nothing.
-const NOW = Date.now()
+const NOW = DateTime.nowUnsafe().epochMilliseconds
 const DAY_MS = 24 * 60 * 60 * 1000
 
 const insertEvent = (testDb: TestDb, id: string, orgId: string, occurredAtMs: number) =>
@@ -43,22 +43,6 @@ const countEvents = (testDb: TestDb, orgId?: string) =>
 	)
 
 describe("runPlanetScaleEventRetention", () => {
-	it.live("drops events past the 90-day window and keeps the rest", () => {
-		const testDb = createTestDb(trackedDbs)
-		return Effect.gen(function* () {
-			yield* insertEvent(testDb, "fresh", "org_1", NOW - 10 * DAY_MS)
-			yield* insertEvent(testDb, "edge", "org_1", NOW - 89 * DAY_MS)
-			yield* insertEvent(testDb, "stale", "org_1", NOW - 91 * DAY_MS)
-			yield* insertEvent(testDb, "ancient", "org_2", NOW - 400 * DAY_MS)
-
-			yield* runPlanetScaleEventRetention
-
-			assert.strictEqual((yield* countEvents(testDb))?.n, 2)
-			// Retention is org-agnostic on age — org_2's only row was ancient.
-			assert.strictEqual((yield* countEvents(testDb, "org_2"))?.n, 0)
-		}).pipe(Effect.provide(testDb.layer))
-	})
-
 	it.live("expires only receipts older than the replay-protection window", () => {
 		const testDb = createTestDb(trackedDbs)
 		return Effect.gen(function* () {

@@ -1,4 +1,5 @@
-import type { MapBundle } from "../native/pages/service-map/data"
+import * as Num from "effect/Number"
+import type { MapBundle } from "../pages/service-map/data"
 
 // `/lab/service-map-runtimes?topology=namespaces`: two namespaces over one hour. `orders` is read
 // only from `shop`, `ledger` only from `billing`, and the shared Redis cache from both.
@@ -9,7 +10,7 @@ const edgeStats = (callCount: number, errorCount: number, avgDurationMs: number,
 	callCount,
 	estimatedCallCount: callCount,
 	errorCount,
-	errorRate: errorCount / callCount,
+	errorRate: Num.divideUnsafe(errorCount, callCount),
 	avgDurationMs,
 	maxDurationMs,
 	hasSampling: false,
@@ -22,11 +23,11 @@ const overview = (serviceName: string, serviceNamespace: string, spanCount: numb
 	environment: "production",
 	commits: [],
 	p50LatencyMs: p50,
-	p95LatencyMs: p50 * 3.2,
-	p99LatencyMs: p50 * 6.5,
+	p95LatencyMs: Num.multiply(p50, 3.2),
+	p99LatencyMs: Num.multiply(p50, 6.5),
 	errorRate: 0.0014,
-	throughput: spanCount / DURATION_SECONDS,
-	tracedThroughput: spanCount / DURATION_SECONDS,
+	throughput: Num.divideUnsafe(spanCount, DURATION_SECONDS),
+	tracedThroughput: Num.divideUnsafe(spanCount, DURATION_SECONDS),
 	hasSampling: false,
 	samplingWeight: 1,
 	spanCount,

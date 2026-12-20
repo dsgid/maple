@@ -6,7 +6,7 @@ import {
 	type OrgId,
 	type UserId,
 } from "@maple/domain/http"
-import { Array as Arr, Context, Effect, Layer, Option, Stream } from "effect"
+import { Number as Num, Array as Arr, Context, Effect, Layer, Option, Stream } from "effect"
 import { Env } from "@maple/backend/platform/Env"
 import { type ClerkApi, clerkModeApi } from "@maple/auth"
 
@@ -103,7 +103,7 @@ const make = Effect.gen(function* () {
 								cause,
 							}),
 						onSuccess: (page) => {
-							const next = offset + page.data.length
+							const next = Num.sum(offset, page.data.length)
 							const done = next >= page.total_count || page.data.length === 0
 							return [page.data, done ? Option.none<number>() : Option.some(next)] as const
 						},
@@ -163,7 +163,9 @@ const make = Effect.gen(function* () {
 				),
 			{ concurrency: 2 },
 		)
-		const byId = new Map(Arr.map(Arr.flatten(users), (user) => [user.id, user] as const))
+		// Without `pagination: "cursor"` Clerk answers a bare array; the SDK types both shapes.
+		const pages = Arr.map(users, (body) => (Arr.isArray(body) ? body : body.data))
+		const byId = new Map(Arr.map(Arr.flatten(pages), (user) => [user.id, user] as const))
 		return Arr.map(memberships, (member): MemberActivity => {
 			const user = byId.get(member.public_user_data?.user_id ?? "")
 			return {

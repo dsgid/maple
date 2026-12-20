@@ -1,9 +1,7 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr } from "effect"
+import { Number as Num, Array as Arr, Option } from "effect"
 import {
 	type BaseContributionDay,
 	contributionCellClass,
@@ -11,7 +9,7 @@ import {
 	GAP_PX,
 	LEVEL_COLOR,
 	WEEKDAYS,
-} from "../ui/contribution-calendar.helpers"
+} from "./contribution-calendar.helpers"
 import type { HoverCardParts } from "./HoverCard"
 import { HStack, VStack } from "./Stack"
 import { styleText } from "./style-text"
@@ -21,7 +19,7 @@ import { Typography } from "./Typography"
 // `ContributionCalendar` (Effect UI): a year of daily activity as a heatmap grid, one cell per
 // day and a column per week, as `../ui/contribution-calendar` draws it.
 
-export { type ContributionLevel, contributionLevel } from "../ui/contribution-calendar.helpers"
+export { type ContributionLevel, contributionLevel } from "./contribution-calendar.helpers"
 
 export type ContributionDay = BaseContributionDay &
 	Readonly<{
@@ -49,7 +47,7 @@ type CellTarget = Parameters<HoverCardParts["trigger"]>[0]
 export type CellTrigger = <B extends CellTarget>(builder: B, day: string) => B
 
 const at = (column: number, row: number) =>
-	styleText({ "grid-column-start": String(column + 2), "grid-row-start": String(row + 2) })
+	styleText({ "grid-column-start": String(Num.sum(column, 2)), "grid-row-start": String(Num.sum(row, 2)) })
 
 /** The calendar: month labels above, weekday labels beside, a Less/More legend below. */
 export const ContributionCalendar = <M>(h: Html.H<M>, options: ContributionCalendarOptions<M>) => {
@@ -70,8 +68,10 @@ export const ContributionCalendar = <M>(h: Html.H<M>, options: ContributionCalen
 			"data-selected": entry.isSelected === true ? "" : undefined,
 			class: cn(cellClass, entry.href !== undefined && "block"),
 			style: styleText({
-				"grid-column-start": String(Math.floor((lead + index) / 7) + 2),
-				"grid-row-start": String(((lead + index) % 7) + 2),
+				"grid-column-start": String(
+					Num.sum(Math.floor(Num.divideUnsafe(Num.sum(lead, index), 7)), 2),
+				),
+				"grid-row-start": String(Num.sum(Num.remainder(Num.sum(lead, index), 7), 2)),
 				"background-color": LEVEL_COLOR[entry.level],
 			}),
 			...entry.attrs,
@@ -99,7 +99,10 @@ export const ContributionCalendar = <M>(h: Html.H<M>, options: ContributionCalen
 					"aria-label": options.ariaLabel,
 					style: styleText({
 						"grid-template-columns": `auto repeat(${weeks}, ${size === undefined ? "minmax(0, 1fr)" : `${size}px`})`,
-						...(size !== undefined && { "grid-template-rows": `auto repeat(7, ${size}px)` }),
+						...Option.match(Option.fromUndefinedOr(size), {
+							onNone: () => undefined,
+							onSome: (size) => ({ "grid-template-rows": `auto repeat(7, ${size}px)` }),
+						}),
 						gap: `${GAP_PX}px`,
 					}),
 				})

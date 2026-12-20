@@ -18,6 +18,7 @@ import {
 	type InferOutput,
 } from "@maple-dev/effect-orm/clickhouse"
 import * as Datasources from "@maple/domain/tinybird/datasources"
+import { likeContains } from "../like"
 import { orgIdParam } from "../tables"
 
 // The builder's `count`, which knows the result is a `UInt64` — a local
@@ -31,25 +32,6 @@ const count = CH.count
 // Timestamp predicate ClickHouse reads the primary index of every daily
 // partition. The optional startTime/endTime bounds (the session's time window)
 // prune to the 1-2 partitions the session spans. Omit to scan all.
-
-export interface SessionTranscriptOutput {
-	readonly timestamp: DateTime.Utc
-	readonly seq: number
-	readonly type: string
-	readonly url: string
-	readonly traceId: string
-	readonly level: string
-	readonly message: string
-	readonly targetSelector: string
-	readonly targetText: string
-	readonly netMethod: string
-	readonly netUrl: string
-	readonly netStatus: number
-	readonly netDurationMs: number
-	readonly errorStack: string
-	/** `Map(String, String)` serialized as JSON — a custom event's `track()` props. */
-	readonly attributes: string
-}
 
 export interface SessionTranscriptOpts {
 	/** Restrict to these event types (navigation/click/input/console/network/error). */
@@ -144,8 +126,8 @@ export function sessionEventMatchQuery(opts: SessionEventMatchOpts) {
 			CH.when(opts.type, (v: string) => $.Type.eq(v)),
 			CH.when(opts.level, (v: string) => $.Level.eq(v)),
 			CH.when(opts.minStatus, (v: number) => $.NetStatus.gte(v)),
-			CH.when(opts.urlSearch, (v: string) => $.Url.ilike(`%${v}%`)),
-			CH.when(opts.messageSearch, (v: string) => $.Message.ilike(`%${v}%`)),
+			CH.when(opts.urlSearch, (v: string) => $.Url.ilike(likeContains(v))),
+			CH.when(opts.messageSearch, (v: string) => $.Message.ilike(likeContains(v))),
 			CH.when(opts.traceId, (v: string) => $.TraceId.eq(v)),
 		])
 		.groupBy("sessionId")
@@ -172,13 +154,6 @@ export function sessionEventMatchQuery(opts: SessionEventMatchOpts) {
 
 /** Gaps longer than this (ms) between distilled events count as idle, not active. */
 export const IDLE_GAP_THRESHOLD_MS = 15_000
-
-export interface SessionActivityOutput {
-	readonly sessionId: string
-	readonly activeTimeMs: number
-	readonly idleTimeMs: number
-	readonly eventCount: number
-}
 
 export interface SessionActivityOpts {
 	/** Optional session time window — prunes daily partitions. Omit to scan all. */

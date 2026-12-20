@@ -1,0 +1,135 @@
+import * as DateTime from "effect/DateTime"
+import { describe, expect, it } from "@effect/vitest"
+import { CACHE_VERSION, generateFingerprint, isBucketCacheSegmentData } from "./segments"
+import { computeBucketSeconds } from "../datetime"
+
+const orgId = "org_test"
+const MIN = 60_000
+
+it("generateFingerprint", async () => {
+	{
+		// changes with the data scope and holds within one
+		const query = { source: "traces", kind: "timeseries" }
+		const all = await generateFingerprint(orgId, "all", query, 60)
+		const checkout = await generateFingerprint(orgId, "ns:8.checkout", query, 60)
+		expect(checkout).not.toBe(all)
+		expect(await generateFingerprint(orgId, "ns:8.checkout", query, 60)).toBe(checkout)
+	}
+	{
+		// changes when orgId changes
+		const query = { source: "traces", kind: "timeseries" }
+		const a = await generateFingerprint("org-1", "all", query, 60)
+		const b = await generateFingerprint("org-2", "all", query, 60)
+		expect(a).not.toBe(b)
+	}
+	{
+		// is order-insensitive at every nesting depth
+		const a = await generateFingerprint(
+			orgId,
+			"all",
+			{ kind: "timeseries", filters: { env: "prod", nested: { b: 1, a: 2 } }, source: "traces" },
+			60,
+		)
+		const b = await generateFingerprint(
+			orgId,
+			"all",
+			{ source: "traces", filters: { nested: { a: 2, b: 1 }, env: "prod" }, kind: "timeseries" },
+			60,
+		)
+		expect(a).toBe(b)
+	}
+	{
+		// normalizes allowlisted set-like filter arrays without reordering groupBy keys
+		const a = await generateFingerprint(
+			orgId,
+			"all",
+			{
+				filters: {
+					serviceNames: ["web", "api"],
+					excludedServiceNames: ["worker", "cron"],
+					groupByAttributeKeys: ["k1", "k2"],
+				},
+			},
+			60,
+		)
+		const b = await generateFingerprint(
+			orgId,
+			"all",
+			{
+				filters: {
+					serviceNames: ["api", "web", "api"],
+					excludedServiceNames: ["cron", "worker"],
+					groupByAttributeKeys: ["k1", "k2"],
+				},
+			},
+			60,
+		)
+		const c = await generateFingerprint(
+			orgId,
+			"all",
+			{
+				filters: {
+					serviceNames: ["api", "web"],
+					excludedServiceNames: ["cron", "worker"],
+					groupByAttributeKeys: ["k2", "k1"],
+				},
+			},
+			60,
+		)
+		expect(a).toBe(b)
+		expect(a).not.toBe(c)
+	}
+})
+
+it("computeBucketSeconds", () => {
+	// bucketSeconds is part of the fingerprint, so an unstable step is an
+	// unstable cache key. It depends only on the window's duration — this pins
+	// that, so a future ladder change can't destabilize every key by accident.
+	{
+		// is constant for a fixed duration regardless of where the window sits
+		const windowMs = 60 * MIN
+		const base = 1_760_000_000_000
+		const expected = computeBucketSeconds(base - windowMs, base)
+
+		for (let tick = 0; tick < 600; tick++) {
+			const endMs = base + tick * 1000
+			expect.soft(computeBucketSeconds(endMs - windowMs, endMs)).toBe(expected)
+		}
+	}
+	{
+		// still changes when the user zooms, so zoomed views get their own entries
+		const base = 1_760_000_000_000
+		const oneHour = computeBucketSeconds(base - 60 * MIN, base)
+		const oneDay = computeBucketSeconds(base - 24 * 60 * MIN, base)
+		expect.soft(oneHour).not.toBe(oneDay)
+	}
+})
+
+describe("segment validation", () => {
+	const expected = {
+		fingerprint: "key",
+		bucketSeconds: 60,
+		bucketMs: MIN,
+		segmentStartMs: 0,
+		segmentEndMs: 2 * MIN,
+	}
+	const point = { bucket: DateTime.formatIso(DateTime.makeUnsafe(0)), series: { count: 1 } }
+	const bucket = { startMs: 0, endMs: MIN, fetchedAtMs: 3 * MIN, expiresAtMs: 4 * MIN, points: [point] }
+	const segment = { ...expected, version: CACHE_VERSION, buckets: [bucket] }
+
+	it("rejects points outside their bucket and malformed series", () => {
+		for (const change of [
+			{ bucket: DateTime.formatIso(DateTime.makeUnsafe(-1)) },
+			{ bucket: DateTime.formatIso(DateTime.makeUnsafe(MIN)) },
+			{ bucket: "invalid" },
+			{ series: [] },
+			{ series: null },
+			{ series: { count: "1" } },
+			{ series: { count: null } },
+			{ series: { count: Number.NaN } },
+		]) {
+			const invalid = { ...bucket, points: [{ ...point, ...change }] }
+			expect(isBucketCacheSegmentData({ ...segment, buckets: [invalid] }, expected)).toBe(false)
+		}
+	})
+})

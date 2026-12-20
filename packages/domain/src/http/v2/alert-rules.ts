@@ -43,6 +43,7 @@ import { publicError, publicErrors } from "./public-error"
 import { V2ManagedWarehouseErrors, V2QueryEngineRouteErrors, V2WarehouseErrors } from "./query-errors"
 import { AlertIncidentPublicId, AlertRulePublicId, EscalationChainPublicId } from "./resource-ids"
 import { EndpointAccess, handlerChecks, requires } from "../endpoint-access"
+import { AuditedRead } from "../audit-log"
 
 export { AlertIncidentPublicId, AlertRulePublicId } from "./resource-ids"
 
@@ -468,7 +469,7 @@ const createParamsFields = {
 	alert_on_no_data: Schema.optionalKey(
 		Schema.Boolean.annotate({
 			description:
-				"Count a window with no data (e.g. a raw query returning no rows) as a breach, so a rule that goes blind opens an incident. Default `false`: such windows are skipped. Not supported on grouped rules, where a group that stops reporting keeps its incident open until telemetry returns.",
+				"Count a window with no data (e.g. a raw query returning no rows) as a breach, so a rule that goes blind opens an incident. Default `false`: such windows are skipped. On a rule with `group_by` it applies to each group: a group the rule has seen that stops reporting counts as a breach until it reports again, its incident is resolved by hand, or it has sent no data for 24 hours, when the rule stops expecting it and resolves the incident. Resolving by hand does not retire the group while a live alert flow handles the rule.",
 		}),
 	),
 	destination_ids: Schema.optionalKey(
@@ -1048,6 +1049,7 @@ export class V2AlertRulesApiGroup extends HttpApiGroup.make("alertRules")
 				requires("telemetry:read"),
 				handlerChecks("alerts:manage", "query:sql"),
 			])
+			.annotate(AuditedRead, "telemetry.read")
 			.annotateMerge(
 				OpenApi.annotations({
 					identifier: "testAlertRule",
@@ -1073,6 +1075,7 @@ export class V2AlertRulesApiGroup extends HttpApiGroup.make("alertRules")
 				requires("telemetry:read"),
 				handlerChecks("alerts:manage", "query:sql"),
 			])
+			.annotate(AuditedRead, "telemetry.read")
 			.annotateMerge(
 				OpenApi.annotations({
 					identifier: "previewAlertRule",

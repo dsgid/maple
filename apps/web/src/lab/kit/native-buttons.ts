@@ -1,8 +1,6 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /** `/lab/kit/buttons`: the Effect UI kit's buttons, toggles, chips and small marks, in every variant. */
-import { UiSchema } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { UiSchema } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { ActionBar } from "@maple/views/kit/ActionBar"
 import { Alert, AlertTitle } from "@maple/views/kit/Alert"
 import { Button } from "@maple/views/kit/Button"
@@ -20,7 +18,7 @@ import { Toggle } from "@maple/views/kit/Toggle"
 import { ToggleGroup, toggledValues } from "@maple/views/kit/ToggleGroup"
 import { Typography } from "@maple/views/kit/Typography"
 import { Array as Arr, Schema } from "effect"
-import { SaveBar } from "../../native/kit/SaveBar"
+import { SaveBar } from "../../kit/SaveBar"
 import { KitPage, KitRow, KitSection } from "./native-layout"
 
 const VARIANTS = [
@@ -302,15 +300,15 @@ const CardButtons = (h: H) =>
 		),
 	)
 
-/** The kit action bar in its uses; `static` so the lab shows them in place, not stuck. */
+/** The kit action bar in its uses; `isSticky: false` so the lab shows them in place, not stuck. */
 const ActionBars = (h: H) => [
 	KitRow(h, "Unsaved changes (settings save bar)", [
-		...SaveBar(h, { isDirty: true, className: "static", onDiscard: NOOP, onSave: NOOP }),
+		...SaveBar(h, { isDirty: true, isSticky: false, onDiscard: NOOP, onSave: NOOP }),
 	]),
 	KitRow(h, "Save bar, with context", [
 		...SaveBar(h, {
 			isDirty: true,
-			className: "static",
+			isSticky: false,
 			changeCount: 2,
 			context: "Applies to 3 members on their next request.",
 			saveLabel: "Save role",
@@ -319,12 +317,13 @@ const ActionBars = (h: H) => [
 		}),
 	]),
 	KitRow(h, "Save bar, saving", [
-		...SaveBar(h, { isDirty: true, isPending: true, className: "static", onDiscard: NOOP, onSave: NOOP }),
+		...SaveBar(h, { isDirty: true, isPending: true, isSticky: false, onDiscard: NOOP, onSave: NOOP }),
 	]),
 	KitRow(h, "Editor, with a notice", [
 		ActionBar(h, {
 			label: "Rule actions",
-			className: "static w-full",
+			isSticky: false,
+			className: "w-full",
 			notice: [
 				Alert(h, { variant: "crit", size: "sm" }).children(
 					Icon(h, "CircleXmarkIcon"),
@@ -344,7 +343,8 @@ const ActionBars = (h: H) => [
 		ActionBar(h, {
 			label: "Step actions",
 			as: "footer",
-			className: "static w-full",
+			isSticky: false,
+			className: "w-full",
 			leading: [Button(h, { variant: "ghost", size: "sm" }, [Icon(h, "ArrowLeftIcon"), "Back"])],
 			actions: [
 				Typography(h, { size: "xs", tone: "muted" }).children("We keep listening while you move on."),

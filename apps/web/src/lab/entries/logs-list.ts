@@ -1,19 +1,22 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
-import { Array as Arr, String as Str } from "effect"
+import { Component } from "effect/ui"
+import { Number as Num, Array as Arr, String as Str } from "effect"
 import { FIXTURE_FAILURE } from "@maple/views/logs/fixture-layers"
-import { FIXTURE_ERROR_LOG, fixtureLogs } from "@maple/views/logs/fixtures"
-import { defineNativePage } from "../../native/island"
-import { type LogsListFixture, logsListIslandLayers } from "../../native/pages/logs/fixtures"
-import { logsListPageSpec } from "../../native/pages/logs/list"
-import type { Search } from "../../native/pages/logs/list-search"
+import {
+	FIXTURE_ERROR_LOG,
+	FIXTURE_EVENT_LOG,
+	fixtureEventLogs,
+	fixtureLogs,
+} from "@maple/views/logs/fixtures"
+import { defineNativePage } from "../../island"
+import { type LogsListFixture, logsListIslandLayers } from "../../pages/logs/fixtures"
+import { logsListPageSpec } from "../../pages/logs/list"
+import type { Search } from "../../pages/logs/list-search"
 import {
 	initialLogsListModel,
 	type LogsListModel,
 	LogsListPageNoDeps,
 	logsListProbe,
-} from "../../native/pages/logs/LogsListPage"
+} from "../../pages/logs/LogsListPage"
 import { AppRoute } from "../../route"
 import type { LabData } from "../lab-state"
 import { nativeShellLab } from "../native-shell-lab"
@@ -27,6 +30,9 @@ const ITEMS = [
 	"never-received",
 	"failed",
 	"filtered",
+	"severity-floor",
+	"events",
+	"sheet-event",
 	"sheet",
 	"sheet-trace",
 	"advanced",
@@ -36,7 +42,7 @@ type Item = (typeof ITEMS)[number]
 
 /** A body as long as a stack trace, unbroken, for the worst case. */
 const WORST_LOGS = Arr.map(fixtureLogs(40), (log, index) =>
-	index % 3 === 0 ? { ...log, body: `${log.body} ${Str.repeat(400)("x")}` } : log,
+	Num.remainder(index, 3) === 0 ? { ...log, body: `${log.body} ${Str.repeat(400)("x")}` } : log,
 )
 
 const SHEET_LIST: LogsListFixture = {
@@ -49,6 +55,11 @@ const sheetOpen: LogsListModel = {
 	sheetIndex: 0,
 	isSheetOpen: true,
 	sheetSession: 1,
+}
+
+/** The events view: every row carries an event name, the first as its detail read returns it. */
+const EVENT_LIST: LogsListFixture = {
+	list: { logs: [FIXTURE_EVENT_LOG, ...fixtureEventLogs(14)], cursor: null },
 }
 
 type State = Readonly<{ search: Search; fixture: LogsListFixture; model?: LogsListModel }>
@@ -91,6 +102,19 @@ const stateOf = (item: Item, data: LabData): State => {
 					columns: ["http.route"],
 				},
 				fixture: loaded,
+			}
+		case "severity-floor":
+			return { search: { minSeverity: 13, services: ["checkout"] }, fixture: loaded }
+		case "events":
+			return {
+				search: { eventsOnly: true, eventNames: ["checkout.order.placed", "cart.item.added"] },
+				fixture: EVENT_LIST,
+			}
+		case "sheet-event":
+			return {
+				search: { eventsOnly: true },
+				fixture: EVENT_LIST,
+				model: { ...sheetOpen, sheetLog: FIXTURE_EVENT_LOG },
 			}
 		case "sheet":
 			return { search: {}, fixture: SHEET_LIST, model: sheetOpen }

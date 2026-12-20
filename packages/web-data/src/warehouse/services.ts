@@ -1,11 +1,11 @@
-import { Clock, Effect, Schema, Array as Arr, String as Str } from "effect"
+import { Number as Num, Clock, Effect, Schema, Array as Arr, String as Str } from "effect"
 import {
 	coerceServiceOverviewRows,
 	formatWarehouseDateTime,
 	parseWarehouseDateTime,
 	serviceHealthSnapshotHours,
 	windowDurationSeconds,
-} from "@maple/query-engine"
+} from "@maple/query-client"
 import { QueryEngineExecuteRequest } from "@maple/domain/query-engine"
 import {
 	CommitSha,
@@ -17,21 +17,17 @@ import {
 	ServiceHealthSnapshotRequest,
 	ServiceOverviewRequest,
 } from "@maple/domain/http"
-import { MapleInternalHttp } from "./warehouse-services"
 import { scopeServicesToNamespaces } from "./namespace-scope"
 import {
 	buildBucketTimeline,
 	computeBucketSeconds,
 	toIsoBucket,
 	trimSparseLeadingBuckets,
+	default24hTimeRange as defaultServicesTimeRange,
+	sortByBucket,
 } from "./timeseries-utils"
-import {
-	WarehouseDateTimeString,
-	decodeInput,
-	executeQueryEngine,
-	extractFacets,
-	runWarehouseQuery,
-} from "./effect-utils"
+import { WarehouseDateTimeString, decodeInput, executeQueryEngine, extractFacets } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
 
 // Date format: "YYYY-MM-DD HH:mm:ss" (Tinybird/ClickHouse compatible)
 const dateTimeString = WarehouseDateTimeString
@@ -44,7 +40,7 @@ export {
 	type CommitBreakdown,
 	type ServiceOverview,
 	coerceServiceOverviewRows as coerceOverviewRows,
-} from "@maple/query-engine"
+} from "@maple/query-client"
 
 const GetServiceOverviewInput = Schema.Struct({
 	startTime: Schema.optional(dateTimeString),
@@ -81,21 +77,18 @@ const getServiceOverviewEffect = Effect.fn("QueryEngine.getServiceOverview")(fun
 	// here: it's service-level and all-environment (it can't be filtered by
 	// `DeploymentEnv`), so on these per-environment rows it would over-report and
 	// disagree with the env-scoped detail page.
-	const result = yield* runWarehouseQuery("serviceOverview", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.serviceOverview({
-				payload: new ServiceOverviewRequest({
-					startTime,
-					endTime,
-					environments: input.environments,
-					namespaces: input.namespaces,
-					commitShas: input.commitShas,
-					excludedEnvironments: input.excludedEnvironments,
-					excludedNamespaces: input.excludedNamespaces,
-					excludedCommitShas: input.excludedCommitShas,
-				}),
-			})
+	const result = yield* runInternalHttp("serviceOverview", (client) =>
+		client.queryEngine.serviceOverview({
+			payload: new ServiceOverviewRequest({
+				startTime,
+				endTime,
+				environments: input.environments,
+				namespaces: input.namespaces,
+				commitShas: input.commitShas,
+				excludedEnvironments: input.excludedEnvironments,
+				excludedNamespaces: input.excludedNamespaces,
+				excludedCommitShas: input.excludedCommitShas,
+			}),
 		}),
 	)
 
@@ -142,7 +135,7 @@ const getServiceHealthSnapshotEffect = Effect.fn("QueryEngine.getServiceHealthSn
 	const startTime = input.startTime ?? fallback.startTime
 	const endTime = input.endTime ?? fallback.endTime
 	// The snapshot reads whole hours, so its rates are per the hours it actually covered.
-	const durationSeconds = Math.max(serviceHealthSnapshotHours(startTime, endTime).seconds, 1)
+	const durationSeconds = Num.ReducerMax.combine(serviceHealthSnapshotHours(startTime, endTime).seconds, 1)
 
 	const scope = yield* scopeServicesToNamespaces({
 		namespaces: input.namespaces,
@@ -152,16 +145,13 @@ const getServiceHealthSnapshotEffect = Effect.fn("QueryEngine.getServiceHealthSn
 	})
 	if (scope.empty) return { data: [] as ServiceHealthSnapshot[] }
 
-	const response = yield* runWarehouseQuery("serviceHealthSnapshot", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.serviceHealthSnapshot({
-				payload: new ServiceHealthSnapshotRequest({
-					startTime,
-					endTime,
-					environments: input.environments,
-				}),
-			})
+	const response = yield* runInternalHttp("serviceHealthSnapshot", (client) =>
+		client.queryEngine.serviceHealthSnapshot({
+			payload: new ServiceHealthSnapshotRequest({
+				startTime,
+				endTime,
+				environments: input.environments,
+			}),
 		}),
 	)
 
@@ -176,9 +166,9 @@ const getServiceHealthSnapshotEffect = Effect.fn("QueryEngine.getServiceHealthSn
 				environment: row.environment || "unknown",
 				requestCount: row.requestCount,
 				errorCount: row.errorCount,
-				errorRate: row.requestCount > 0 ? row.errorCount / row.requestCount : 0,
+				errorRate: row.requestCount > 0 ? Num.divideUnsafe(row.errorCount, row.requestCount) : 0,
 				p95LatencyMs: row.p95LatencyMs,
-				throughput: row.requestCount / durationSeconds,
+				throughput: Num.divideUnsafe(row.requestCount, durationSeconds),
 			}),
 		),
 	}
@@ -207,7 +197,7 @@ const GetServiceHealthBaselineInput = Schema.Struct({
 
 export type GetServiceHealthBaselineInput = (typeof GetServiceHealthBaselineInput)["Encoded"]
 
-const BASELINE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+const BASELINE_WINDOW_MS = Num.multiply(Num.multiply(Num.multiply(Num.multiply(7, 24), 60), 60), 1000)
 
 // Snap a "YYYY-MM-DD HH:mm:ss" datetime down to the hour so the request
 // payload — and therefore the API-side cache key and the web atom key — stays
@@ -230,19 +220,18 @@ const getServiceHealthBaselineEffect = Effect.fn("QueryEngine.getServiceHealthBa
 	const nowDateTime = formatWarehouseDateTime(now)
 
 	const endTime = floorToHour(input.rangeStartTime ?? nowDateTime)
-	const startTime = formatWarehouseDateTime(warehouseDateTimeToMs(endTime) - BASELINE_WINDOW_MS)
+	const startTime = formatWarehouseDateTime(
+		Num.subtract(warehouseDateTimeToMs(endTime), BASELINE_WINDOW_MS),
+	)
 
-	const response = yield* runWarehouseQuery("serviceHealthBaseline", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.serviceHealthBaseline({
-				payload: new ServiceHealthBaselineRequest({
-					startTime,
-					endTime,
-					environments: input.environments,
-					namespaces: input.namespaces,
-				}),
-			})
+	const response = yield* runInternalHttp("serviceHealthBaseline", (client) =>
+		client.queryEngine.serviceHealthBaseline({
+			payload: new ServiceHealthBaselineRequest({
+				startTime,
+				endTime,
+				environments: input.environments,
+				namespaces: input.namespaces,
+			}),
 		}),
 	)
 
@@ -264,10 +253,6 @@ export interface ServiceTimeSeriesPoint {
 	tracedThroughput: number
 	hasSampling: boolean
 	errorRate: number
-}
-
-function sortByBucket<T extends { bucket: string }>(rows: T[]): T[] {
-	return Arr.sort(rows, (left: T, right: T) => Str.localeCompare(right.bucket)(left.bucket))
 }
 
 function fillServiceApdexPoints(
@@ -327,13 +312,6 @@ const GetServicesFacetsInput = Schema.Struct({
 })
 
 export type GetServicesFacetsInput = typeof GetServicesFacetsInput.Type
-
-const defaultServicesTimeRange = (nowMillis: number) => {
-	return {
-		startTime: formatWarehouseDateTime(nowMillis - 24 * 60 * 60 * 1000),
-		endTime: formatWarehouseDateTime(nowMillis),
-	}
-}
 
 export function getServicesFacets({ data }: { data: GetServicesFacetsInput }) {
 	return getServicesFacetsEffect({ data })
@@ -435,17 +413,14 @@ const getServiceApdexTimeSeriesEffect = Effect.fn("QueryEngine.getServiceApdexTi
 	const fallback = defaultServicesTimeRange(now)
 	const bucketSeconds = computeBucketSeconds(input.startTime, input.endTime)
 
-	const result = yield* runWarehouseQuery("serviceApdex", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.serviceApdex({
-				payload: new ServiceApdexRequest({
-					serviceName: input.serviceName,
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-					bucketSeconds,
-				}),
-			})
+	const result = yield* runInternalHttp("serviceApdex", (client) =>
+		client.queryEngine.serviceApdex({
+			payload: new ServiceApdexRequest({
+				serviceName: input.serviceName,
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+				bucketSeconds,
+			}),
 		}),
 	)
 

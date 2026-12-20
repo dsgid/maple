@@ -39,6 +39,11 @@ export type WarehouseQuerySettings = {
 	 * executor verifies that the live server exposes this setting.
 	 */
 	enableFullTextIndex?: number
+	/**
+	 * Cancel a running read-only HTTP query immediately if the client closes
+	 * the connection (timeout or fiber interruption). Vanilla ClickHouse only.
+	 */
+	cancelHttpReadonlyQueriesOnClientClose?: number
 }
 
 /**
@@ -73,6 +78,8 @@ export type WarehouseQueryOptions = {
  * profiles because it is a pure type with no execution-layer dependency.
  */
 export type SqlQueryOptions = WarehouseQueryOptions & {
+	/** Require a tenant token or BYO credentials before obtaining the SQL client. */
+	requireOrgCredentials?: boolean
 	/**
 	 * Semantic name for the query (e.g. "errorsByType", "spanHierarchy").
 	 * Annotated on the executeSql span as `query.context` so traces can be
@@ -113,6 +120,7 @@ const settingToCh: Record<keyof WarehouseQuerySettings, string> = {
 	maxThreads: "max_threads",
 	maxBlockSize: "max_block_size",
 	enableFullTextIndex: "enable_full_text_index",
+	cancelHttpReadonlyQueriesOnClientClose: "cancel_http_readonly_queries_on_client_close",
 } satisfies Record<keyof WarehouseQuerySettings, string>
 
 /**
@@ -125,6 +133,7 @@ const settingToCh: Record<keyof WarehouseQuerySettings, string> = {
 const TINYBIRD_RESTRICTED_SETTINGS: ReadonlyArray<keyof WarehouseQuerySettings> = [
 	"maxBlockSize",
 	"enableFullTextIndex",
+	"cancelHttpReadonlyQueriesOnClientClose",
 ]
 
 export const stripTinybirdRestrictedSettings = (

@@ -11,6 +11,7 @@ import type { ScrapeTargetRow as StoredScrapeTargetRow } from "@maple/db/tables"
 /** Discovery reads a target's connection, never its labels. */
 type ScrapeTargetRow = Omit<StoredScrapeTargetRow, "labelsJson">
 import {
+	Number as Num,
 	Clock,
 	Context,
 	Deferred,
@@ -235,6 +236,37 @@ export interface PlanetScaleDiscoveryServiceApi {
 	readonly invalidate: (targetId: string) => Effect.Effect<void>
 }
 
+// Target edits and discovery share this layer. Evicting stale endpoints needs
+// the cached entries and pending refreshes, without a provider client.
+export class PlanetScaleDiscoveryCache extends Context.Service<PlanetScaleDiscoveryCache>()(
+	"@maple/backend/services/PlanetScaleDiscoveryCache",
+	{
+		make: Effect.gen(function* () {
+			const cache = yield* Ref.make(HashMap.empty<string, CacheEntry>())
+
+			// In-flight refresh dedup keyed by target id (the bucket-cache/edge-cache
+			// idiom): N per-branch scrapes that miss the TTL together must share one
+			// SD fetch against PlanetScale's rate-limited endpoint instead of issuing
+			// N identical ones.
+			const inFlight = new Map<
+				string,
+				{ readonly await: Effect.Effect<ReadonlyArray<PlanetScaleSubTarget>, DiscoveryError> }
+			>()
+
+			const invalidate = (targetId: string) =>
+				Ref.update(cache, HashMap.remove(targetId)).pipe(
+					// Callers invalidate after credential/org changes — a later discover
+					// must start a fresh fetch, not join one issued with the old creds.
+					Effect.tap(Effect.sync(() => inFlight.delete(targetId))),
+				)
+
+			return { cache, inFlight, invalidate }
+		}),
+	},
+) {
+	static readonly layer = Layer.effect(this, this.make)
+}
+
 export class PlanetScaleDiscoveryService extends Context.Service<
 	PlanetScaleDiscoveryService,
 	PlanetScaleDiscoveryServiceApi
@@ -248,16 +280,7 @@ export class PlanetScaleDiscoveryService extends Context.Service<
 			(message) => new ScrapeTargetEncryptionError({ message }),
 		)
 
-		const cache = yield* Ref.make(HashMap.empty<string, CacheEntry>())
-
-		// In-flight refresh dedup keyed by target id (the bucket-cache/edge-cache
-		// idiom): N per-branch scrapes that miss the TTL together must share one
-		// SD fetch against PlanetScale's rate-limited endpoint instead of issuing
-		// N identical ones.
-		const inFlight = new Map<
-			string,
-			{ readonly await: Effect.Effect<ReadonlyArray<PlanetScaleSubTarget>, DiscoveryError> }
-		>()
+		const { cache, inFlight, invalidate } = yield* PlanetScaleDiscoveryCache
 
 		// Managed rows store no credentials — resolve (and auto-refresh) the org's
 		// OAuth grant at discovery time; manual rows decrypt their stored token.
@@ -355,7 +378,7 @@ export class PlanetScaleDiscoveryService extends Context.Service<
 				yield* Effect.logWarning("Collapsed duplicate PlanetScale sub-targets sharing a key").pipe(
 					Effect.annotateLogs({
 						scrapeTargetId: row.id,
-						collapsed: collected.length - entries.length,
+						collapsed: Num.subtract(collected.length, entries.length),
 						distinct: entries.length,
 					}),
 				)
@@ -376,7 +399,7 @@ export class PlanetScaleDiscoveryService extends Context.Service<
 					Effect.annotateLogs({
 						scrapeTargetId: row.id,
 						kept: kept.length,
-						filtered: entries.length - kept.length,
+						filtered: Num.subtract(entries.length, kept.length),
 					}),
 				)
 			}
@@ -401,7 +424,7 @@ export class PlanetScaleDiscoveryService extends Context.Service<
 			const now = yield* Clock.currentTimeMillis
 			const cacheMap = yield* Ref.get(cache)
 			const cached = Option.getOrUndefined(HashMap.get(cacheMap, row.id))
-			if (cached && now - cached.fetchedAt < DISCOVERY_TTL_MS) {
+			if (cached && Num.subtract(now, cached.fetchedAt) < DISCOVERY_TTL_MS) {
 				return cached.entries
 			}
 
@@ -475,17 +498,11 @@ export class PlanetScaleDiscoveryService extends Context.Service<
 				),
 			)
 
-		const invalidate = (targetId: string) =>
-			Ref.update(cache, HashMap.remove(targetId)).pipe(
-				// Callers invalidate after credential/org changes — a later discover
-				// must start a fresh fetch, not join one issued with the old creds.
-				Effect.tap(Effect.sync(() => inFlight.delete(targetId))),
-			)
-
 		return { discover, lastError, invalidate } satisfies PlanetScaleDiscoveryServiceApi
 	}),
 }) {
 	static readonly layer = Layer.effect(this, this.make).pipe(
+		Layer.provide(PlanetScaleDiscoveryCache.layer),
 		Layer.provide(FetchHttpClient.layer),
 		Layer.provide(PlanetScaleOAuthService.layer),
 	)

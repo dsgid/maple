@@ -1,4 +1,4 @@
-import { Array as Arr } from "effect"
+import { Number as Num, Array as Arr } from "effect"
 import { OTHER_COLOR } from "@maple/ui/lib/colors"
 /**
  * Helpers for keeping high-cardinality charts readable by collapsing the
@@ -29,6 +29,17 @@ export interface CategoricalRow {
 	collapsedCount?: number
 }
 
+/** Real categories may already use the default or a numbered variant. */
+function aggregateLabel(used: ReadonlySet<string>): string {
+	let label = OTHER_LABEL
+	let suffix = 2
+	while (used.has(label)) {
+		label = `${OTHER_LABEL} (${suffix})`
+		suffix = Num.increment(suffix)
+	}
+	return label
+}
+
 /**
  * Keep the top `max - 1` rows by value (descending) and sum the remaining rows
  * into a single `{ name: "Other", value }` row appended at the end. When the
@@ -39,14 +50,15 @@ export function bucketCategorical(
 	rows: ReadonlyArray<CategoricalRow>,
 	max: number = MAX_CATEGORICAL,
 ): CategoricalRow[] {
-	const sorted = [...rows].sort((a, b) => b.value - a.value)
+	const sorted = [...rows].sort((a, b) => Num.subtract(b.value, a.value))
 	if (max <= 1) return sorted
 	if (sorted.length <= max) return sorted
 
-	const head = sorted.slice(0, max - 1)
-	const tail = sorted.slice(max - 1)
-	const otherValue = Arr.reduce(tail, 0, (sum, r) => sum + r.value)
-	return [...head, { name: OTHER_LABEL, value: otherValue, collapsedCount: tail.length }]
+	const head = sorted.slice(0, Num.decrement(max))
+	const tail = sorted.slice(Num.decrement(max))
+	const otherValue = Arr.reduce(tail, 0, (sum, r) => Num.sum(sum, r.value))
+	const name = aggregateLabel(new Set(Arr.map(head, (row) => row.name)))
+	return [...head, { name, value: otherValue, collapsedCount: tail.length }]
 }
 
 export interface BucketedTimeseries<Row> {
@@ -82,32 +94,35 @@ export function bucketTimeseries<Row extends Record<string, unknown>>(
 		for (const key of seriesKeys) {
 			const v = row[key]
 			if (typeof v === "number" && Number.isFinite(v)) {
-				totals.set(key, (totals.get(key) ?? 0) + Math.abs(v))
+				totals.set(key, Num.sum(totals.get(key) ?? 0, Math.abs(v)))
 			}
 		}
 	}
 
-	const ranked = [...seriesKeys].sort((a, b) => (totals.get(b) ?? 0) - (totals.get(a) ?? 0))
-	const topKeys = ranked.slice(0, max - 1)
-	const tailKeys = new Set(ranked.slice(max - 1))
+	const ranked = [...seriesKeys].sort((a, b) => Num.subtract(totals.get(b) ?? 0, totals.get(a) ?? 0))
+	const topKeys = ranked.slice(0, Num.decrement(max))
+	const tailKeys = new Set(ranked.slice(Num.decrement(max)))
 
 	const topSet = new Set(topKeys)
+	// A real group named "Other" can be among the leaders. Keep its label
+	// and give the aggregate its own column in every bucket.
+	const otherKey = aggregateLabel(new Set([...topKeys, bucketField]))
 	const newRows = Arr.map(rows, (row) => {
 		const next: Record<string, unknown> = {}
 		next[bucketField] = row[bucketField]
-		let other = 0
+		let other: number | undefined
 		for (const key of seriesKeys) {
 			const v = row[key]
-			const num = typeof v === "number" && Number.isFinite(v) ? v : 0
+			if (typeof v !== "number" || !Number.isFinite(v)) continue
 			if (topSet.has(key)) {
-				next[key] = row[key]
+				next[key] = v
 			} else if (tailKeys.has(key)) {
-				other += num
+				other = Num.sum(other ?? 0, v)
 			}
 		}
-		next[OTHER_LABEL] = other
+		if (other !== undefined) next[otherKey] = other
 		return next as Row
 	})
 
-	return { rows: newRows, keys: [...topKeys, OTHER_LABEL] }
+	return { rows: newRows, keys: [...topKeys, otherKey] }
 }

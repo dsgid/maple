@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { type Component, Mount, UiSchema, type View } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Mount, UiSchema, type View } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { Array as Arr, Option, Schema, Stream } from "effect"
 import {
 	escapeContained,
@@ -13,11 +11,11 @@ import {
 	listId,
 	Mode,
 	pressesKeepFocus,
-} from "../ui/combobox.helpers"
-import { anchoredPopup } from "../ui/overlay/anchored"
-import { Align, positionDefaults, Side } from "../ui/overlay/position"
-import { isRovingKey, nextIndex } from "../ui/overlay/roving"
-import { liftToTopLayer } from "../ui/overlay/top-layer"
+} from "./combobox.helpers"
+import { anchoredPopup } from "./overlay/anchored"
+import { Align, positionDefaults, Side } from "./overlay/position"
+import { isRovingKey, nextIndex } from "./overlay/roving"
+import { liftToTopLayer } from "./overlay/top-layer"
 import {
 	closing,
 	isPopupMounted,
@@ -38,7 +36,7 @@ import {
 // draw it as the Foldkit kit does are in `./ComboboxView`, `./Autocomplete` and `./ComboboxPicker`.
 // The caller owns the selection: a pick is `ChangedValue` or `ChangedSelection`.
 
-export { filterItems, inputId, itemId, listId, Mode } from "../ui/combobox.helpers"
+export { filterItems, inputId, itemId, listId, Mode } from "./combobox.helpers"
 
 export const ComboboxProps = Schema.Struct({
 	/** The element ids' stem (`<id>-input`, `<id>-list`, `<id>-input-<n>`). */
@@ -547,8 +545,5 @@ export interface ComboboxViewParts extends ComboboxPartsState {
 	readonly clearSelection: View.Part<"button", []>
 	readonly clearInput: View.Part<"button", []>
 }
-
-/** The values and parts a `Combobox` hands its consumer's closure. */
-export type ComboboxParts = Component.Headless.Parts<typeof Combobox>
 
 export type { PopupPhase }

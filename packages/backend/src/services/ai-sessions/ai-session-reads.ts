@@ -36,10 +36,12 @@ import {
 	type TenantContext,
 } from "@maple/domain/http"
 import { traceSessionTraceId } from "@maple/domain/gen-ai"
-import { Array as Arr, Effect, Option, Order, Record as Rec } from "effect"
+import { Number as Num, Array as Arr, Effect, Option, Order, Record as Rec } from "effect"
 import { CH, formatWarehouseDateTime, parseWarehouseDateTime } from "@maple/query-engine"
 import * as Integrations from "@maple/query-engine-integrations"
+import { mapAiSpansWithEventContent } from "./ai-session-content"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
+import { isMissingAiProviderOperationColumns } from "@maple/backend/services/warehouse/missing-table"
 
 /**
  * The AI agent session warehouse reads, one per request shape.
@@ -62,6 +64,8 @@ const countedFilters = (payload: {
 	readonly models?: ReadonlyArray<string> | undefined
 	readonly agentNames?: ReadonlyArray<string> | undefined
 	readonly toolNames?: ReadonlyArray<string> | undefined
+	readonly providers?: ReadonlyArray<string> | undefined
+	readonly operations?: ReadonlyArray<string> | undefined
 	readonly search?: string | undefined
 }) => ({
 	vendorIds: payload.vendorIds,
@@ -70,6 +74,8 @@ const countedFilters = (payload: {
 	models: payload.models,
 	agentNames: payload.agentNames,
 	toolNames: payload.toolNames,
+	providers: payload.providers,
+	operations: payload.operations,
 	search: payload.search,
 })
 
@@ -338,16 +344,29 @@ export const readAiSessionFacets = Effect.fn("AiSessionReads.facets")(function* 
 ) {
 	const warehouse = yield* WarehouseQueryService
 	yield* Effect.annotateCurrentSpan({ orgId: tenant.orgId })
-	const compiled = CH.compileUnion(Integrations.aiSessionFacetsQuery(), {
-		orgId: tenant.orgId,
-		startTime: payload.startTime,
-		endTime: payload.endTime,
-	})
-	const rows = yield* warehouse.compiledQuery(tenant, compiled, {
-		profile: "list",
-		context: "aiSessionsFacets",
-	})
-	// One UNION ALL result carrying every dimension, split by facetType.
+	const read = (providerOperation: boolean) =>
+		warehouse.compiledQuery(
+			tenant,
+			CH.compile(Integrations.aiSessionFacetsQuery({ providerOperation }), {
+				orgId: tenant.orgId,
+				startTime: payload.startTime,
+				endTime: payload.endTime,
+			}),
+			{ profile: "list", context: "aiSessionsFacets" },
+		)
+	// A store below migration 0086 has no provider or operation: the same facets without them.
+	const rows = yield* read(true).pipe(
+		Effect.catchIf(isMissingAiProviderOperationColumns, () =>
+			Effect.gen(function* () {
+				yield* Effect.logWarning(
+					"ai_trace_index has no Provider or Operation column; facets read without them",
+				).pipe(Effect.annotateLogs({ orgId: tenant.orgId }))
+				yield* Effect.annotateCurrentSpan("query.rollup.fallback", true)
+				return yield* read(false)
+			}),
+		),
+	)
+	// Single-scan result carrying every dimension, split by facetType.
 	const pick = (facetType: Integrations.AiSessionFacetType) =>
 		Arr.map(
 			Arr.filter(rows, (row) => row.facetType === facetType),
@@ -360,6 +379,8 @@ export const readAiSessionFacets = Effect.fn("AiSessionReads.facets")(function* 
 		models: pick("model"),
 		agents: pick("agent"),
 		tools: pick("tool"),
+		providers: pick("provider"),
+		operations: pick("operation"),
 	})
 })
 
@@ -389,7 +410,7 @@ export const readAiSessionDistributions = Effect.fn("AiSessionReads.distribution
 			buckets: Arr.map(Rec.toEntries(row.buckets), ([floor, count]) => ({
 				floor: Number(floor),
 				count,
-			})).sort((a, b) => a.floor - b.floor),
+			})).sort((a, b) => Num.subtract(a.floor, b.floor)),
 			p50: row.p50,
 			p95: row.p95,
 		}
@@ -467,7 +488,7 @@ export const readAiSessionSpans = Effect.fn("AiSessionReads.spans")(function* (
 	}
 	// One row past the page tells a full last page from one with more after it. A one-span page
 	// whose lookahead row alone breaks the byte cap is read again without it, keeping its cursor.
-	const lookahead = yield* readRows(limit + 1).pipe(
+	const lookahead = yield* readRows(Num.increment(limit)).pipe(
 		Effect.map((rows) => ({ rows, assumeMore: false })),
 		Effect.catchTag("@maple/http/ai-sessions/AiSessionTooLargeError", (error) =>
 			limit === 1
@@ -477,7 +498,7 @@ export const readAiSessionSpans = Effect.fn("AiSessionReads.spans")(function* (
 	)
 	const rows = lookahead.rows
 	const page = rows.slice(0, limit)
-	const last = page[page.length - 1]
+	const last = page[Num.decrement(page.length)]
 	const nextCursor =
 		(rows.length > limit || (lookahead.assumeMore && rows.length === limit)) && last !== undefined
 			? { timestamp: last.timestamp, spanId: last.spanId }
@@ -493,7 +514,7 @@ export const readAiSessionSpans = Effect.fn("AiSessionReads.spans")(function* (
 	// Mapped server-side: the raw attribute map is the dominant weight
 	// of this read and nothing downstream needs it.
 	return new GetAiSessionSpansResponse({
-		data: Integrations.mapAiSpans(page),
+		data: yield* mapAiSpansWithEventContent(tenant, page),
 		...(nextCursor !== undefined && { nextCursor }),
 	})
 })
@@ -793,7 +814,7 @@ export const readAiToolErrorSamples = Effect.fn("AiSessionReads.toolErrorSamples
 				session: payload.session,
 				variant: payload.variant,
 				before: payload.before,
-				limit: limit + 1,
+				limit: Num.increment(limit),
 			}),
 			{ orgId: tenant.orgId, startTime: payload.startTime, endTime: payload.endTime },
 			{ rowSchema: Integrations.aiToolErrorOccurrencesRowSchema },
@@ -801,7 +822,7 @@ export const readAiToolErrorSamples = Effect.fn("AiSessionReads.toolErrorSamples
 		{ profile: "list", context: "aiToolsErrorOccurrences" },
 	)
 	const occurrences = ranked.slice(0, limit)
-	const last = occurrences[occurrences.length - 1]
+	const last = occurrences[Num.decrement(occurrences.length)]
 	const nextCursor =
 		ranked.length > limit && last !== undefined
 			? { timestamp: last.timestamp, spanId: last.spanId }
@@ -886,9 +907,9 @@ const toolsSelection = (payload: {
  */
 const previousWindow = (startTime: string, endTime: string) => {
 	const start = parseWarehouseDateTime(startTime)
-	const span = parseWarehouseDateTime(endTime) - start
+	const span = Num.subtract(parseWarehouseDateTime(endTime), start)
 	return {
-		prevStartTime: formatWarehouseDateTime(start - span),
+		prevStartTime: formatWarehouseDateTime(Num.subtract(start, span)),
 		prevEndTime: formatWarehouseDateTime(start),
 	}
 }
@@ -964,7 +985,7 @@ const usageOf = (row: Integrations.AiSessionTotalsOutput | Integrations.AiSessio
 		cacheRead: row.cacheReadTokens,
 	}
 	const reporting: AiSessionTokenReporting =
-		tokens.input + tokens.output + tokens.cacheRead > 0 ? "per-call" : "none"
+		Num.sum(Num.sum(tokens.input, tokens.output), tokens.cacheRead) > 0 ? "per-call" : "none"
 	// Nothing reported a cost is "not measured", not "free".
 	const cost = row.costReporters === 0 ? undefined : row.cost
 	return { reporting, tokens, cost }

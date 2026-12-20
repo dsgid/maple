@@ -1,27 +1,28 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Command, UiSchema, type View } from "@effect/ui"
-import { Html } from "@effect/ui/html"
-import { warehouseDateTimeToIso } from "@maple/query-engine"
+import { Command, UiSchema, type View } from "effect/ui"
+import { Html } from "effect/ui/html"
+import { warehouseDateTimeToIso } from "@maple/query-client"
 import { writeClipboard } from "@maple/ui/lib/clipboard"
 import { cacheResultStyles, getCacheInfo } from "@maple/ui/lib/cache"
 import { calculateSelfTime, getServiceColor } from "@maple/ui/lib/colors"
 import { formatDuration, formatNumber, formatPercent } from "@maple/ui/lib/format"
 import { getSpanKindLabel, getSpanStatusBadgeClass } from "@maple/ui/lib/span-kind"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, Effect, Option, Record as Rec, Schema } from "effect"
+import { DateTime, Number as Num, Array as Arr, Effect, Option, Record as Rec, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import type { LoadFailure } from "../../data/load-failure"
 import { formatProfileValue } from "../../profiles/profile-flamegraph-view.helpers"
 import { FrameScope } from "../../profiles/profile-tree"
+import { effectUiSpan, effectUiStory, hasStory, isStoryEvent } from "../../traces/effect-ui"
 import { AttributeScope } from "../../traces/span-panel/message"
 import { CopyState } from "../../traces/span-panel/model"
 import { getCloudPlatform, outcomeBadgeStyle, type PlatformInfo } from "../../traces/span-panel/platform"
 import { PROFILE_SPAN_CAP, subtreeIsCut, subtreeSpanIds, TAB_VALUES } from "../../traces/span-panel/update"
+import { droppedLabel, spanFlagLabels, spanFlagsHex } from "../../traces/span-fidelity"
+import { sampledLabel } from "../../traces/trace-coverage"
 import { SpanNodeData, toSpanNode } from "../../traces/trace-data"
 import type { LogEntry, SpanDetail, SpanProfile } from "../../traces/trace-source"
-import { afterCopyStatusHold } from "../../ui/copy-button.helpers"
-import type { IconName } from "../../ui/icon.helpers"
+import { afterCopyStatusHold } from "../copy-button.helpers"
+import type { IconName } from "../icon.helpers"
 import { Badge } from "../Display"
 import { DocsLink } from "../DocsLink"
 import { EmptyMessage } from "../Empty"
@@ -45,19 +46,32 @@ import { TextLinkButton } from "../TextLink"
 import { Timestamp } from "../Timestamp"
 import { TruncatedText } from "../TruncatedText"
 import { Typography } from "../Typography"
+import { CommandFlow, StorySection } from "./EffectUiStory"
 import {
 	AttributesSection,
 	CopyableValue,
 	SelectableValue,
 	SpanErrorSection,
 	SpanEventsSection,
+	SpanLinkedFromSection,
+	SpanLinksSection,
 	type SpanPanelViewEvents,
 	type SpanPanelViewState,
+	SpanScopeSection,
 } from "./SpanPanelParts"
-import { dataOf, LOG_LIMIT, matchRead, SpanDetailQuery, SpanLogsQuery, SpanProfileQuery } from "./SpanQueries"
+import {
+	dataOf,
+	LOG_LIMIT,
+	matchRead,
+	SpanDetailQuery,
+	SpanLinkedFromQuery,
+	SpanLogsQuery,
+	SpanProfileQuery,
+} from "./SpanQueries"
 
 // The span detail panel (Effect UI), as `../../traces/span-panel`: the span's header, stats,
-// platform and error blocks, then Details / Logs / Infrastructure / Profile tabs. Its reads are
+// platform and error blocks, then Details (events, links, attributes, scope) / Logs /
+// Infrastructure / Profile tabs. Its reads are
 // queries over `TraceSource`. The page mounts it per span (key it by span id), owns the selection
 // and hears what the reader asks for; a new `refreshKey` reads everything again.
 
@@ -95,6 +109,7 @@ export const SpanPanelMessage = UiSchema.TaggedEnum({
 	ClickedClose: {},
 	ClickedParentSpan: { spanId: Schema.String },
 	ClickedLog: { key: Schema.String },
+	ClickedLink: { traceId: Schema.String, spanId: Schema.String },
 	ClickedCopy: { id: Schema.String, text: Schema.String },
 	SucceededWriteSpanClipboard: { id: Schema.String, generation: Schema.Number },
 	FailedWriteSpanClipboard: { id: Schema.String, generation: Schema.Number },
@@ -112,11 +127,13 @@ export const SpanPanelMessage = UiSchema.TaggedEnum({
 })
 export type SpanPanelMessage = typeof SpanPanelMessage.Type
 
-/** What the panel asks of the page: close it, select another span, open a log, or filter the list. */
+/** What the panel asks of the page: close it, select or open another span, open a log, or filter the list. */
 export const SpanPanelEvents = UiSchema.TaggedEnum({
 	RequestedClose: {},
 	RequestedSpan: { spanId: Schema.String },
 	RequestedLog: { key: Schema.String },
+	/** A span link was opened: the linked span, in this trace or another. */
+	RequestedLinkedSpan: { traceId: Schema.String, spanId: Schema.String },
 	RequestedAttributeFilter: {
 		scope: AttributeScope,
 		key: Schema.String,
@@ -181,6 +198,18 @@ const SpanPanelDef = Html.component({
 				...readArgs(props),
 			}),
 		},
+		linkedFrom: {
+			query: SpanLinkedFromQuery,
+			args: ({ props }) =>
+				props.span.isMissing === true
+					? undefined
+					: {
+							traceId: props.span.traceId,
+							spanId: props.span.spanId,
+							timestamp: props.span.startTime,
+							refreshKey: props.refreshKey ?? "",
+						},
+		},
 		profile: {
 			query: SpanProfileQuery,
 			args: ({ props }) =>
@@ -214,7 +243,8 @@ const TAB_LABELS = {
 	infrastructure: { icon: "ServerIcon", text: " Infrastructure" },
 } as const satisfies Record<TabValue, { icon: IconName; text: string }>
 
-const epochOf = (value: string): number => new Date(warehouseDateTimeToIso(value)).getTime()
+const epochOf = (value: string): number =>
+	Option.getOrUndefined(DateTime.make(warehouseDateTimeToIso(value)))?.epochMilliseconds ?? Number.NaN
 
 const PanelHeader = (h: H, span: SpanNodeData, state: SpanPanelViewState) => {
 	const serviceColor = getServiceColor(span.serviceName)
@@ -246,6 +276,7 @@ const PanelHeader = (h: H, span: SpanNodeData, state: SpanPanelViewState) => {
 						spanAttributes: span.spanAttributes,
 						spanKind: span.spanKind,
 						textClassName: "font-semibold text-sm",
+						showsRedaction: true,
 					}),
 				],
 			),
@@ -276,18 +307,26 @@ const PanelHeader = (h: H, span: SpanNodeData, state: SpanPanelViewState) => {
 	)
 }
 
-/** Duration, self time, share of trace, status and cache result. */
-const SummaryStats = (h: H, props: SpanPanelProps, state: SpanPanelViewState) => {
+/** Duration, self time, share of trace, status, cache result and the sampling the span stands for. */
+const SummaryStats = (
+	h: H,
+	props: SpanPanelProps,
+	state: SpanPanelViewState,
+	sampled: Option.Option<string>,
+	dropped: Option.Option<string>,
+) => {
 	const { span } = props
 	const node = toSpanNode(span)
 	const duration = formatDuration(span.durationMs)
 	const selfTimeMs = span.children.length > 0 ? calculateSelfTime(node, node.children) : null
-	const traceShare = props.totalDurationMs > 0 ? span.durationMs / props.totalDurationMs : null
+	const traceShare =
+		props.totalDurationMs > 0 ? Num.divideUnsafe(span.durationMs, props.totalDurationMs) : null
 	const cacheInfo = getCacheInfo({ ...span.spanAttributes })
 	return HStack(h, {
 		gap: "4",
 		align: "center",
-		className: "border-b px-3 py-1.5 text-xs shrink-0",
+		wrap: true,
+		className: "gap-y-1 border-b px-3 py-1.5 text-xs shrink-0",
 	}).children(
 		HStack(h, { gap: "1.5" }).children(
 			Icon(h, "ClockIcon", { size: 12, className: "text-muted-foreground" }),
@@ -320,6 +359,20 @@ const SummaryStats = (h: H, props: SpanPanelProps, state: SpanPanelViewState) =>
 				size: "xs",
 				className: cacheResultStyles[cacheInfo.result],
 			}).children(cacheInfo.result === "hit" ? "HIT" : "MISS"),
+		Option.match(sampled, {
+			onNone: () => null,
+			onSome: (label) =>
+				Typography(h, { tone: "muted", mono: true })
+					.attr("title", "This span was kept by sampling and stands for that many spans")
+					.children(label),
+		}),
+		Option.match(dropped, {
+			onNone: () => null,
+			onSome: (label) =>
+				Typography(h, { tone: "warning" })
+					.attr("title", `The SDK dropped ${label} at its limits`)
+					.children("truncated"),
+		}),
 	)
 }
 
@@ -347,7 +400,12 @@ const CacheSummary = (h: H, span: SpanNodeData) => {
 }
 
 /** The cloud platform / database block (Cloudflare, PostgreSQL, ...). */
-const PlatformSummary = (h: H, platform: PlatformInfo, state: SpanPanelViewState) =>
+const PlatformSummary = (
+	h: H,
+	platform: PlatformInfo,
+	state: SpanPanelViewState,
+	lead: View.Content<SpanPanelMessage> | null = null,
+) =>
 	h.div.class("@container/platform border-b px-3 py-2 text-xs shrink-0 space-y-1.5").children(
 		HStack(h, { gap: "1.5" }).children(
 			Icon(h, platform.icon, { size: 12, className: cn("shrink-0", platform.accentClassName) }),
@@ -356,9 +414,10 @@ const PlatformSummary = (h: H, platform: PlatformInfo, state: SpanPanelViewState
 				Badge(h, {
 					variant: "outline",
 					size: "xs",
-					className: cn("ml-auto", outcomeBadgeStyle(platform.outcome.bad)),
+					className: cn("ml-auto", outcomeBadgeStyle(platform.outcome)),
 				}).children(platform.outcome.value),
 		),
+		lead,
 		KeyValueList(h, {
 			className: "grid grid-cols-1 gap-x-4 gap-y-1 text-2xs @min-[22rem]/platform:grid-cols-2",
 		}).children(
@@ -396,11 +455,17 @@ const PlatformSummary = (h: H, platform: PlatformInfo, state: SpanPanelViewState
 
 /** The span's window inside the trace's wall-clock track. */
 const PositionBar = (h: H, props: SpanPanelProps, color: string) => {
-	const offsetMs = epochOf(props.span.startTime) - epochOf(props.traceStartTime)
+	const offsetMs = Num.subtract(epochOf(props.span.startTime), epochOf(props.traceStartTime))
 	const total = props.totalDurationMs
 	if (!Number.isFinite(offsetMs) || total <= 0) return null
-	const offsetPct = Math.min(Math.max((offsetMs / total) * 100, 0), 100)
-	const widthPct = Math.min(Math.max((props.span.durationMs / total) * 100, 0.75), 100 - offsetPct)
+	const offsetPct = Num.ReducerMin.combine(
+		Num.ReducerMax.combine(Num.multiply(Num.divideUnsafe(offsetMs, total), 100), 0),
+		100,
+	)
+	const widthPct = Num.ReducerMin.combine(
+		Num.ReducerMax.combine(Num.multiply(Num.divideUnsafe(props.span.durationMs, total), 100), 0.75),
+		Num.subtract(100, offsetPct),
+	)
 	return h.div.class("py-1").children(
 		h.div.class("relative h-1.5 w-full overflow-hidden rounded-full bg-muted").children(
 			h.div.attrs({
@@ -423,8 +488,17 @@ const PositionBar = (h: H, props: SpanPanelProps, color: string) => {
 	)
 }
 
-const SpanCard = (h: H, props: SpanPanelProps, state: SpanPanelViewState, color: string) => {
+const SpanCard = (
+	h: H,
+	props: SpanPanelProps,
+	state: SpanPanelViewState,
+	color: string,
+	traceState: string,
+	dropped: Option.Option<string>,
+	flags: number | null,
+) => {
 	const { span } = props
+	const flagLabels = spanFlagLabels(flags)
 	return h.div.class("space-y-1").children(
 		Heading(h, { level: 4, variant: "label" }).children("Span"),
 		h.div.class("rounded-md border p-2 space-y-1 text-xs").children(
@@ -467,6 +541,39 @@ const SpanCard = (h: H, props: SpanPanelProps, state: SpanPanelViewState, color:
 							],
 						),
 					]),
+				traceState !== "" &&
+					KeyValue(h, { label: "Trace state", mono: true, wrap: true }, [
+						CopyableValue(
+							h,
+							state,
+							VIEW_EVENTS,
+							{ id: "trace-state", value: traceState, label: "trace state" },
+							[traceState],
+						),
+					]),
+				flags !== null &&
+					flagLabels.length > 0 &&
+					KeyValue(h, { label: "Flags", title: `OTLP span flags ${spanFlagsHex(flags)}` }, [
+						HStack(h, { gap: "2", wrap: true, justify: "end" }).children(
+							Arr.map(flagLabels, (flag) =>
+								Typography(h, { tone: flag.id === "not-sampled" ? "warning" : "foreground" })
+									.attrs({ title: flag.title, "data-flag": flag.id })
+									.children(flag.text),
+							),
+						),
+					]),
+				Option.match(dropped, {
+					onNone: () => false,
+					onSome: (label) =>
+						KeyValue(
+							h,
+							{
+								label: "Dropped by SDK",
+								title: "Left off the span when it passed the SDK's attribute, event or link limit",
+							},
+							[Typography(h, { tone: "warning" }).children(label)],
+						),
+				}),
 			),
 		),
 	)
@@ -479,6 +586,7 @@ const AttributesBody = (
 	detail: AsyncResult.AsyncResult<Option.Option<SpanDetail>, LoadFailure>,
 	state: SpanPanelViewState,
 	isFilterable: boolean,
+	linkedFromSection: View.Content<SpanPanelMessage> | false,
 ) => {
 	const section = (scope: AttributeScope, attributes: Readonly<Record<string, string>>, title: string) =>
 		AttributesSection(h, state, VIEW_EVENTS, scope, attributes, title, { isFilterable })
@@ -502,13 +610,33 @@ const AttributesBody = (
 					.children("Couldn't load all attributes. Showing the ones loaded with the trace."),
 				section("span", span.spanAttributes, "Span attributes"),
 				section("resource", span.resourceAttributes, "Resource attributes"),
+				// Its own read: the spans that link here can be known while the detail is not.
+				linkedFromSection,
 			],
 			onData: (found) => {
 				const full = detailOr(span, found)
+				const ui = effectUiSpan(span.spanName, full.spanAttributes)
+				// A Command's or navigation's messages are its story; the Events list keeps the rest.
+				const isStory = hasStory(ui)
 				return [
-					SpanEventsSection(h, state, VIEW_EVENTS, full.events),
+					isStory &&
+						StorySection(h, effectUiStory(full.events), {
+							command: ui !== null && ui.kind === "command" ? ui : null,
+							spanName: span.spanName,
+						}),
+					SpanEventsSection(
+						h,
+						state,
+						VIEW_EVENTS,
+						isStory ? Arr.filter(full.events, (event) => !isStoryEvent(event)) : full.events,
+					),
+					SpanLinksSection(h, state, VIEW_EVENTS, full.links ?? [], (link) =>
+						SpanPanelMessage.ClickedLink({ traceId: link.traceId, spanId: link.spanId }),
+					),
+					linkedFromSection,
 					section("span", full.spanAttributes, "Span attributes"),
 					section("resource", full.resourceAttributes, "Resource attributes"),
+					SpanScopeSection(h, state, VIEW_EVENTS, full.scope),
 				]
 			},
 		},
@@ -639,8 +767,9 @@ export const SpanPanel = SpanPanelDef.make({
 		ClickedClose: ($) => $.emit(SpanPanelEvents.RequestedClose()),
 		ClickedParentSpan: ($, { spanId }) => $.emit(SpanPanelEvents.RequestedSpan({ spanId })),
 		ClickedLog: ($, { key }) => $.emit(SpanPanelEvents.RequestedLog({ key })),
+		ClickedLink: ($, link) => $.emit(SpanPanelEvents.RequestedLinkedSpan(link)),
 		ClickedCopy: ($, { id, text }) => {
-			const generation = ($.model.copies[id]?.generation ?? 0) + 1
+			const generation = Num.increment($.model.copies[id]?.generation ?? 0)
 			const status = $.model.copies[id]?.status ?? "idle"
 			const copies = Rec.set($.model.copies, id, { status, generation })
 			return text === ""
@@ -681,7 +810,18 @@ export const SpanPanel = SpanPanelDef.make({
 			onNone: () => span.spanAttributes,
 			onSome: (found) => detailOr(span, found).spanAttributes,
 		})
-		const platform = getCloudPlatform(spanAttrs)
+		// The span's own row, once read: its trace state and sampling ride on it.
+		const row = Option.flatten(dataOf(detail))
+		const traceState = Option.getOrElse(
+			Option.flatMapNullishOr(row, (found) => found.traceState),
+			() => "",
+		)
+		const sampled = Option.flatMap(row, (found) => sampledLabel(found.sampleRate))
+		// Unknown counts and flags (a row from before the columns) draw nothing.
+		const dropped = Option.flatMap(row, droppedLabel)
+		const flags = Option.getOrNull(Option.flatMapNullishOr(row, (found) => found.flags))
+		const platform = getCloudPlatform(spanAttrs, span.spanName)
+		const ui = effectUiSpan(span.spanName, spanAttrs)
 		// Shown when the span has samples, and when the read failed: a failure is not "no samples".
 		const hasProfileTab = matchRead(profile, {
 			onEmpty: () => false,
@@ -702,12 +842,29 @@ export const SpanPanel = SpanPanelDef.make({
 		const panel = (value: string) => {
 			if (value === "details")
 				return [
-					h.div
-						.class("p-3 space-y-3")
-						.children(
-							SpanCard(h, props, state, serviceColor),
-							...AttributesBody(h, span, detail, state, props.canFilterAttributes),
+					h.div.class("p-3 space-y-3").children(
+						SpanCard(h, props, state, serviceColor, traceState, dropped, flags),
+						...AttributesBody(
+							h,
+							span,
+							detail,
+							state,
+							props.canFilterAttributes,
+							// An add-on to the span's own row: while it loads or fails, nothing shows.
+							SpanLinkedFromSection(
+								h,
+								state,
+								VIEW_EVENTS,
+								Option.getOrUndefined(dataOf(h.queries.linkedFrom)),
+								props.timeZone,
+								(link) =>
+									SpanPanelMessage.ClickedLink({
+										traceId: link.traceId,
+										spanId: link.spanId,
+									}),
+							),
 						),
+					),
 				]
 			if (value === "profile" && hasProfileTab)
 				return [
@@ -739,9 +896,15 @@ export const SpanPanel = SpanPanelDef.make({
 		return SidePanelFrame(h).children(
 			PanelHeader(h, span, state),
 			ScrollArea(h, { className: "min-h-0 flex-1", idPrefix: "span-panel-scroll" }).children(
-				SummaryStats(h, props, state),
+				SummaryStats(h, props, state, sampled, dropped),
 				CacheSummary(h, span),
-				platform !== null && PlatformSummary(h, platform, state),
+				platform !== null &&
+					PlatformSummary(
+						h,
+						platform,
+						state,
+						ui !== null && ui.kind === "command" ? CommandFlow(h, span.spanName, ui) : null,
+					),
 				span.statusCode === "Error" &&
 					span.statusMessage !== "" &&
 					SpanErrorSection(h, state, VIEW_EVENTS, {

@@ -7,8 +7,6 @@ import {
 	type OrgId,
 	type PullRequestContext,
 	type PullRequestFile,
-	type PullRequestReviewPublication,
-	type PullRequestReviewPublished,
 	type PullRequestSummary,
 	type VcsInstallation,
 	type VcsRepo,
@@ -119,12 +117,6 @@ export interface VcsSourceServiceApi {
 		repository: string,
 		number: number,
 	) => Effect.Effect<PullRequestContext, VcsRepositoryScopedError>
-	/** Post a review's outcome onto its pull request. The only write this service makes. */
-	readonly publishPullRequestReview: (
-		orgId: OrgId,
-		repository: string,
-		publication: PullRequestReviewPublication,
-	) => Effect.Effect<PullRequestReviewPublished, VcsRepositoryScopedError>
 	readonly searchCode: (
 		orgId: OrgId,
 		repository: string,
@@ -203,8 +195,7 @@ export class VcsSourceService extends Context.Service<VcsSourceService, VcsSourc
 				return installations
 			})
 
-			// Both reads at once: every source and sandbox call checks access, and in sequence they
-			// were two round trips (one more per extra installation) in front of each call.
+			// Both reads at once: in sequence they were two round trips in front of each listing.
 			const connectedRepositories = Effect.fn("VcsSourceService.connectedRepositories")(function* (
 				orgId: OrgId,
 			) {
@@ -273,14 +264,13 @@ export class VcsSourceService extends Context.Service<VcsSourceService, VcsSourc
 				orgId: OrgId,
 				fullName: string,
 			) {
-				const entries = yield* connectedRepositories(orgId)
-				const found = Option.getOrUndefined(
-					Arr.findFirst(
-						entries,
-						(entry) => Str.toLowerCase(entry.repository.fullName) === Str.toLowerCase(fullName),
-					),
-				)
+				// Access is checked live on every call: one indexed point read, never a cached snapshot.
+				yield* Effect.annotateCurrentSpan("maple.vcs.repo_lookup", "point")
+				const match = yield* asPersistence(repoStore.findActiveRepositoryByFullName(orgId, fullName))
+				const found = Option.getOrUndefined(match)
 				if (found === undefined) {
+					// A miss with no active installation keeps its "not connected" answer.
+					yield* activeInstallations(orgId)
 					return yield* new VcsSourceRepositoryNotFoundError({
 						repository: fullName,
 						message: `Repository '${fullName}' is not connected to this Maple organization. Call list_source_repositories to see the available repositories.`,
@@ -396,30 +386,6 @@ export class VcsSourceService extends Context.Service<VcsSourceService, VcsSourc
 							name: repository.name,
 						},
 						number,
-					),
-				)
-			})
-
-			const publishPullRequestReview: VcsSourceServiceApi["publishPullRequestReview"] = Effect.fn(
-				"VcsSourceService.publishPullRequestReview",
-			)(function* (orgId, repositoryName, publication) {
-				yield* Effect.annotateCurrentSpan({
-					orgId,
-					"vcs.repository.full_name": repositoryName,
-					"vcs.pull_request.number": publication.number,
-					"vcs.ref.head.revision": publication.headSha,
-				})
-				const { installation, repository } = yield* resolveRepository(orgId, repositoryName)
-				const provider = yield* asUpstream(providers.resolve(repository.provider))
-				return yield* asUpstream(
-					provider.publishPullRequestReview(
-						installation,
-						{
-							externalRepoId: repository.externalRepoId,
-							owner: repository.owner,
-							name: repository.name,
-						},
-						publication,
 					),
 				)
 			})
@@ -560,7 +526,6 @@ export class VcsSourceService extends Context.Service<VcsSourceService, VcsSourc
 				fetchPullRequest,
 				listPullRequestFiles,
 				getPullRequestContext,
-				publishPullRequestReview,
 				searchCode,
 				readFile,
 				resolveCheckout,

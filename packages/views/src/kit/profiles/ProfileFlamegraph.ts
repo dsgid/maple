@@ -1,10 +1,8 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Mount, Subscription, UiSchema } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Mount, Subscription, UiSchema } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import { formatNumber } from "@maple/ui/lib/format"
-import { Array as Arr, Option, Schema, Stream } from "effect"
+import { Number as Num, Array as Arr, Option, Schema, Stream } from "effect"
 import {
 	FLAME_REVISION_ATTRIBUTE,
 	flameChartStream,
@@ -27,8 +25,8 @@ import {
 	scopedStacks,
 	topFunctions,
 } from "../../profiles/profile-tree"
-import { XmarkIcon } from "../../ui/control-icons"
-import { stripClass } from "../../ui/rule.helpers"
+import { XmarkIcon } from "../control-icons"
+import { stripClass } from "../rule.helpers"
 import { Button } from "../Button"
 import { CompactSearchInput } from "../CompactSearchInput"
 import { Kbd } from "../Display"
@@ -263,7 +261,7 @@ export const ProfileFlamegraph = ProfileFlamegraphDef.make({
 			$.evolve({ selectedNodeId: Option.fromNullOr(nodeId), selectedIn: $.props.scope }),
 		// Every new chart reports its zoom once, usually what the Model already holds.
 		ChangedZoom: ($, { isZoomed }) => (isZoomed === $.model.isZoomed ? $.model : $.evolve({ isZoomed })),
-		ClickedReset: ($) => $.evolve({ resetToken: (token) => token + 1 }),
+		ClickedReset: ($) => $.evolve({ resetToken: (token) => Num.increment(token) }),
 		ChangedSearch: ($, { value }) => $.evolve({ search: value }),
 		PickedScope: ($, { scope }) =>
 			scope === $.props.scope
@@ -280,7 +278,7 @@ export const ProfileFlamegraph = ProfileFlamegraphDef.make({
 						profileKey,
 						selectedNodeId: Option.none(),
 						search: "",
-						resetToken: (token) => token + 1,
+						resetToken: (token) => Num.increment(token),
 					}),
 	},
 	subscriptions: ($) => [

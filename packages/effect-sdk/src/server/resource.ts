@@ -77,6 +77,12 @@ export interface ResolvedResource {
 	 */
 	readonly endpoint: string
 	readonly ingestKey: Redacted.Redacted | undefined
+	/**
+	 * Extra export request headers from `OTEL_EXPORTER_OTLP_HEADERS`, names lower-cased; empty
+	 * unless `OTEL_EXPORTER_OTLP_ENDPOINT` is the endpoint in use. They may hold a credential:
+	 * never log them or copy them into an attribute.
+	 */
+	readonly headers: Record<string, string>
 	readonly resource: {
 		readonly serviceName: string
 		readonly serviceVersion: string | undefined
@@ -114,6 +120,9 @@ export const resolveResource = Effect.fn("resolveResource")(function* (config: R
 
 	const envIngestKey = yield* EnvConfig.ingestKey
 	const ingestKey = config.ingestKey ? Redacted.make(config.ingestKey) : Option.getOrUndefined(envIngestKey)
+	// An endpoint set in code is not the OTel-configured exporter, so its headers stay out.
+	const envHeaders = yield* EnvConfig.otlpHeaders
+	const headers = config.endpoint ? {} : envHeaders
 
 	// Only OTEL_SERVICE_NAME may override `service.name` from OTEL_RESOURCE_ATTRIBUTES (OTel spec).
 	const envResourceAttributes = yield* EnvConfig.otelResourceAttributes
@@ -168,6 +177,7 @@ export const resolveResource = Effect.fn("resolveResource")(function* (config: R
 	return {
 		endpoint,
 		ingestKey,
+		headers,
 		environment,
 		resource: { serviceName, serviceVersion, attributes },
 	} satisfies ResolvedResource
@@ -205,6 +215,8 @@ export const resolveResourceFromEnv = (
 			? Redacted.make(rawIngestKey)
 			: undefined
 
+	const headers = config.endpoint ? {} : EnvConfig.resolveOtlpHeaders((key) => stringOrUndefined(env[key]))
+
 	const envCommitSha =
 		stringOrUndefined(env.COMMIT_SHA) ??
 		stringOrUndefined(env.RAILWAY_GIT_COMMIT_SHA) ??
@@ -232,6 +244,8 @@ export const resolveResourceFromEnv = (
 		stringOrUndefined(env.MAPLE_ENVIRONMENT) ??
 		stringOrUndefined(env.RAILWAY_ENVIRONMENT_NAME) ??
 		stringOrUndefined(env.DEPLOYMENT_ENV) ??
+		stringOrUndefined(env.VERCEL_ENV) ??
+		stringOrUndefined(env.NODE_ENV) ??
 		"development"
 
 	const serviceName =
@@ -259,6 +273,7 @@ export const resolveResourceFromEnv = (
 	return {
 		endpoint,
 		ingestKey,
+		headers,
 		environment,
 		resource: { serviceName, serviceVersion, attributes },
 	}

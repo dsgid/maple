@@ -1,5 +1,7 @@
 import { describe, it } from "@effect/vitest"
-import { Effect, Array as Arr, String as Str } from "effect"
+import { resetConsentForTests, setConsent } from "@maple/browser-session"
+import { Effect, ManagedRuntime, Metric, Result, Array as Arr, String as Str } from "effect"
+import { OtlpExporter } from "effect/observability"
 import { afterEach, expect, vi } from "vitest"
 import { layer } from "./layer.js"
 
@@ -111,5 +113,63 @@ describe("Maple.layer (client) — session linking after refactor", () => {
 		expect(Arr.map(hints, (hint) => hint.authorization)).toEqual(["Bearer secret", null])
 		expect(hints).toHaveLength(2)
 		for (const hint of hints) expect(hint.sdk).toMatch(/^maple-effect-sdk-client\/\d+\.\d+\.\d+$/)
+	})
+})
+
+describe("Maple.layer (client) — page lifecycle", () => {
+	let restore: () => void
+
+	afterEach(() => {
+		restore?.()
+	})
+
+	const config = {
+		serviceName: "web-test",
+		endpoint: "https://collector.test",
+		ingestKey: "secret",
+		tracerExportInterval: "1 hour",
+		emitSessionMeta: false,
+		replay: { enabled: false },
+	} as const
+
+	it("under requireConsent sends nothing before the grant, then post-grant spans and metrics", async () => {
+		const posts: Array<{ readonly url: string; readonly body: string }> = []
+		onFetch = async (request) => {
+			posts.push({ url: request.url, body: await request.text() })
+			return new Response(null, { status: 200 })
+		}
+		restore = () => {
+			onFetch = ok
+			setConsent(false)
+			resetConsentForTests()
+		}
+		const runtime = ManagedRuntime.make(layer({ ...config, privacy: { requireConsent: true } }))
+		const counter = Metric.counter("consent_counter")
+		const flush = Effect.flatMap(Effect.service(OtlpExporter.Flusher), (flusher) => flusher.flush)
+
+		await runtime.runPromise(
+			Effect.all([Effect.void.pipe(Effect.withSpan("before-consent")), Metric.update(counter, 5)]).pipe(
+				Effect.andThen(flush),
+			),
+		)
+		expect(posts).toEqual([])
+
+		setConsent(true)
+		await runtime.runPromise(
+			Effect.all([Effect.void.pipe(Effect.withSpan("after-consent")), Metric.update(counter, 2)]).pipe(
+				Effect.andThen(flush),
+			),
+		)
+		const sent = (path: string) =>
+			Arr.join(
+				Arr.filterMap(posts, (post) =>
+					Str.endsWith(path)(post.url) ? Result.succeed(post.body) : Result.failVoid,
+				),
+				"\n",
+			)
+		expect(sent("/v1/traces")).toContain('"after-consent"')
+		expect(sent("/v1/traces")).not.toContain('"before-consent"')
+		expect(sent("/v1/metrics")).toContain('"consent_counter"')
+		await runtime.dispose()
 	})
 })

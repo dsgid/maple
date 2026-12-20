@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto"
 import { EdgeCacheService } from "@maple/cache"
 import { type PackageAdvisory, type PackageRef, packageKey } from "@maple/domain/package-advisories"
-import { Array as Arr, Context, Effect, Layer, Schedule, Schema, String as Str } from "effect"
+import { Number as Num, Array as Arr, Context, Effect, Layer, Schedule, Schema, String as Str } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { advisoriesOf, OsvRecord, OsvVulnResponse, toOsvRecord } from "./osv-records"
 
@@ -13,7 +12,7 @@ const OSV_API = "https://api.osv.dev/v1"
 /** OSV's cap on queries per `querybatch` call. */
 const BATCH_SIZE = 1000
 const CACHE_BUCKET = "osv-vulns"
-const CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+const CACHE_TTL_SECONDS = Num.multiply(Num.multiply(Num.multiply(7, 24), 60), 60)
 const CACHE_READ_TIMEOUT_MS = 150
 const REQUEST_TIMEOUT = "15 seconds"
 /** Distinct vulnerabilities read per call; past it the answer says how many it left unread. */
@@ -48,23 +47,6 @@ export interface AdvisoryQuery {
 export interface ResolvedAdvisories {
 	readonly byPackage: ReadonlyMap<string, ReadonlyArray<PackageAdvisory>>
 	readonly unread: number
-}
-
-const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))
-
-/**
- * A SHA-256 over every queried package and its sorted `id@modified` list, plus `version`. A record
- * never changes for one `id@modified`, so the same fingerprint means the same matches.
- */
-export const fingerprintOf = (query: AdvisoryQuery, version: number): string => {
-	const entries = Arr.map(query.packages, (ref) => {
-		const key = packageKey(ref)
-		const vulns = Arr.map(query.found.get(key) ?? [], (vuln) => `${vuln.id}@${vuln.modified}`)
-		return [key, [...new Set(vulns)].sort()] as const
-	}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-	return createHash("sha256")
-		.update(encodeJson({ version, packages: entries }))
-		.digest("hex")
 }
 
 export class PackageAdvisoryCatalogError extends Schema.TaggedError<PackageAdvisoryCatalogError>()(
@@ -177,7 +159,7 @@ export class PackageAdvisoryCatalog extends Context.Service<
 											: [{ ref: page.ref, pageToken: page.nextPageToken }],
 									),
 									next,
-									depth + 1,
+									Num.increment(depth),
 								)
 							}),
 						)
@@ -244,7 +226,7 @@ export class PackageAdvisoryCatalog extends Context.Service<
 					return list.length === 0 ? [] : [[packageKey(ref), list] as const]
 				}),
 			)
-			return { byPackage, unread: vulns.length - read.length } satisfies ResolvedAdvisories
+			return { byPackage, unread: Num.subtract(vulns.length, read.length) } satisfies ResolvedAdvisories
 		})
 
 		const advisories = (packages: ReadonlyArray<PackageRef>) =>

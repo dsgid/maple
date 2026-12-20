@@ -3,8 +3,8 @@
  * facets, volume, the Columns picker's keys, patterns and a trace's spans, all inside `WINDOW`.
  */
 import { SpanId, TraceId } from "@maple/domain"
-import { Array as Arr, Schema, String as Str } from "effect"
-import type { LogRecord } from "../ui/logs/log-row-view"
+import { Number as Num, Array as Arr, Schema, String as Str } from "effect"
+import type { LogRecord } from "../kit/logs/log-row-view"
 import type { LogAttributeKey, LogFacets, LogPatterns, LogVolumeBucket, TraceSpans } from "./log-source"
 
 /** The window every fixture read is for: twelve hours to noon UTC. */
@@ -25,15 +25,15 @@ const SEVERITIES = [
 
 /** A plain request log at `index` seconds before 11:59:59, by severity in a fixed rotation. */
 export const fixtureLog = (index: number): LogRecord => {
-	const second = Str.padStart(2, "0")(String(59 - (index % 60)))
-	const minute = Str.padStart(2, "0")(String(59 - Math.floor(index / 60)))
-	const severity = Arr.getUnsafe(SEVERITIES, index % SEVERITIES.length)
+	const second = Str.padStart(2, "0")(String(Num.subtract(59, Num.remainder(index, 60))))
+	const minute = Str.padStart(2, "0")(String(Num.subtract(59, Math.floor(Num.divideUnsafe(index, 60)))))
+	const severity = Arr.getUnsafe(SEVERITIES, Num.remainder(index, SEVERITIES.length))
 	return {
 		timestamp: `2026-10-01T11:${minute}:${second}.000Z`,
 		exactTimestamp: `2026-10-01 11:${minute}:${second}.000000000`,
 		severityText: severity.text,
 		severityNumber: severity.number,
-		serviceName: index % 3 === 0 ? "checkout" : "storefront",
+		serviceName: Num.remainder(index, 3) === 0 ? "checkout" : "storefront",
 		body: `GET /cart/${index} 200`,
 		traceId: undefined,
 		spanId: undefined,
@@ -52,6 +52,8 @@ export const FIXTURE_ERROR_LOG: LogRecord = {
 	body: "PaymentError: card declined\n    at charge (payments.ts:42)\n    at checkout (cart.ts:118)",
 	traceId: FIXTURE_TRACE_ID,
 	spanId: FIXTURE_SPAN_ID,
+	scopeName: "checkout.payments",
+	scopeVersion: "2.3.1",
 	logAttributes: {
 		"exception.type": "PaymentError",
 		"exception.message": "card declined",
@@ -66,9 +68,55 @@ export const FIXTURE_ERROR_LOG: LogRecord = {
 	},
 }
 
+/**
+ * An OTel event as its detail read returns it: named, first seen 4.2 s after it happened, and cut
+ * at its SDK's attribute limit.
+ */
+export const FIXTURE_EVENT_LOG: LogRecord = {
+	timestamp: "2026-10-01T11:57:12.250Z",
+	exactTimestamp: "2026-10-01 11:57:12.250000000",
+	severityText: "INFO",
+	severityNumber: 9,
+	serviceName: "checkout",
+	body: "Order ord_1042 placed",
+	traceId: undefined,
+	spanId: undefined,
+	scopeName: "checkout.orders",
+	scopeVersion: "1.4.0",
+	logAttributes: {
+		"event.name": "checkout.order.placed",
+		"order.id": "ord_1042",
+		"order.total": "129.90",
+	},
+	resourceAttributes: {
+		"host.name": "web-1",
+		"deployment.environment.name": "production",
+		"service.namespace": "shop",
+	},
+	eventName: "checkout.order.placed",
+	observedTimestamp: "2026-10-01 11:57:16.450000000",
+	droppedAttributesCount: 3,
+}
+
+const EVENT_NAMES = ["checkout.order.placed", "cart.item.added", "feature_flag.evaluation"] as const
+
+/** `count` OTel events as the list read returns them: the name rides in the attributes. */
+export const fixtureEventLogs = (count: number): ReadonlyArray<LogRecord> =>
+	Arr.map(Arr.range(0, Num.decrement(count)), (index) => {
+		const name = Arr.getUnsafe(EVENT_NAMES, Num.remainder(index, EVENT_NAMES.length))
+		return {
+			...fixtureLog(index),
+			severityText: "INFO",
+			severityNumber: 9,
+			serviceName: "checkout",
+			body: name === "feature_flag.evaluation" ? "" : `${name} ord_${Num.sum(1000, index)}`,
+			logAttributes: { "event.name": name, "order.id": `ord_${Num.sum(1000, index)}` },
+		}
+	})
+
 /** `count` rows newest first, the error log third when `withError`. */
 export const fixtureLogs = (count: number, withError = true): ReadonlyArray<LogRecord> => {
-	const rows = Arr.map(Arr.range(0, count - 1), fixtureLog)
+	const rows = Arr.map(Arr.range(0, Num.decrement(count)), fixtureLog)
 	return withError && count > 3 ? [...Arr.take(rows, 2), FIXTURE_ERROR_LOG, ...Arr.drop(rows, 2)] : rows
 }
 
@@ -85,6 +133,11 @@ export const FIXTURE_FACETS: LogFacets = {
 	],
 	deploymentEnvs: [{ name: "production", count: 1_215 }],
 	namespaces: [{ name: "shop", count: 1_215 }],
+	eventNames: [
+		{ name: "checkout.order.placed", count: 96 },
+		{ name: "cart.item.added", count: 58 },
+		{ name: "feature_flag.evaluation", count: 12 },
+	],
 }
 
 export const FIXTURE_ATTRIBUTE_KEYS: ReadonlyArray<LogAttributeKey> = [

@@ -1,11 +1,9 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * What a native page with charts reads beside its data, as queries: the chart library loaded once,
  * and the theme colours its charts draw with. Queries (not a Command and a Mount) so a server
  * render and a test answer them with fixture layers, as they answer the page's data.
  */
-import { Query } from "@effect/ui"
+import { Query } from "effect/ui"
 import { ChartRuntimeLoadError } from "../../charts/chart-runtime"
 import { ThemeColors, themeColorsStream } from "../../charts/theme-colors"
 import { LoadFailure, toLoadFailure } from "../../data/load-failure"

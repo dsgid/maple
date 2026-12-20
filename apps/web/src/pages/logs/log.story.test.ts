@@ -1,0 +1,34 @@
+import { encodeLogKey } from "@maple/views/lib/log-key"
+import { FIXTURE_ERROR_LOG, fixtureLog } from "@maple/views/logs/fixtures"
+import { Component } from "effect/ui"
+import { Story } from "effect/ui/testing"
+import { Effect, type Scope } from "effect"
+import { assert, describe, it } from "vitest"
+import { Navigate } from "../../app-requests"
+import { logPageFixtureProps } from "./fixtures"
+import { LogPageMessage, LogPageNoDeps } from "./LogPage"
+
+const story = <E>(steps: Effect.Effect<void, E, Scope.Scope>) => Effect.runPromise(Effect.scoped(steps))
+
+/** The page entered on the error log, its read answered. */
+const entered = Effect.gen(function* () {
+	const s = yield* Story.make(LogPageNoDeps, logPageFixtureProps(encodeLogKey(FIXTURE_ERROR_LOG)))
+	s.loaded("log", FIXTURE_ERROR_LOG)
+	return s
+})
+
+describe("log page", () => {
+	it("opens a log picked from the trace or the context on its own page", () =>
+		story(
+			Effect.gen(function* () {
+				const s = yield* entered
+				const picked = fixtureLog(4)
+				s.send(LogPageMessage.SelectedLogInPanels({ log: picked })).expectExact(Navigate)
+				assert.deepStrictEqual(s.pending[0]?.command.args, {
+					url: `/logs/${encodeLogKey(picked)}`,
+					isReplace: false,
+				})
+				s.resolve(Navigate, Component.noop)
+			}),
+		))
+})

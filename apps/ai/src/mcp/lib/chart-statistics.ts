@@ -1,6 +1,6 @@
 import type { BreakdownItem, TimeseriesPoint } from "@maple/domain"
 import type { QueryBuilderDataSource, QueryResultContract } from "@maple/query-model"
-import { Array as Arr, Record as Rec, String as Str } from "effect"
+import { Number as Num, Array as Arr, Record as Rec, String as Str } from "effect"
 
 export type ChartFlag =
 	| "EMPTY"
@@ -74,7 +74,22 @@ export interface QueryStats {
 	seriesStats: SeriesStat[]
 }
 
-export function computeTimeseriesStats(points: ReadonlyArray<TimeseriesPoint>): QueryStats {
+/** One budget per widget across base and formula queries. Include a whole query
+ * or keep the usual head/tail samples, so a chart never implies false continuity. */
+export function widgetSeriesStats(includePoints: boolean) {
+	let remaining = includePoints ? 2000 : 0
+	return (points: ReadonlyArray<TimeseriesPoint>) =>
+		computeTimeseriesStats(points, (size) => {
+			if (size > remaining) return false
+			remaining = Num.subtract(remaining, size)
+			return true
+		})
+}
+
+export function computeTimeseriesStats(
+	points: ReadonlyArray<TimeseriesPoint>,
+	takeAll?: (size: number) => boolean,
+): QueryStats {
 	if (points.length === 0) {
 		return { rowCount: 0, seriesCount: 0, seriesStats: [] }
 	}
@@ -86,6 +101,7 @@ export function computeTimeseriesStats(points: ReadonlyArray<TimeseriesPoint>): 
 		}
 	}
 
+	const full = takeAll?.(Num.multiply(points.length, seriesNames.size)) ?? false
 	const seriesStats: SeriesStat[] = []
 	for (const name of seriesNames) {
 		let min: number | null = null
@@ -98,17 +114,18 @@ export function computeTimeseriesStats(points: ReadonlyArray<TimeseriesPoint>): 
 		const samples: SeriesSample[] = []
 
 		Arr.forEach(points, (point, idx) => {
-			const includeAsSample = idx < SAMPLE_HEAD || idx >= points.length - SAMPLE_TAIL
+			const includeAsSample =
+				full || idx < SAMPLE_HEAD || idx >= Num.subtract(points.length, SAMPLE_TAIL)
 			const value = point.series[name]
 			if (value === undefined || value === null || Number.isNaN(value)) {
-				nullCount++
+				nullCount = Num.increment(nullCount)
 				if (includeAsSample) samples.push({ bucket: point.bucket, value: null })
 				return
 			}
-			validCount++
-			sum += value
-			if (value === 0) zeroCount++
-			if (value < 0) negativeCount++
+			validCount = Num.increment(validCount)
+			sum = Num.sum(sum, value)
+			if (value === 0) zeroCount = Num.increment(zeroCount)
+			if (value < 0) negativeCount = Num.increment(negativeCount)
 			if (min === null || value < min) min = value
 			if (max === null || value > max) max = value
 			if (includeAsSample) samples.push({ bucket: point.bucket, value })
@@ -118,7 +135,7 @@ export function computeTimeseriesStats(points: ReadonlyArray<TimeseriesPoint>): 
 			name,
 			min,
 			max,
-			avg: validCount > 0 ? sum / validCount : null,
+			avg: validCount > 0 ? Num.divideUnsafe(sum, validCount) : null,
 			validCount,
 			nullCount,
 			zeroCount,
@@ -154,24 +171,24 @@ export function computeBreakdownStats(rows: ReadonlyArray<BreakdownItem>): Query
 	for (const row of rows) {
 		const value = row.value
 		if (value === undefined || value === null || Number.isNaN(value)) {
-			nullCount++
+			nullCount = Num.increment(nullCount)
 			continue
 		}
-		validCount++
-		sum += value
-		if (value === 0) zeroCount++
-		if (value < 0) negativeCount++
+		validCount = Num.increment(validCount)
+		sum = Num.sum(sum, value)
+		if (value === 0) zeroCount = Num.increment(zeroCount)
+		if (value < 0) negativeCount = Num.increment(negativeCount)
 		if (min === null || value < min) min = value
 		if (max === null || value > max) max = value
 	}
 
-	const sortedDesc = [...rows].sort((a, b) => (b.value ?? 0) - (a.value ?? 0))
+	const sortedDesc = [...rows].sort((a, b) => Num.subtract(b.value ?? 0, a.value ?? 0))
 	const samples: SeriesSample[] = []
 	for (const row of sortedDesc.slice(0, SAMPLE_HEAD)) {
 		samples.push({ bucket: row.name, value: row.value })
 	}
-	if (sortedDesc.length > SAMPLE_HEAD + SAMPLE_TAIL) {
-		for (const row of sortedDesc.slice(sortedDesc.length - SAMPLE_TAIL)) {
+	if (sortedDesc.length > Num.sum(SAMPLE_HEAD, SAMPLE_TAIL)) {
+		for (const row of sortedDesc.slice(Num.subtract(sortedDesc.length, SAMPLE_TAIL))) {
 			samples.push({ bucket: row.name, value: row.value })
 		}
 	}
@@ -184,7 +201,7 @@ export function computeBreakdownStats(rows: ReadonlyArray<BreakdownItem>): Query
 				name: "values",
 				min,
 				max,
-				avg: validCount > 0 ? sum / validCount : null,
+				avg: validCount > 0 ? Num.divideUnsafe(sum, validCount) : null,
 				validCount,
 				nullCount,
 				zeroCount,
@@ -306,11 +323,11 @@ export function computeFlags(stats: QueryStats, ctx: FlagContext = {}): ChartFla
 	const seriesTotals: Array<{ name: string; total: number }> = []
 
 	for (const series of stats.seriesStats) {
-		totalValid += series.validCount
-		totalNull += series.nullCount
-		totalZero += series.zeroCount
-		totalNegative += series.negativeCount
-		const total = series.avg !== null ? series.avg * series.validCount : 0
+		totalValid = Num.sum(totalValid, series.validCount)
+		totalNull = Num.sum(totalNull, series.nullCount)
+		totalZero = Num.sum(totalZero, series.zeroCount)
+		totalNegative = Num.sum(totalNegative, series.negativeCount)
+		const total = series.avg !== null ? Num.multiply(series.avg, series.validCount) : 0
 		seriesTotals.push({ name: series.name, total })
 	}
 
@@ -336,8 +353,8 @@ export function computeFlags(stats: QueryStats, ctx: FlagContext = {}): ChartFla
 		if (allFlat && !flags.includes("FLAT_LINE")) flags.push("FLAT_LINE")
 	}
 
-	const expected = stats.rowCount * Math.max(stats.seriesCount, 1)
-	if (expected > 0 && totalNull / expected > 0.3 && !flags.includes("SUSPICIOUS_GAP")) {
+	const expected = Num.multiply(stats.rowCount, Num.ReducerMax.combine(stats.seriesCount, 1))
+	if (expected > 0 && Num.divideUnsafe(totalNull, expected) > 0.3 && !flags.includes("SUSPICIOUS_GAP")) {
 		flags.push("SUSPICIOUS_GAP")
 	}
 
@@ -372,12 +389,15 @@ export function computeFlags(stats: QueryStats, ctx: FlagContext = {}): ChartFla
 	}
 
 	if (Arr.isArrayNonEmpty(seriesTotals) && seriesTotals.length >= 2) {
-		const grandTotal = Arr.reduce(seriesTotals, 0, (acc, s) => acc + Math.abs(s.total))
+		const grandTotal = Arr.reduce(seriesTotals, 0, (acc, s) => Num.sum(acc, Math.abs(s.total)))
 		if (grandTotal > 0) {
 			const top = Arr.reduce(Arr.tailNonEmpty(seriesTotals), Arr.headNonEmpty(seriesTotals), (max, s) =>
 				Math.abs(s.total) > Math.abs(max.total) ? s : max,
 			)
-			if (Math.abs(top.total) / grandTotal > 0.99 && !flags.includes("SINGLE_SERIES_DOMINATES")) {
+			if (
+				Num.divideUnsafe(Math.abs(top.total), grandTotal) > 0.99 &&
+				!flags.includes("SINGLE_SERIES_DOMINATES")
+			) {
 				flags.push("SINGLE_SERIES_DOMINATES")
 			}
 		}

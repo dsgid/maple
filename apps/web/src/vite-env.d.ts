@@ -5,6 +5,8 @@ interface ImportMetaEnv {
 	readonly VITE_CLERK_PUBLISHABLE_KEY?: string
 	readonly VITE_CLERK_SIGN_IN_URL?: string
 	readonly VITE_CLERK_SIGN_UP_URL?: string
+	/** The auth satellite domain this build runs on (`docs/dashboard-apps.md`); unset on Maple's own. */
+	readonly VITE_CLERK_SATELLITE_DOMAIN?: string
 	readonly VITE_COMMIT_SHA?: string
 	readonly VITE_ELECTRIC_SYNC_DISABLED?: string
 	readonly VITE_ELECTRIC_SYNC_URL?: string
@@ -14,8 +16,6 @@ interface ImportMetaEnv {
 	readonly VITE_MAPLE_ENVIRONMENT?: string
 	readonly VITE_MAPLE_INGEST_KEY?: string
 	readonly VITE_MAPLE_LAB?: string
-	/** `1` boots the Effect UI root (`native/root`) instead of the Foldkit one. */
-	readonly VITE_MAPLE_NATIVE_ROOT?: string
 	readonly VITE_MAPLE_REGION?: string
 	readonly VITE_MAPLE_REGION_APP_URLS?: string
 	readonly VITE_MAPLE_REPLAY?: string

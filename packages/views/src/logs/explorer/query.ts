@@ -1,9 +1,11 @@
-import { Array as Arr, Record as Rec, Schema } from "effect"
+import { Number as Num, Array as Arr, Option, Record as Rec, Schema } from "effect"
 import { decodeLogAttributeFilter, logAttributeQueryFilters } from "../../lib/log-attribute-filters"
 import { attributeChipText, toQueryAttributeFilter } from "../../lib/where-clause-filters"
-import { facetChipsOf } from "../../ui/filters/facet-lists"
+import { facetChipsOf } from "../../kit/filters/facet-lists"
+import { EVENT_NAME_ATTRIBUTE } from "../log-fidelity"
 import type { LogsFilterInput } from "../log-source"
 import { clauseParams } from "./advanced-filter-sync"
+import { severityFloorLabel, validSeverityFloor } from "./severity-floor"
 
 // What the logs explorer shows, as plain data: each app keeps it in its own URL (the dashboard's
 // typed search, Maple Local's hash) under the same names, so a filtered link reads the same in both.
@@ -14,7 +16,7 @@ const Contains = Schema.optional(Schema.Literal("contains"))
 const attributeFilterLeafFields = {
 	key: Schema.String,
 	value: Schema.String,
-	matchMode: Schema.optionalKey(Schema.Literals(["contains", "exists", "gt", "gte", "lt", "lte"])),
+	matchMode: Schema.optionalKey(Schema.Literals(["contains", "has", "exists", "gt", "gte", "lt", "lte"])),
 	negated: Schema.optionalKey(Schema.Boolean),
 }
 
@@ -38,6 +40,8 @@ export const LogsQuery = Schema.Struct({
 	excludedSeverities: StringList,
 	excludedDeploymentEnvs: StringList,
 	excludedNamespaces: StringList,
+	/** A severity floor: only logs whose severity number is this or above (`13` is WARN and above). */
+	minSeverity: Schema.optional(Schema.Number),
 	/** Exact attribute filters from a row or the sheet: `[!]log:<key>=<value>` / `[!]res:<key>=<value>`. */
 	attrs: StringList,
 	/** The advanced filter's clause; the facet params it sets are synced into their own params. */
@@ -46,6 +50,10 @@ export const LogsQuery = Schema.Struct({
 	resourceAttributeFilters: Schema.optional(Schema.Array(AttributeFilterEntry)),
 	/** Attribute keys pinned as stream columns, in pin order. */
 	columns: StringList,
+	/** Exact OTel event names: only records whose event name is one of these. */
+	eventNames: StringList,
+	/** The events view: only records that carry an event name, whatever it is. */
+	eventsOnly: Schema.optional(Schema.Boolean),
 	/** Substring match on the body. */
 	search: Schema.optional(Schema.String),
 	traceId: Schema.optional(Schema.String),
@@ -94,6 +102,19 @@ export const attributeQueryFilters = (query: LogsQuery) => {
 	}
 }
 
+/** The events view as a filter: the record carries an event name. */
+const HAS_EVENT_NAME = { key: EVENT_NAME_ATTRIBUTE, mode: "exists" } as const
+
+/** The attribute filters with the events view among them: it narrows whatever they narrow. */
+const attributeFiltersOf = (
+	query: LogsQuery,
+): Pick<LogsFilterInput, "attributeFilters" | "resourceAttributeFilters"> => {
+	const attributes = attributeQueryFilters(query)
+	return query.eventsOnly === true
+		? { ...attributes, attributeFilters: [...(attributes.attributeFilters ?? []), HAS_EVENT_NAME] }
+		: attributes
+}
+
 /**
  * The stream's filters. An app-wide namespace pin overrides the query's namespace filters (they
  * stay in the URL; unpinning restores them).
@@ -111,44 +132,49 @@ export const listFiltersOf = (query: LogsQuery, pinnedNamespace: string | null):
 		excludedSeverities: query.excludedSeverities,
 		excludedEnvironments: query.excludedDeploymentEnvs,
 		excludedNamespaces: isPinned ? undefined : query.excludedNamespaces,
+		minSeverity: Option.getOrUndefined(validSeverityFloor(query.minSeverity)),
 		search: query.search,
 		traceId: query.traceId,
-		...attributeQueryFilters(query),
+		eventNames: query.eventNames,
+		...attributeFiltersOf(query),
 	}
 }
 
-/** The histogram counts the facet-filtered set: the body search narrows only the stream. */
-export const volumeFiltersOf = (query: LogsQuery, pinnedNamespace: string | null): LogsFilterInput => ({
-	...listFiltersOf(query, pinnedNamespace),
-	search: undefined,
-})
+/** The histogram counts exactly what the stream lists: its bars are that list over time. */
+export const volumeFiltersOf = (query: LogsQuery, pinnedNamespace: string | null): LogsFilterInput =>
+	listFiltersOf(query, pinnedNamespace)
 
 /** Facet counts within the attribute-filtered set and the pin, so every option stays pickable. */
 export const facetFiltersOf = (query: LogsQuery, pinnedNamespace: string | null): LogsFilterInput => ({
 	namespaces: pinnedNamespace === null ? undefined : [pinnedNamespace],
-	...attributeQueryFilters(query),
+	...attributeFiltersOf(query),
 })
 
-/** How many filters narrow the stream: each non-empty facet or attribute list, the search, the trace scope. */
+/** How many filters narrow the stream: each non-empty facet or attribute list, the floor, the search, the trace scope, the events view. */
 export const activeFilterCount = (query: LogsQuery): number =>
-	Arr.filter(
-		[
-			query.services,
-			query.severities,
-			query.deploymentEnvs,
-			query.namespaces,
-			query.excludedServices,
-			query.excludedSeverities,
-			query.excludedDeploymentEnvs,
-			query.excludedNamespaces,
-			query.attrs,
-			query.attributeFilters,
-			query.resourceAttributeFilters,
-		],
-		(values) => (values?.length ?? 0) > 0,
-	).length +
-	(query.search ? 1 : 0) +
-	(query.traceId ? 1 : 0)
+	Num.sumAll([
+		Arr.filter(
+			[
+				query.services,
+				query.severities,
+				query.deploymentEnvs,
+				query.namespaces,
+				query.excludedServices,
+				query.excludedSeverities,
+				query.excludedDeploymentEnvs,
+				query.excludedNamespaces,
+				query.eventNames,
+				query.attrs,
+				query.attributeFilters,
+				query.resourceAttributeFilters,
+			],
+			(values) => (values?.length ?? 0) > 0,
+		).length,
+		Arr.fromOption(validSeverityFloor(query.minSeverity)).length,
+		query.search ? 1 : 0,
+		query.traceId ? 1 : 0,
+		query.eventsOnly === true ? 1 : 0,
+	])
 
 /** Any filter narrowing the stream, the search and trace scope included. */
 export const hasActiveFilters = (query: LogsQuery): boolean => activeFilterCount(query) > 0
@@ -184,7 +210,14 @@ const FACETS = [
 	{ label: "Namespace", include: "namespaces", exclude: "excludedNamespaces" },
 ] as const
 
-export type ChipParam = (typeof FACETS)[number]["include" | "exclude"] | "traceId" | "attrs" | AttributeParam
+export type ChipParam =
+	| (typeof FACETS)[number]["include" | "exclude"]
+	| "traceId"
+	| "minSeverity"
+	| "eventNames"
+	| "eventsOnly"
+	| "attrs"
+	| AttributeParam
 
 export interface LogFilterChip {
 	readonly param: ChipParam
@@ -213,7 +246,35 @@ export const withoutMatchMode = (query: LogsQuery, param: string): LogsQuery => 
 	return mode === undefined ? query : { ...query, [mode]: undefined }
 }
 
-/** The applied filters, exclusions first; the trace scope leads them all. */
+/** The severity floor as a chip: `Severity is at least WARN`. */
+const floorChips = (query: LogsQuery): ReadonlyArray<LogFilterChip> =>
+	Arr.map(Arr.fromOption(validSeverityFloor(query.minSeverity)), (floor) => ({
+		param: "minSeverity",
+		label: "Severity",
+		values: [severityFloorLabel(floor)],
+		negated: false,
+		operator: "is at least",
+	}))
+
+/** The event name picks as one chip, and the events view as `Event name exists`. */
+const eventChips = (query: LogsQuery): ReadonlyArray<LogFilterChip> => [
+	...(query.eventNames !== undefined && query.eventNames.length > 0
+		? [{ param: "eventNames" as const, label: "Event", values: query.eventNames, negated: false }]
+		: []),
+	...(query.eventsOnly === true
+		? [
+				{
+					param: "eventsOnly" as const,
+					label: "Event name",
+					values: [],
+					negated: false,
+					operator: "exists",
+				},
+			]
+		: []),
+]
+
+/** The applied filters, exclusions first; the trace scope and the severity floor lead them all. */
 export const logFilterChips = (query: LogsQuery): ReadonlyArray<LogFilterChip> => {
 	const attrs = Arr.flatMap(query.attrs ?? [], (entry) => {
 		const filter = decodeLogAttributeFilter(entry)
@@ -254,10 +315,12 @@ export const logFilterChips = (query: LogsQuery): ReadonlyArray<LogFilterChip> =
 		...(query.traceId
 			? [{ param: "traceId" as const, label: "Trace", values: [query.traceId], negated: false }]
 			: []),
+		...floorChips(query),
 		...facetChips(true),
 		...attrChips(true),
 		...clauseChips(true),
 		...facetChips(false),
+		...eventChips(query),
 		...attrChips(false),
 		...clauseChips(false),
 	]
@@ -301,6 +364,17 @@ export const withoutChips = (query: LogsQuery, chips: ReadonlyArray<LogFilterChi
 		resourceAttributeFilters: kept("resourceAttributeFilters"),
 		whereClause: isClauseEdited ? undefined : query.whereClause,
 	}
+}
+
+/**
+ * The rail's floor pick: the pressed floor picked again lifts it. A floor the advanced filter set
+ * takes the clause with it, as a removed chip does, so the panel never describes another list.
+ */
+export const withSeverityFloor = (query: LogsQuery, floor: number): LogsQuery => {
+	const next = { ...query, minSeverity: query.minSeverity === floor ? undefined : floor }
+	return clauseParams(query.whereClause).includes("minSeverity")
+		? { ...next, whereClause: undefined }
+		: next
 }
 
 /** The chip's id: its param, `attrs:<entry>` or `<param>:<index>`. */

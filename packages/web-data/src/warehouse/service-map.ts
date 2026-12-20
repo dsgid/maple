@@ -1,4 +1,4 @@
-import { Clock, Effect, Schema, Array as Arr, String as Str } from "effect"
+import { Number as Num, Clock, Effect, Schema, Array as Arr, String as Str } from "effect"
 import {
 	DeploymentEnvironment,
 	ServiceCloudflareStatsRequest,
@@ -8,13 +8,14 @@ import {
 	ServiceName,
 	ServicePlanetScaleStatsRequest,
 } from "@maple/domain/http"
-import { MapleInternalHttp } from "./warehouse-services"
-import { summarizeSampling } from "@maple/query-engine"
-import { WarehouseDateTimeString, decodeInput, runWarehouseQuery, wireString } from "./effect-utils"
+import { summarizeSampling } from "@maple/query-client"
+import { WarehouseDateTimeString, decodeInput, wireString } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
 import { transformExternalEdge } from "./service-external-edges"
 import { coerceOverviewRows } from "./services"
 
-import { formatWarehouseDateTime, parseWarehouseDateTime } from "@maple/query-engine"
+import { parseWarehouseDateTime } from "@maple/query-client"
+import { default24hTimeRange as defaultTimeRange } from "./timeseries-utils"
 export interface ServiceEdge {
 	sourceService: string
 	targetService: string
@@ -133,25 +134,18 @@ function transformEdge(row: Record<string, unknown>, durationSeconds: number): S
 	const errorCount = Number(row.errorCount ?? 0)
 	const estimatedSpanCount = Number(row.estimatedSpanCount ?? 0)
 	const sampling = summarizeSampling(estimatedSpanCount, callCount, durationSeconds)
-	const estimatedCallCount = sampling.hasSampling ? Math.round(estimatedSpanCount) : callCount
+	const estimatedCallCount = sampling.hasSampling ? Num.round(estimatedSpanCount, 0) : callCount
 	return {
 		sourceService: wireString(row.sourceService),
 		targetService: wireString(row.targetService),
 		callCount,
 		estimatedCallCount,
 		errorCount,
-		errorRate: callCount > 0 ? errorCount / callCount : 0,
+		errorRate: callCount > 0 ? Num.divideUnsafe(errorCount, callCount) : 0,
 		avgDurationMs: Number(row.avgDurationMs ?? 0),
 		maxDurationMs: Number(row.maxDurationMs ?? 0),
 		hasSampling: sampling.hasSampling,
 		samplingWeight: sampling.weight,
-	}
-}
-
-const defaultTimeRange = (nowMillis: number) => {
-	return {
-		startTime: formatWarehouseDateTime(nowMillis - 24 * 60 * 60 * 1000),
-		endTime: formatWarehouseDateTime(nowMillis),
 	}
 }
 
@@ -170,23 +164,23 @@ export const getServiceDependenciesBundle = Effect.fn("QueryEngine.getServiceDep
 	const startTime = input.startTime ?? fallback.startTime
 	const endTime = input.endTime ?? fallback.endTime
 
-	const result = yield* runWarehouseQuery("serviceDependenciesBundle", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.serviceDependenciesBundle({
-				payload: new ServiceDependenciesBundleRequest({
-					serviceName: input.serviceName,
-					startTime,
-					endTime,
-					deploymentEnv: input.deploymentEnv,
-				}),
-			})
+	const result = yield* runInternalHttp("serviceDependenciesBundle", (client) =>
+		client.queryEngine.serviceDependenciesBundle({
+			payload: new ServiceDependenciesBundleRequest({
+				serviceName: input.serviceName,
+				startTime,
+				endTime,
+				deploymentEnv: input.deploymentEnv,
+			}),
 		}),
 	)
 
 	const startMs = parseWarehouseDateTime(startTime)
 	const endMs = parseWarehouseDateTime(endTime)
-	const durationSeconds = startMs > 0 && endMs > 0 ? Math.max((endMs - startMs) / 1000, 1) : 3600
+	const durationSeconds =
+		startMs > 0 && endMs > 0
+			? Num.ReducerMax.combine(Num.divideUnsafe(Num.subtract(endMs, startMs), 1000), 1)
+			: 3600
 
 	return {
 		serviceEdges: Arr.map(result.dependencies, (row) => transformEdge(row, durationSeconds)),
@@ -200,7 +194,7 @@ function transformDbEdge(row: Record<string, unknown>, durationSeconds: number):
 	const errorCount = Number(row.errorCount ?? 0)
 	const estimatedSpanCount = Number(row.estimatedSpanCount ?? 0)
 	const sampling = summarizeSampling(estimatedSpanCount, callCount, durationSeconds)
-	const estimatedCallCount = sampling.hasSampling ? Math.round(estimatedSpanCount) : callCount
+	const estimatedCallCount = sampling.hasSampling ? Num.round(estimatedSpanCount, 0) : callCount
 	return {
 		sourceService: wireString(row.sourceService),
 		dbSystem: wireString(row.dbSystem),
@@ -208,7 +202,7 @@ function transformDbEdge(row: Record<string, unknown>, durationSeconds: number):
 		callCount,
 		estimatedCallCount,
 		errorCount,
-		errorRate: callCount > 0 ? errorCount / callCount : 0,
+		errorRate: callCount > 0 ? Num.divideUnsafe(errorCount, callCount) : 0,
 		avgDurationMs: Number(row.avgDurationMs ?? 0),
 		maxDurationMs: Number(row.maxDurationMs ?? 0),
 		p95DurationMs: Number(row.p95DurationMs ?? 0),
@@ -247,14 +241,14 @@ function transformCloudflareService(
 		: serviceName
 	const requests = Number(row.requests ?? 0)
 	const errorCount = Number(row.errorCount ?? 0)
-	const safeDuration = Math.max(durationSeconds, 1)
+	const safeDuration = Num.ReducerMax.combine(durationSeconds, 1)
 	return {
 		serviceName,
 		kind: "worker",
 		displayName,
 		requests,
-		throughput: requests / safeDuration,
-		errorRate: requests > 0 ? errorCount / requests : 0,
+		throughput: Num.divideUnsafe(requests, safeDuration),
+		errorRate: requests > 0 ? Num.divideUnsafe(errorCount, requests) : 0,
 		latencyP99Ms: Number(row.latencyP99Ms ?? 0),
 		cpuP99Ms: Number(row.cpuP99Ms ?? 0),
 	}
@@ -269,21 +263,21 @@ export const getServiceMapCloudflare = Effect.fn("QueryEngine.getServiceMapCloud
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
 
-	const result = yield* runWarehouseQuery("serviceCloudflareStats", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.serviceCloudflareStats({
-				payload: new ServiceCloudflareStatsRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-				}),
-			})
+	const result = yield* runInternalHttp("serviceCloudflareStats", (client) =>
+		client.queryEngine.serviceCloudflareStats({
+			payload: new ServiceCloudflareStatsRequest({
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+			}),
 		}),
 	)
 
 	const startMs = input.startTime ? parseWarehouseDateTime(input.startTime) : 0
 	const endMs = input.endTime ? parseWarehouseDateTime(input.endTime) : 0
-	const durationSeconds = startMs > 0 && endMs > 0 ? Math.max((endMs - startMs) / 1000, 1) : 3600
+	const durationSeconds =
+		startMs > 0 && endMs > 0
+			? Num.ReducerMax.combine(Num.divideUnsafe(Num.subtract(endMs, startMs), 1000), 1)
+			: 3600
 
 	return {
 		services: Arr.map(result.data, (row) => transformCloudflareService(row, durationSeconds)),
@@ -338,15 +332,12 @@ export const getServiceMapPlanetScale = Effect.fn("QueryEngine.getServiceMapPlan
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
 
-	const result = yield* runWarehouseQuery("servicePlanetScaleStats", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.servicePlanetScaleStats({
-				payload: new ServicePlanetScaleStatsRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-				}),
-			})
+	const result = yield* runInternalHttp("servicePlanetScaleStats", (client) =>
+		client.queryEngine.servicePlanetScaleStats({
+			payload: new ServicePlanetScaleStatsRequest({
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+			}),
 		}),
 	)
 
@@ -372,16 +363,13 @@ export const getPlanetScaleBranchStats = Effect.fn("QueryEngine.getPlanetScaleBr
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
 
-	const result = yield* runWarehouseQuery("planetscaleBranchStats", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.servicePlanetScaleStats({
-				payload: new ServicePlanetScaleStatsRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-					database: input.database,
-				}),
-			})
+	const result = yield* runInternalHttp("planetscaleBranchStats", (client) =>
+		client.queryEngine.servicePlanetScaleStats({
+			payload: new ServicePlanetScaleStatsRequest({
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+				database: input.database,
+			}),
 		}),
 	)
 
@@ -402,21 +390,18 @@ export const getServiceDbQuerySummary = Effect.fn("QueryEngine.getServiceDbQuery
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
 
-	const result = yield* runWarehouseQuery("serviceDbQuerySummary", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.serviceDbQuerySummary({
-				payload: new ServiceDbQuerySummaryRequest({
-					dbSystem: input.dbSystem,
-					dbNamespace: input.dbNamespace,
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-					sourceService: input.sourceService,
-					deploymentEnv: input.deploymentEnv,
-					bucketSeconds: input.bucketSeconds,
-					topN: input.topN,
-				}),
-			})
+	const result = yield* runInternalHttp("serviceDbQuerySummary", (client) =>
+		client.queryEngine.serviceDbQuerySummary({
+			payload: new ServiceDbQuerySummaryRequest({
+				dbSystem: input.dbSystem,
+				dbNamespace: input.dbNamespace,
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+				sourceService: input.sourceService,
+				deploymentEnv: input.deploymentEnv,
+				bucketSeconds: input.bucketSeconds,
+				topN: input.topN,
+			}),
 		}),
 	)
 
@@ -438,23 +423,23 @@ export const getServiceMapBundle = Effect.fn("QueryEngine.getServiceMapBundle")(
 	const startTime = input.startTime ?? fallback.startTime
 	const endTime = input.endTime ?? fallback.endTime
 
-	const result = yield* runWarehouseQuery("serviceMapBundle", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.serviceMapBundle({
-				payload: new ServiceMapBundleRequest({
-					startTime,
-					endTime,
-					deploymentEnv: input.deploymentEnv,
-					environments: input.deploymentEnv ? [input.deploymentEnv] : undefined,
-				}),
-			})
+	const result = yield* runInternalHttp("serviceMapBundle", (client) =>
+		client.queryEngine.serviceMapBundle({
+			payload: new ServiceMapBundleRequest({
+				startTime,
+				endTime,
+				deploymentEnv: input.deploymentEnv,
+				environments: input.deploymentEnv ? [input.deploymentEnv] : undefined,
+			}),
 		}),
 	)
 
 	const startMs = parseWarehouseDateTime(startTime)
 	const endMs = parseWarehouseDateTime(endTime)
-	const durationSeconds = startMs > 0 && endMs > 0 ? Math.max((endMs - startMs) / 1000, 1) : 3600
+	const durationSeconds =
+		startMs > 0 && endMs > 0
+			? Num.ReducerMax.combine(Num.divideUnsafe(Num.subtract(endMs, startMs), 1000), 1)
+			: 3600
 
 	return {
 		edges: Arr.map(result.dependencies, (row) => transformEdge(row, durationSeconds)),

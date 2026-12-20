@@ -1,11 +1,4 @@
-import { Array as Arr, Effect, pipe } from "effect"
-import type {
-	ServiceOverviewRow,
-	ErrorsByTypeRow,
-	ListLogsRow,
-	ListTracesRow,
-	ServiceApdexTimeSeriesRow,
-} from "../ch/pipe-rows"
+import { Number as Num, Array as Arr, Effect, pipe } from "effect"
 import { WarehouseExecutor } from "./WarehouseExecutor"
 import type { TimeRange } from "./types"
 import { toLogEntry } from "./row-mappers"
@@ -19,18 +12,23 @@ export const diagnoseService = Effect.fn("Observability.diagnoseService")(functi
 	const executor = yield* WarehouseExecutor
 	const envFilter = input.environment ? { deployment_envs: input.environment } : {}
 
+	if (executor.warmRoute !== undefined) {
+		yield* executor.warmRoute
+	}
+
 	const [overviewResult, errorsResult, logsResult, tracesResult, apdexResult] = yield* Effect.all(
 		[
-			executor.query<ServiceOverviewRow>(
+			executor.query(
 				"service_overview",
 				{
+					service_name: input.serviceName,
 					start_time: input.timeRange.startTime,
 					end_time: input.timeRange.endTime,
 					...(input.environment && { environments: input.environment }),
 				},
 				{ profile: "aggregation" },
 			),
-			executor.query<ErrorsByTypeRow>(
+			executor.query(
 				"errors_by_type",
 				{
 					start_time: input.timeRange.startTime,
@@ -41,7 +39,7 @@ export const diagnoseService = Effect.fn("Observability.diagnoseService")(functi
 				},
 				{ profile: "aggregation" },
 			),
-			executor.query<ListLogsRow>(
+			executor.query(
 				"list_logs",
 				{
 					start_time: input.timeRange.startTime,
@@ -52,7 +50,7 @@ export const diagnoseService = Effect.fn("Observability.diagnoseService")(functi
 				},
 				{ profile: "list" },
 			),
-			executor.query<ListTracesRow>(
+			executor.query(
 				"list_traces",
 				{
 					start_time: input.timeRange.startTime,
@@ -63,7 +61,7 @@ export const diagnoseService = Effect.fn("Observability.diagnoseService")(functi
 				},
 				{ profile: "list" },
 			),
-			executor.query<ServiceApdexTimeSeriesRow>(
+			executor.query(
 				"service_apdex_time_series",
 				{
 					service_name: input.serviceName,
@@ -79,16 +77,21 @@ export const diagnoseService = Effect.fn("Observability.diagnoseService")(functi
 	)
 
 	const agg = aggregateServiceRows(overviewResult.data, input.serviceName)
-	const errorRate = agg.throughput > 0 ? agg.errorCount / agg.throughput : 0
+	const errorRate = agg.throughput > 0 ? Num.divideUnsafe(agg.errorCount, agg.throughput) : 0
 
 	// Weighted by span count: a quiet bucket must not count as much as a busy one.
 	const apdexTotals = Arr.reduce(apdexResult.data, { satisfied: 0, tolerating: 0, total: 0 }, (acc, a) => ({
-		satisfied: acc.satisfied + a.satisfiedCount,
-		tolerating: acc.tolerating + a.toleratingCount,
-		total: acc.total + a.totalCount,
+		satisfied: Num.sum(acc.satisfied, a.satisfiedCount),
+		tolerating: Num.sum(acc.tolerating, a.toleratingCount),
+		total: Num.sum(acc.total, a.totalCount),
 	}))
 	const avgApdex =
-		apdexTotals.total > 0 ? (apdexTotals.satisfied + apdexTotals.tolerating * 0.5) / apdexTotals.total : 0
+		apdexTotals.total > 0
+			? Num.divideUnsafe(
+					Num.sum(apdexTotals.satisfied, Num.multiply(apdexTotals.tolerating, 0.5)),
+					apdexTotals.total,
+				)
+			: 0
 
 	return {
 		serviceName: input.serviceName,
@@ -115,7 +118,7 @@ export const diagnoseService = Effect.fn("Observability.diagnoseService")(functi
 			Arr.map((t) => ({
 				traceId: t.traceId,
 				rootSpanName: t.rootSpanName,
-				durationMs: t.durationMicros / 1000,
+				durationMs: Num.divideUnsafe(t.durationMicros, 1000),
 				hasError: Boolean(t.hasError),
 				startTime: t.startTime,
 			})),

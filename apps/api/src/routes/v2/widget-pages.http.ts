@@ -4,7 +4,7 @@ import { AlertIncidentNotFoundError, CurrentTenant } from "@maple/domain/http"
 import type { V2WidgetPage } from "@maple/domain/http/v2"
 import { MapleApiV2, timestamp, WIDGET_PAGES_LIMIT } from "@maple/domain/http/v2"
 import type { UserId } from "@maple/primitives"
-import { Clock, DateTime, Duration, Effect, Option, Array as Arr } from "effect"
+import { Number as Num, Clock, DateTime, Duration, Effect, Option, Array as Arr } from "effect"
 import {
 	displayGroup,
 	formatSignalMetric,
@@ -14,6 +14,7 @@ import { resolveSignalDisplay } from "@maple/backend/services/alerts/alert-signa
 import { AlertIncidentAckService } from "@maple/backend/services/alerts/AlertIncidentAckService"
 import { AlertIncidentPagesService } from "@maple/backend/services/alerts/AlertIncidentPagesService"
 import { AlertReadModelsService } from "@maple/backend/services/alerts/AlertReadModelsService"
+import { recordHttpAudit } from "@maple/backend/services/audit/AuditLogService"
 import { OrgMembersService } from "@maple/backend/services/org/OrgMembersService"
 import { loadIncidentEscalations, type IncidentEscalations } from "./incident-escalations"
 
@@ -60,7 +61,7 @@ const toWidgetPage = (
 				? null
 				: people.length === 1
 					? (first.name ?? UNNAMED)
-					: `${first.name ?? UNNAMED} +${people.length - 1}`,
+					: `${first.name ?? UNNAMED} +${Num.decrement(people.length)}`,
 	}
 }
 
@@ -87,7 +88,7 @@ export const HttpV2WidgetPagesLive = HttpApiBuilder.group(MapleApiV2, "widgetPag
 						readModels.listIncidents(tenant.orgId, {
 							acknowledged,
 							pagedUserId: tenant.userId,
-							limit: WIDGET_PAGES_LIMIT + 1,
+							limit: Num.increment(WIDGET_PAGES_LIMIT),
 						})
 					const [waiting, answered] = yield* Effect.all([half(false), half(true)], {
 						concurrency: 2,
@@ -136,6 +137,9 @@ export const HttpV2WidgetPagesLive = HttpApiBuilder.group(MapleApiV2, "widgetPag
 						name,
 						source: "mobile",
 					})
+					if (result.changed) {
+						yield* recordHttpAudit("alert_incident.acknowledged", { resourceId: params.id })
+					}
 					const rows = yield* rowsOf(tenant.orgId, tenant.userId, [result.incident])
 					// oxlint-disable-next-line maple/no-effect-or-die -- the incident was just acknowledged, so its row exists
 					return yield* Effect.fromNullishOr(rows[0]).pipe(Effect.orDie)

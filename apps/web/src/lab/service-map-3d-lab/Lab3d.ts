@@ -1,11 +1,9 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Html } from "@effect/ui/html"
+import { Html } from "effect/ui/html"
 import * as Policy from "@maple/domain/policy"
 import { StatusDot } from "@maple/views/kit/StatusDot"
-import { pageBodyStyles, pageContentStyles } from "@maple/views/ui/page-layout.styles"
+import { pageBodyStyles, pageContentStyles } from "@maple/views/kit/page-layout.styles"
 import { Array as Arr, Option } from "effect"
-import { ViewportView } from "../../native/pages/service-map/Scene3dView"
+import { ViewportView } from "../../pages/service-map/Scene3dView"
 import {
 	AnswerScene,
 	initLab3d,

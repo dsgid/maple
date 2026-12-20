@@ -1,9 +1,18 @@
-import { Clock, Effect, Schema, type Types, Array as Arr, String as Str } from "effect"
+import {
+	Number as Num,
+	DateTime,
+	Clock,
+	Effect,
+	Schema,
+	type Types,
+	Array as Arr,
+	String as Str,
+} from "effect"
 import { ReplaysFacetsRequest, SessionId, SessionTraceSummariesRequest, TraceId } from "@maple/domain/http"
 import { SessionTag } from "@maple/domain/query-engine"
-import { MapleInternalHttp } from "./warehouse-services"
 import { MapleApiV2Http } from "./warehouse-services"
-import { WarehouseDateTimeString, decodeInput, runWarehouseQuery, runWarehouseQueryV2 } from "./effect-utils"
+import { WarehouseDateTimeString, decodeInput, runWarehouseQueryV2 } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
 
 import {
 	MAX_TRANSCRIPT_PAGE_SIZE,
@@ -16,7 +25,7 @@ import {
 import { collectV2Pages } from "../lib/v2-pagination"
 import { replayListItemFromV2, replayDetailFromV2, replayEventFromV2 } from "../lib/session-replays"
 
-import { formatWarehouseDateTime } from "@maple/query-engine"
+import { formatWarehouseDateTime } from "@maple/query-client"
 
 const ListReplaysInput = Schema.Struct({
 	startTime: Schema.optional(WarehouseDateTimeString),
@@ -53,7 +62,9 @@ export type ListReplaysInput = typeof ListReplaysInput.Type
 
 const defaultTimeRange = (nowMs: number) => {
 	return {
-		startTime: formatWarehouseDateTime(nowMs - 24 * 60 * 60 * 1000),
+		startTime: formatWarehouseDateTime(
+			Num.subtract(nowMs, Num.multiply(Num.multiply(Num.multiply(24, 60), 60), 1000)),
+		),
 		endTime: formatWarehouseDateTime(nowMs),
 	}
 }
@@ -129,28 +140,25 @@ export const getReplaysFacets = Effect.fn("SessionReplays.facets")(function* ({
 	const input = yield* decodeInput(ReplaysFacetsInput, data ?? {}, "replaysFacets")
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
-	const result = yield* runWarehouseQuery("replaysFacets", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.sessionReplaysInternal.facets({
-				payload: new ReplaysFacetsRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-					serviceName: input.serviceName,
-					browser: input.browser,
-					country: input.country,
-					deviceType: input.deviceType,
-					userId: input.userId,
-					userSearch: input.userSearch,
-					groupName: input.groupName,
-					groupId: input.groupId,
-					visitorId: input.visitorId,
-					hasErrors: input.hasErrors,
-					search: input.search,
-					pagePath: input.pagePath,
-					tags: input.tags,
-				}),
-			})
+	const result = yield* runInternalHttp("replaysFacets", (client) =>
+		client.sessionReplaysInternal.facets({
+			payload: new ReplaysFacetsRequest({
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+				serviceName: input.serviceName,
+				browser: input.browser,
+				country: input.country,
+				deviceType: input.deviceType,
+				userId: input.userId,
+				userSearch: input.userSearch,
+				groupName: input.groupName,
+				groupId: input.groupId,
+				visitorId: input.visitorId,
+				hasErrors: input.hasErrors,
+				search: input.search,
+				pagePath: input.pagePath,
+				tags: input.tags,
+			}),
 		}),
 	)
 	return {
@@ -214,7 +222,8 @@ export const getReplay = Effect.fn("SessionReplays.getReplay")(function* ({
 // All replay resource reads use v2; payload reads remain manifest-first and bounded.
 
 /** Warehouse `YYYY-MM-DD HH:mm:ss` → the ISO-8601 the v2 query params take. */
-const toIsoWindow = (value: string) => new Date(`${Str.replace(" ", "T")(value)}Z`).toISOString()
+const toIsoWindow = (value: string) =>
+	DateTime.formatIso(DateTime.makeUnsafe(`${Str.replace(" ", "T")(value)}Z`))
 
 const replayWindow = (input: { windowStart?: string | undefined; windowEnd?: string | undefined }) => {
 	const query: Types.Mutable<V2SessionReplayWindowQuery> = {}
@@ -280,7 +289,10 @@ export const getReplayEvents = Effect.fn("SessionReplays.getReplayEvents")(funct
 					// One page covers the whole range: ranges are sized by the caller
 					// against the server's advertised cap, so paging within one would
 					// only add round-trips.
-					limit: Math.max(1, input.toChunkSeq - input.fromChunkSeq + 1),
+					limit: Num.ReducerMax.combine(
+						1,
+						Num.increment(Num.subtract(input.toChunkSeq, input.fromChunkSeq)),
+					),
 					...replayWindow(input),
 				},
 			})
@@ -375,16 +387,13 @@ export const getSessionTraceSummaries = Effect.fn("SessionReplays.traceSummaries
 	data: SessionTraceSummariesInput
 }) {
 	const input = yield* decodeInput(SessionTraceSummariesInput, data ?? { traceIds: [] }, "traceSummaries")
-	const result = yield* runWarehouseQuery("traceSummaries", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.sessionReplaysInternal.traceSummaries({
-				payload: new SessionTraceSummariesRequest({
-					traceIds: input.traceIds,
-					windowStart: input.windowStart,
-					windowEnd: input.windowEnd,
-				}),
-			})
+	const result = yield* runInternalHttp("traceSummaries", (client) =>
+		client.sessionReplaysInternal.traceSummaries({
+			payload: new SessionTraceSummariesRequest({
+				traceIds: input.traceIds,
+				windowStart: input.windowStart,
+				windowEnd: input.windowEnd,
+			}),
 		}),
 	)
 	return { data: result.data }

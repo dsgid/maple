@@ -1,10 +1,10 @@
-import { Effect, Array as Arr, Record as Rec, String as Str } from "effect"
-import type { ListLogsRow, LogsCountRow } from "../ch/pipe-rows"
+import { Number as Num, Effect, Array as Arr, Option, Record as Rec, String as Str } from "effect"
+import type { ListLogsRow } from "../ch/pipe-rows"
 import { LOGS_BODY_SEARCH_SETTINGS } from "../profiles"
 import { WarehouseExecutor } from "./WarehouseExecutor"
-import type { SearchLogsInput } from "./types"
+import type { LogFilterInput, SearchLogsInput } from "./types"
 import { toLogEntry } from "./row-mappers"
-import { parseProjectedAttributes } from "../row-text"
+import { parseProjectedAttributes } from "@maple/query-client"
 
 /** Attribute keys that usually carry a log's real cause when the body is generic. */
 export const isKeyLogAttribute = (key: string): boolean =>
@@ -18,6 +18,16 @@ export const isKeyLogAttribute = (key: string): boolean =>
 export const keyLogAttributes = (row: Pick<ListLogsRow, "logAttributes">): Record<string, string> =>
 	Rec.filter(parseProjectedAttributes(row.logAttributes), (_, key) => isKeyLogAttribute(key))
 
+/**
+ * `{ eventName }` for a record that is an event, else nothing. Read from the `event.name`
+ * attribute, which the gateway writes the OTLP EventName to: every warehouse and every row has it.
+ */
+export const logEventName = (attributes: Readonly<Record<string, string>>): { readonly eventName?: string } =>
+	Option.match(Rec.get(attributes, "event.name"), {
+		onNone: () => ({}),
+		onSome: (eventName) => ({ eventName }),
+	})
+
 /** `{ keyAttributes }` when the row has any, else nothing: spread into a log entry. */
 export const withKeyLogAttributes = (
 	row: Pick<ListLogsRow, "logAttributes">,
@@ -26,18 +36,29 @@ export const withKeyLogAttributes = (
 	return Rec.isEmptyRecord(keyAttributes) ? {} : { keyAttributes }
 }
 
+/** A log read's filters as the params `list_logs`, `list_log_pattern_samples` and `logs_count` take. */
+export const logFilterParams = (input: LogFilterInput): Record<string, unknown> => ({
+	...(input.service && { service: input.service }),
+	...(input.severity && { severity: input.severity }),
+	...(input.minSeverity !== undefined && { min_severity: input.minSeverity }),
+	...(input.search && { search: input.search }),
+	...(input.traceId && { trace_id: input.traceId }),
+	...(input.spanId && { span_id: input.spanId }),
+	...(input.environment && { deployment_env: input.environment }),
+	...(input.attributeFilters !== undefined &&
+		input.attributeFilters.length > 0 && { attribute_filters: input.attributeFilters }),
+	...(input.resourceAttributeFilters !== undefined &&
+		input.resourceAttributeFilters.length > 0 && {
+			resource_attribute_filters: input.resourceAttributeFilters,
+		}),
+})
+
 export const searchLogs = Effect.fn("Observability.searchLogs")(function* (input: SearchLogsInput) {
 	const executor = yield* WarehouseExecutor
 	const limit = input.limit ?? 30
 	const offset = input.offset ?? 0
 
-	const optionalParams: Record<string, unknown> = {
-		...(input.service && { service: input.service }),
-		...(input.severity && { severity: input.severity }),
-		...(input.search && { search: input.search }),
-		...(input.traceId && { trace_id: input.traceId }),
-		...(input.spanId && { span_id: input.spanId }),
-	} satisfies Record<string, unknown>
+	const optionalParams = logFilterParams(input)
 
 	const params = {
 		start_time: input.timeRange.startTime,
@@ -52,14 +73,14 @@ export const searchLogs = Effect.fn("Observability.searchLogs")(function* (input
 	// not block-, bound (see WarehouseQuerySettings.maxBlockSize).
 	const searchSettings = input.search ? LOGS_BODY_SEARCH_SETTINGS : undefined
 
-	const logsQuery = executor.query<ListLogsRow>("list_logs", params, {
+	const logsQuery = executor.query("list_logs", params, {
 		profile: "list",
 		settings: searchSettings,
 	})
 	// The exact count scans every match while the page stops at `limit`, so on a body search
 	// it was the half that timed out. Losing it must not lose the page.
 	const countQuery = executor
-		.query<LogsCountRow>(
+		.query(
 			"logs_count",
 			{
 				start_time: input.timeRange.startTime,
@@ -80,19 +101,33 @@ export const searchLogs = Effect.fn("Observability.searchLogs")(function* (input
 		)
 	const [logsResult, countResult] = yield* Effect.all([logsQuery, countQuery], { concurrency: "unbounded" })
 
-	const logs = Arr.map(logsResult.data, (row) => ({
-		...toLogEntry(row),
-		keyAttributes: keyLogAttributes(row),
-		...(input.includeAttributes === true && { attributes: parseProjectedAttributes(row.logAttributes) }),
-	}))
+	const logs = Arr.map(logsResult.data, (row) => {
+		const attributes = parseProjectedAttributes(row.logAttributes)
+		return {
+			...toLogEntry(row),
+			...logEventName(attributes),
+			keyAttributes: Rec.filter(attributes, (_, key) => isKeyLogAttribute(key)),
+			...(input.includeAttributes === true && {
+				attributes,
+				resourceAttributes: parseProjectedAttributes(row.resourceAttributes),
+			}),
+		}
+	})
 	// Without the count, what this page proves exists.
-	const total = countResult ?? (logs.length === 0 ? 0 : offset + logs.length)
+	const total = countResult ?? (logs.length === 0 ? 0 : Num.sum(offset, logs.length))
 
 	return {
 		timeRange: input.timeRange,
 		total,
 		...(countResult === undefined ? { totalIsLowerBound: true } : undefined),
 		logs,
-		pagination: { offset, limit, hasMore: logs.length === limit },
+		pagination: {
+			offset,
+			limit,
+			// A full final page needs no follow-up unless the count timed out.
+			hasMore:
+				logs.length === limit &&
+				(countResult === undefined || Num.sum(offset, logs.length) < countResult),
+		},
 	}
 })

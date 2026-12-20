@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { assert, describe, it } from "@effect/vitest"
 import { Schema, Array as Arr } from "effect"
-import { InternalScrapeTarget } from "@maple/domain/http"
+import { InternalScrapeTarget } from "@maple/domain/http/scraper-internal"
 import {
 	convertFamiliesToOtlp,
 	countDataPoints,
@@ -76,9 +76,8 @@ describe("a Supabase project's metrics payload", () => {
 			serviceTypes.add(attributes.get("service_type") ?? "missing")
 		})
 		assert.deepStrictEqual(serviceTypes, new Set(["db", "gotrue", "postgresql", "postgrest"]))
-	})
 
-	it("names the resource after the one supabase service, not the project", () => {
+		// names the resource after the one supabase service, not the project
 		const resource = converted.request?.resourceMetrics[0]?.resource.attributes ?? []
 		assert.deepInclude(resource, { key: "service.name", value: { stringValue: "supabase" } })
 	})

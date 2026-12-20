@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import {
 	type StatFigureSize,
@@ -15,12 +13,12 @@ import {
 	statFigureValueMonoStyles,
 	statFigureValueSizeStyles,
 	statFigureValueStyles,
-} from "../ui/stat-figure.styles"
+} from "./stat-figure.styles"
 
 // `StatFigure` (Effect UI): a headline number with a muted unit, as `../ui/stat-figure`. With a
 // `label` or `caption` it is a whole KPI: label above, the value, the caption below.
 
-export type { StatFigureSize } from "../ui/stat-figure.styles"
+export type { StatFigureSize } from "./stat-figure.styles"
 
 type Content<M> = View.Content<M> | string
 

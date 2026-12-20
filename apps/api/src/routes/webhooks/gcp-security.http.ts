@@ -1,8 +1,9 @@
-import { Headers, HttpRouter, HttpServerResponse, type HttpServerRequest } from "effect/http"
-import { Effect, Option, Result, String as Str } from "effect"
+import { Headers, HttpRouter, type HttpServerRequest } from "effect/http"
+import { Number as Num, Effect, Option, Result, String as Str } from "effect"
 import { readBoundedText } from "@maple/backend/http/bounded-body"
 import { GcpSecurityEventsService } from "@maple/backend/services/cloud-security/GcpSecurityEventsService"
 import { GCP_SECURITY_PUSH_ROUTE } from "@maple/backend/services/integrations/gcp/security-push"
+import { textResponse } from "./responses"
 
 // Public receiver for Security Command Center notifications, pushed by the connector's Pub/Sub
 // subscription. NOT behind auth: each push carries a Google-signed token naming the connector's
@@ -10,9 +11,7 @@ import { GCP_SECURITY_PUSH_ROUTE } from "@maple/backend/services/integrations/gc
 // retention (a day), so a refusal that will never pass still ends within a day.
 
 /** A finding with its resource is a few KB; Pub/Sub caps a message at 10 MB. */
-const MAX_BODY_BYTES = 512 * 1024
-
-const textResponse = (body: string, status: number) => HttpServerResponse.text(body, { status })
+const MAX_BODY_BYTES = Num.multiply(512, 1024)
 
 const bearerOf = (request: HttpServerRequest.HttpServerRequest): Option.Option<string> =>
 	Option.flatMap(Headers.get(request.headers, "authorization"), (value) =>

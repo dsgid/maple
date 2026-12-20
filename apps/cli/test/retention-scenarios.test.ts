@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as CH from "@maple/query-engine/ch"
-import { Array as Arr, Order, Record as Rec, Result, String as Str } from "effect"
+import { DateTime, Number as Num, Array as Arr, Order, Record as Rec, Result, String as Str } from "effect"
 import schemaSql from "@maple/local-server/schema/local-schema.sql" with { type: "text" }
 import { Chdb } from "@maple/local-server/chdb"
 import { decodeJsonEachRow } from "@maple/local-server/chdb-rows"
@@ -73,7 +73,7 @@ const bucketStart = (interval: CH.RetentionInterval, absMs: number): number => {
 			// 1970-01-01 was a Thursday: index 3 of a Monday-first week.
 			return (day - ((day + 3) % 7)) * DAY_MS
 		case "month": {
-			const date = new Date(absMs)
+			const date = DateTime.toDateUtc(DateTime.makeUnsafe(absMs))
 			return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
 		}
 	}
@@ -82,12 +82,12 @@ const bucketStart = (interval: CH.RetentionInterval, absMs: number): number => {
 const intervalsBetween = (interval: CH.RetentionInterval, fromMs: number, toMs: number): number => {
 	switch (interval) {
 		case "day":
-			return Math.round((toMs - fromMs) / DAY_MS)
+			return Num.round((toMs - fromMs) / DAY_MS, 0)
 		case "week":
-			return Math.floor(Math.round((toMs - fromMs) / DAY_MS) / 7)
+			return Math.floor(Num.round((toMs - fromMs) / DAY_MS, 0) / 7)
 		case "month": {
-			const from = new Date(fromMs)
-			const to = new Date(toMs)
+			const from = DateTime.toDateUtc(DateTime.makeUnsafe(fromMs))
+			const to = DateTime.toDateUtc(DateTime.makeUnsafe(toMs))
 			return (
 				(to.getUTCFullYear() - from.getUTCFullYear()) * 12 + (to.getUTCMonth() - from.getUTCMonth())
 			)
@@ -95,7 +95,7 @@ const intervalsBetween = (interval: CH.RetentionInterval, fromMs: number, toMs: 
 	}
 }
 
-const dayText = (absMs: number): string => Str.slice(0, 10)(new Date(absMs).toISOString())
+const dayText = (absMs: number): string => Str.slice(0, 10)(DateTime.formatIso(DateTime.makeUnsafe(absMs)))
 
 const byCohortThenPeriod: Order.Order<Row> = Order.combine(
 	Order.mapInput(Order.String, (row: Row) => row[0]),
@@ -129,7 +129,7 @@ const referenceRetention = (
 			(row) => starts(row) && row.atMs <= returnEndMs && (opts.firstEver || row.atMs >= range.fromMs),
 		)
 		if (candidates.length === 0) return
-		const firstMs = Math.min(...Arr.map(candidates, (row) => row.atMs))
+		const firstMs = Num.ReducerMin.combineAll(Arr.map(candidates, (row) => row.atMs))
 		// Half-open: a first event on the instant the window ends is the next interval's.
 		if (firstMs < range.fromMs || firstMs >= range.toMs) return
 		const cohortMs = bucketStart(opts.interval, BASE_MS + firstMs)
@@ -280,9 +280,8 @@ describeWithChdb("product event retention", () => {
 			[day(1), 1, 1],
 			[day(1), 8, 1],
 		])
-	})
 
-	test("someone active before the window is in no cohort, unless first-ever is off", () => {
+		// someone active before the window is in no cohort, unless first-ever is off
 		const anyEvent = (firstEver: boolean): Opts => ({
 			keyBy: "user",
 			interval: "day",
@@ -298,9 +297,8 @@ describeWithChdb("product event retention", () => {
 			[day(8), 7, 1],
 			[day(9), 0, 1],
 		])
-	})
 
-	test("returns are followed past the end of the cohort window", () => {
+		// returns are followed past the end of the cohort window
 		const firstTwoDays: Range = { fromMs: 0, toMs: 2 * DAY_MS }
 		expect(sqlRetention(db, HAND.orgId, weekly(true), firstTwoDays, 2 * DAY_MS)).toEqual([[day(1), 0, 2]])
 		expect(sqlRetention(db, HAND.orgId, weekly(true), firstTwoDays, END_MS)).toEqual([
@@ -308,9 +306,8 @@ describeWithChdb("product event retention", () => {
 			[day(1), 1, 1],
 			[day(1), 8, 1],
 		])
-	})
 
-	test("a monthly period counts calendar months, across a month boundary", () => {
+		// a monthly period counts calendar months, across a month boundary
 		const monthly: Opts = {
 			startEvent: ev("signup"),
 			returnEvent: ev("visit"),
@@ -320,8 +317,8 @@ describeWithChdb("product event retention", () => {
 			firstEver: true,
 		}
 		const range: Range = { fromMs: -41 * DAY_MS, toMs: -39 * DAY_MS }
-		const signup = new Date(BASE_MS - 40 * DAY_MS + HOUR_MS)
-		const visit = new Date(BASE_MS - 5 * DAY_MS + HOUR_MS)
+		const signup = DateTime.toDateUtc(DateTime.makeUnsafe(BASE_MS - 40 * DAY_MS + HOUR_MS))
+		const visit = DateTime.toDateUtc(DateTime.makeUnsafe(BASE_MS - 5 * DAY_MS + HOUR_MS))
 		const cohort = Str.slice(
 			0,
 			10,
@@ -338,9 +335,8 @@ describeWithChdb("product event retention", () => {
 			[cohort, monthsLater, 1],
 		])
 		expect(rows).toEqual([...referenceRetention(MONTHS, monthly, range, END_MS)])
-	})
 
-	test("rejects a period count outside 1..26", () => {
+		// rejects a period count outside 1..26
 		expect(Result.isFailure(CH.productEventsRetentionQuery({ ...weekly(true), periods: 0 }))).toBe(true)
 		expect(Result.isFailure(CH.productEventsRetentionQuery({ ...weekly(true), periods: 27 }))).toBe(true)
 	})
@@ -395,7 +391,12 @@ describeWithChdb("product event retention", () => {
 					(opts.didNotScope === "ever" || row.atMs >= range.fromMs),
 			)
 			return [
-				{ key, count: did.length, lastMs: Math.max(...Arr.map(did, (row) => row.atMs)), excluded },
+				{
+					key,
+					count: did.length,
+					lastMs: Num.ReducerMax.combineAll(Arr.map(did, (row) => row.atMs)),
+					excluded,
+				},
 			]
 		})
 		const members = Arr.sort(
@@ -429,9 +430,8 @@ describeWithChdb("product event retention", () => {
 			total: 1,
 			members: [["b", 1]],
 		})
-	})
 
-	test("never reaches back before the window, where not-in-the-window does not", () => {
+		// never reaches back before the window, where not-in-the-window does not
 		const visitedLate: Range = { fromMs: 8 * DAY_MS, toMs: END_MS }
 		const cohort = (didNotScope: "ever" | "window"): CH.ProductEventsCohortOpts => ({
 			did: ev("visit"),
@@ -508,13 +508,13 @@ describeWithChdb("product event retention", () => {
 			},
 		]
 
-	for (const example of EXAMPLES) {
-		test(example.name, () => {
+	test("applies the retention scenarios", () => {
+		for (const example of EXAMPLES) {
 			const expected = referenceRetention(example.dataset, example.opts, WHOLE, END_MS)
 			expect(expected.length).toBeGreaterThan(0)
 			expect(sqlRetention(db, example.dataset.orgId, example.opts, WHOLE, END_MS)).toEqual(expected)
-		})
-	}
+		}
+	})
 
 	test("random histories give the reference's cohorts, in every interval and key", () => {
 		const mismatches = Arr.flatMap(random, ({ dataset, asks }) =>

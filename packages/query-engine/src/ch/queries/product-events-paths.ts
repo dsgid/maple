@@ -21,7 +21,7 @@ import * as CH from "@maple-dev/effect-orm/expr"
 import { param, from, fromQuery, inSubquery } from "@maple-dev/effect-orm/clickhouse"
 import type { CHQuery, ColumnDefs } from "@maple-dev/effect-orm/clickhouse"
 import * as T from "@maple-dev/effect-orm/clickhouse"
-import { Result, Schema, Array as Arr, String as Str } from "effect"
+import { Number as Num, Result, Schema, Array as Arr, String as Str } from "effect"
 import * as Datasources from "@maple/domain/tinybird/datasources"
 import type { AttributeFilter } from "@maple/domain/query-engine"
 import { orgIdParam } from "../tables"
@@ -46,9 +46,14 @@ import {
 	type ProductEventsFilters,
 } from "./product-events"
 
-export type PathsDirection = "after" | "before"
-/** Which rows take part in a sequence: page views, custom events, or both. */
-export type PathsInclude = "all" | "events" | "pages"
+import {
+	PATHS_MAX_DEPTH,
+	PATHS_MAX_BRANCHES,
+	PATHS_OTHER,
+	type PathsDirection,
+	type PathsInclude,
+} from "@maple/query-model"
+export { PATHS_MAX_DEPTH, PATHS_MAX_BRANCHES, PATHS_OTHER, type PathsDirection, type PathsInclude }
 
 export type PathsAnchor = Extract<FunnelStep, { kind: "event" | "page" }>
 
@@ -70,11 +75,6 @@ export interface ProductEventsPathsOpts {
 	readonly userPropertyFilters?: ReadonlyArray<AttributeFilter>
 	readonly groupPropertyFilters?: ReadonlyArray<AttributeFilter>
 }
-
-export const PATHS_MAX_DEPTH = 5
-export const PATHS_MAX_BRANCHES = 10
-/** The folded remainder of a column, on the wire. */
-export const PATHS_OTHER = "$other"
 
 export const productEventsPathsRowSchema = Schema.Struct({
 	/** 1-based: `fromNode` sits in column `hop - 1`, `toNode` in column `hop`. */
@@ -142,7 +142,7 @@ function pathEventsBranch(opts: ProductEventsPathsOpts, filters: ProductEventsFi
 	const include = opts.include ?? "all"
 	const exclude = opts.exclude ?? []
 	const forward = opts.direction === "after"
-	const windowMs = opts.windowSeconds * 1000
+	const windowMs = Num.multiply(opts.windowSeconds, 1000)
 
 	const withIdentity = (): OpenJoinQuery<typeof Datasources.productEvents.columns> => {
 		const base: OpenJoinQuery<typeof Datasources.productEvents.columns> = from(
@@ -256,7 +256,7 @@ export function productEventsPathsQuery(
 			key: $.key,
 			anchorIdx: CH.rawExpr<number>(`arrayFirstIndex(x -> x.4 = 1, ${ordered})`, T.uint32),
 			seq: CH.rawExpr<ReadonlyArray<string>>(
-				`arraySlice(arrayCompact(arrayMap(x -> x.3, arraySlice(${ordered}, anchorIdx))), 1, ${opts.depth + 1})`,
+				`arraySlice(arrayCompact(arrayMap(x -> x.3, arraySlice(${ordered}, anchorIdx))), 1, ${Num.increment(opts.depth)})`,
 				T.array(T.string),
 			),
 		}))
@@ -279,66 +279,82 @@ export function productEventsPathsQuery(
 			toNode: CH.rawExpr<string>("tupleElement(edge, 3)", T.string),
 		}))
 		.where(() => [CH.rawCond(`tupleElement(edge, 1) <= ${opts.depth}`)])
-	// The hop rows are read twice below (the ranking, and the mapping join) as
-	// subqueries, not a CTE: an org-scoped warehouse token only resolves a CTE at
-	// the level that declares it, and the ranking reads it two subqueries deep
-	// (HTTP 409 "Unable to resolve resources"). ClickHouse re-runs a CTE body at
-	// every read anyway, so the work is the same.
-
-	// The named nodes: per column (a `toNode` at `hop`), the `branches` most
-	// visited. Ranked with a per-column array head rather than `LIMIT BY`.
-	const nodeCounts = fromQuery(flatQuery, "path_hops")
-		.select(($) => ({ hop: $.hop, name: $.toNode, n: CH.count() }))
-		.where(($) => [$.toNode.neq("")])
-		.groupBy("hop", "name")
-	const ranked = fromQuery(nodeCounts, "node_counts")
+	// Single read of `flatQuery` (no CTE — Tinybird org tokens cannot resolve
+	// nested CTEs): aggregate edges once, compute per-column incoming/outgoing
+	// totals and deterministic `dense_rank()` over each hop, then fold nodes
+	// past `branches` into `$other`. Empty `toNode` (`''`, "Ended") sorts after
+	// all named nodes so it never consumes one of the top `branches` slots.
+	const edgeCounts = fromQuery(flatQuery, "path_hops")
 		.select(($) => ({
 			hop: $.hop,
-			head: CH.untypedExpr(
-				`arraySlice(arrayReverseSort(x -> x.2, groupArray(tuple(name, n))), 1, ${opts.branches})`,
-			),
+			fromNode: $.fromNode,
+			toNode: $.toNode,
+			n: CH.count(),
 		}))
-		.groupBy("hop")
-	const keptEntries = fromQuery(ranked, "ranked").select(($) => ({
+		.groupBy("hop", "fromNode", "toNode")
+
+	const edgeTotals = fromQuery(edgeCounts, "edge_counts").select(($) => ({
 		hop: $.hop,
-		entry: CH.untypedExpr("arrayJoin(head)"),
-	}))
-	const kept = fromQuery(keptEntries, "kept_entries").select(($) => ({
-		hop: $.hop,
-		// The hop this node's OUTGOING edges sit at, so an edge's `fromNode` joins on it.
-		nextHop: ($.hop as CH.Expr<number>).add(1),
-		name: CH.rawExpr<string>("tupleElement(entry, 1)", T.string),
+		fromNode: $.fromNode,
+		toNode: $.toNode,
+		n: $.n,
+		fromTotal: CH.over(CH.sum($.n), CH.windowSpec({ partitionBy: [$.hop, $.fromNode] })),
+		toTotal: CH.over(CH.sum($.n), CH.windowSpec({ partitionBy: [$.hop, $.toNode] })),
 	}))
 
-	const mapped = fromQuery(flatQuery, "h")
-		.leftJoinQuery(kept, "kf", (h, kf) => h.hop.eq(kf.nextHop).and(h.fromNode.eq(kf.name)))
-		.leftJoinQuery(kept, "kt", (h, kt) => h.hop.eq(kt.hop).and(h.toNode.eq(kt.name)))
-		.select(($) => {
-			const hop = $.hop as CH.Expr<number>
-			const fromName = $.fromNode as CH.Expr<string>
-			const toName = $.toNode as CH.Expr<string>
-			const keptFrom = CH.coalesce($.kf.name, CH.lit(""))
-			const keptTo = CH.coalesce($.kt.name, CH.lit(""))
-			return {
-				hop,
-				// Column 0 is the anchor alone, so a first hop's `fromNode` is always named.
-				fromNode: CH.multiIf(
-					[
-						[hop.eq(1), fromName],
-						[keptFrom.neq(""), fromName],
+	const ranked = fromQuery(edgeTotals, "edge_totals").select(($) => {
+		const fromIsEmpty = CH.if_($.fromNode.eq(""), CH.lit(1), CH.lit(0))
+		const toIsEmpty = CH.if_($.toNode.eq(""), CH.lit(1), CH.lit(0))
+		return {
+			hop: $.hop,
+			fromNode: $.fromNode,
+			toNode: $.toNode,
+			n: $.n,
+			fromRank: CH.over(
+				CH.rawExpr("dense_rank()", T.uint64),
+				CH.windowSpec({
+					partitionBy: [$.hop],
+					orderBy: [
+						[fromIsEmpty, "asc"],
+						[$.fromTotal, "desc"],
+						[$.fromNode, "asc"],
 					],
-					CH.lit(PATHS_OTHER),
-				),
-				toNode: CH.multiIf(
-					[
-						[toName.eq(""), CH.lit("")],
-						[keptTo.neq(""), toName],
+				}),
+			),
+			toRank: CH.over(
+				CH.rawExpr("dense_rank()", T.uint64),
+				CH.windowSpec({
+					partitionBy: [$.hop],
+					orderBy: [
+						[toIsEmpty, "asc"],
+						[$.toTotal, "desc"],
+						[$.toNode, "asc"],
 					],
-					CH.lit(PATHS_OTHER),
-				),
-				count: CH.count(),
-			}
-		})
+				}),
+			),
+		}
+	})
+
+	const mapped = fromQuery(ranked, "ranked")
+		.select(($) => ({
+			hop: $.hop,
+			// Column 0 is the anchor alone, so a first hop's `fromNode` is always named.
+			fromNode: CH.multiIf(
+				[
+					[$.hop.eq(1), $.fromNode],
+					[$.fromNode.neq("").and($.fromRank.lte(opts.branches)), $.fromNode],
+				],
+				CH.lit(PATHS_OTHER),
+			),
+			toNode: CH.multiIf(
+				[
+					[$.toNode.eq(""), CH.lit("")],
+					[$.toRank.lte(opts.branches), $.toNode],
+				],
+				CH.lit(PATHS_OTHER),
+			),
+			count: CH.sum($.n),
+		}))
 		.groupBy("hop", "fromNode", "toNode")
 
 	return Result.succeed(

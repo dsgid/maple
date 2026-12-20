@@ -46,9 +46,9 @@ const GUARDED_FILES = [
 	"apps/api/src/routes/v2/integrations-chat.http.ts",
 	"apps/api/src/routes/chat-integration.http.ts",
 	// The dashboard's integrations page: the catalog and the chat card, dialog and callback.
-	"apps/web/src/native/model/integrations/catalog.ts",
-	"apps/web/src/native/model/integrations/chat.ts",
-	"apps/web/src/native/model/integrations/chat-callback.ts",
+	"apps/web/src/pages/integrations/model/catalog.ts",
+	"apps/web/src/pages/integrations/model/chat.ts",
+	"apps/web/src/pages/integrations/model/chat-callback.ts",
 ]
 
 const VENDORS = ["discord", "hazel", "slack", "teams", "telegram", "whatsapp"]
@@ -133,18 +133,16 @@ describe("vendor isolation", () => {
 		})
 	}
 
-	it("keeps the files this feature owns elsewhere free of vendor names", () => {
+	it("keeps the files this feature owns elsewhere free of vendor names and guards files that exist", () => {
 		const offenders = Arr.flatMap(GUARDED_FILES, (path) =>
 			offendingLines(join(repoRoot, path), [], never),
 		)
-		expect(offenders).toEqual([])
-	})
+		expect.soft(offenders).toEqual([])
 
-	it("guards files that exist", () => {
 		const missing = Arr.filter(
 			GUARDED_FILES,
 			(path) => statSync(join(repoRoot, path), { throwIfNoEntry: false }) === undefined,
 		)
-		expect(missing).toEqual([])
+		expect.soft(missing).toEqual([])
 	})
 })

@@ -19,7 +19,16 @@
  *   - attributes are arrays of `{ key, value: AnyValue }`
  */
 
-import { Option, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+import {
+	Number as Num,
+	BigInt as Big,
+	DateTime,
+	Option,
+	Schema,
+	Array as Arr,
+	Record as Rec,
+	String as Str,
+} from "effect"
 import { encodeJson } from "../json"
 import { stampAiSpan } from "./ai-stamp"
 import { formatDouble } from "./format-double"
@@ -90,7 +99,7 @@ function hexFromBytes(bytes: Uint8Array): string {
 		return ""
 	}
 	let allZero = true
-	for (let i = 0; i < bytes.length; i++) {
+	for (let i = 0; i < bytes.length; i = Num.increment(i)) {
 		if (bytes[i] !== 0) {
 			allZero = false
 			break
@@ -101,7 +110,7 @@ function hexFromBytes(bytes: Uint8Array): string {
 	}
 	let out = ""
 	for (const byte of bytes) {
-		out += Str.padStart(2, "0")(byte.toString(16))
+		out = `${out}${Str.padStart(2, "0")(byte.toString(16))}`
 	}
 	return out
 }
@@ -110,7 +119,7 @@ function base64ToBytes(b64: string): Uint8Array {
 	// `atob` is available in Bun's global scope.
 	const binary = atob(b64)
 	const bytes = new Uint8Array(binary.length)
-	for (let i = 0; i < binary.length; i++) {
+	for (let i = 0; i < binary.length; i = Num.increment(i)) {
 		bytes[i] = Option.getOrThrow(Str.charCodeAt(binary, i))
 	}
 	return bytes
@@ -158,7 +167,7 @@ function idHex(value: string | undefined, byteLength: number, field: string): st
 	if (!value) {
 		return ""
 	}
-	if (value.length === byteLength * 2 && HEX_ONLY.test(value)) {
+	if (value.length === Num.multiply(byteLength, 2) && HEX_ONLY.test(value)) {
 		const lower = Str.toLowerCase(value)
 		return ALL_ZERO_HEX.test(lower) ? "" : lower
 	}
@@ -172,10 +181,10 @@ function idHex(value: string | undefined, byteLength: number, field: string): st
 		// Report the expectation rather than the decoded byte count: for an input
 		// that looks like hex but is the wrong length, the base64 byte count is
 		// noise ("deadbeef" is 4 hex bytes, but decodes as 6 base64 bytes).
-		const base64Chars = Math.ceil(byteLength / 3) * 4
+		const base64Chars = Num.multiply(Math.ceil(Num.divideUnsafe(byteLength, 3)), 4)
 		const shown = value.length > 80 ? `${Str.slice(0, 80)(value)}…` : value
 		throw OtlpFieldError.of(
-			`${field} must be ${byteLength} bytes: expected ${byteLength * 2} hex chars (OTLP/JSON) or ${base64Chars} base64 chars (OTLP/protobuf), got ${encodeJson(shown)} (${value.length} chars)`,
+			`${field} must be ${byteLength} bytes: expected ${Num.multiply(byteLength, 2)} hex chars (OTLP/JSON) or ${base64Chars} base64 chars (OTLP/protobuf), got ${encodeJson(shown)} (${value.length} chars)`,
 		)
 	}
 	return hexFromBytes(bytes)
@@ -194,8 +203,10 @@ const MAX_DATETIME64_9_NANOS = 9_223_372_036_854_775_807n
  * string) → UTC `"YYYY-MM-DD HH:MM:SS.nnnnnnnnn"` with exactly 9 fractional
  * digits. `"0"`/empty/out of DateTime64(9) range → epoch. Uses BigInt.
  */
+const EPOCH_TIMESTAMP = "1970-01-01 00:00:00.000000000"
+
 export function formatTimestampNano(nanos: string | number | undefined): string {
-	const epoch = "1970-01-01 00:00:00.000000000"
+	const epoch = EPOCH_TIMESTAMP
 	if (nanos === undefined || nanos === null || nanos === "" || nanos === 0 || nanos === "0") {
 		return epoch
 	}
@@ -211,18 +222,16 @@ export function formatTimestampNano(nanos: string | number | undefined): string 
 		return epoch
 	}
 	const NS_PER_SEC = 1_000_000_000n
-	const secs = value / NS_PER_SEC
-	const frac = value % NS_PER_SEC
-	const millis = Number(secs) * 1000
+	const secs = Big.divideUnsafe(value, NS_PER_SEC)
+	const frac = Big.remainder(value, NS_PER_SEC)
+	const millis = Num.multiply(Number(secs), 1000)
 	// Out-of-range timestamps fall back to epoch, mirroring chrono's `None`.
 	if (!Number.isFinite(millis)) {
 		return epoch
 	}
-	const date = new Date(millis)
-	const iso = date.toISOString()
-	if (Number.isNaN(date.getTime())) {
-		return epoch
-	}
+	const date = DateTime.make(millis)
+	if (Option.isNone(date)) return epoch
+	const iso = DateTime.formatIso(date.value)
 	// iso is e.g. "2023-11-14T22:13:20.123Z"; keep the calendar part only.
 	const calendar = Str.replace("T", " ")(Str.slice(0, 19)(iso))
 	const frac9 = Str.padStart(9, "0")(frac.toString())
@@ -375,7 +384,7 @@ function asUint64Number(value: string | number | undefined): number {
 function duration(startNano: string | number | undefined, endNano: string | number | undefined): number {
 	const start = toBigInt(startNano)
 	const end = toBigInt(endNano)
-	const diff = end - start
+	const diff = Big.subtract(end, start)
 	return diff > 0n ? Number(diff) : 0
 }
 
@@ -535,6 +544,10 @@ export interface Span {
 	events?: SpanEvent[]
 	links?: SpanLink[]
 	status?: { code?: number; message?: string }
+	flags?: number | string
+	droppedAttributesCount?: number | string
+	droppedEventsCount?: number | string
+	droppedLinksCount?: number | string
 }
 
 export function encodeTraces(req: unknown): EncodedBatch[] {
@@ -593,6 +606,10 @@ export function encodeTraces(req: unknown): EncodedBatch[] {
 					),
 					links_trace_state: Arr.map(links, (link) => link.traceState ?? ""),
 					links_attributes: Arr.map(links, (link) => attrMap(link.attributes)),
+					flags: asUint32(span.flags),
+					dropped_attributes_count: asUint32(span.droppedAttributesCount),
+					dropped_events_count: asUint32(span.droppedEventsCount),
+					dropped_links_count: asUint32(span.droppedLinksCount),
 				})
 			}
 		}
@@ -627,6 +644,7 @@ export interface LogRecord {
 	traceId?: string
 	spanId?: string
 	eventName?: string
+	droppedAttributesCount?: number | string
 }
 
 /** A record's attributes, plus its OTLP `eventName` as `event.name` unless it set that itself:
@@ -639,7 +657,15 @@ function logAttributes(log: LogRecord): AttrMap {
 	return attributes
 }
 
-export function encodeLogs(req: unknown): EncodedBatch[] {
+/** Now, as OTLP writes a time: nanoseconds since the epoch, in decimal. */
+const currentUnixNano = (): string =>
+	String(Big.multiply(BigInt(DateTime.nowUnsafe().epochMilliseconds), 1_000_000n))
+
+/** A time the sender set and `DateTime64(9)` holds: the gateway's `sent_time`. */
+const sentTime = (nanos: string | number | undefined): string | number | undefined =>
+	formatTimestampNano(nanos) === EPOCH_TIMESTAMP ? undefined : nanos
+
+export function encodeLogs(req: unknown, receivedUnixNano: string = currentUnixNano()): EncodedBatch[] {
 	const request = (req ?? {}) as LogsRequest
 	const rows: Record<string, unknown>[] = []
 
@@ -654,7 +680,10 @@ export function encodeLogs(req: unknown): EncodedBatch[] {
 			const scopeVersion = scope?.version ?? ""
 
 			for (const log of scopeLogs.logRecords ?? []) {
-				const timeNano = isNonZeroNano(log.timeUnixNano) ? log.timeUnixNano : log.observedTimeUnixNano
+				// As the gateway stores them: observed by the sender, else on receipt; and the
+				// record's own time, else the observed one, so no record lands in 1970.
+				const observedNano = sentTime(log.observedTimeUnixNano) ?? receivedUnixNano
+				const timeNano = sentTime(log.timeUnixNano) ?? observedNano
 				const severityText =
 					log.severityText && log.severityText.length > 0
 						? log.severityText
@@ -676,6 +705,8 @@ export function encodeLogs(req: unknown): EncodedBatch[] {
 					scope_version: scopeVersion,
 					scope_attributes: scopeAttrs,
 					log_attributes: logAttributes(log),
+					observed_timestamp: formatTimestampNano(observedNano),
+					dropped_attributes_count: asUint32(log.droppedAttributesCount),
 				})
 			}
 		}
@@ -684,13 +715,6 @@ export function encodeLogs(req: unknown): EncodedBatch[] {
 	const byDatasource = new Map<string, Record<string, unknown>[]>()
 	byDatasource.set("logs", rows)
 	return toBatches(byDatasource)
-}
-
-function isNonZeroNano(value: string | number | undefined): boolean {
-	if (value === undefined || value === null || value === "" || value === 0 || value === "0") {
-		return false
-	}
-	return true
 }
 
 export interface MetricsRequest {
@@ -919,7 +943,7 @@ export function encodeMetrics(req: unknown): EncodedBatch[] {
 						push("metrics_exponential_histogram", row)
 					}
 				}
-				// Summary and unset data are dropped (matches Rust).
+				// Summary and unset data are dropped. The gateway stores a summary; this port does not yet.
 			}
 		}
 	}

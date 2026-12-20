@@ -13,7 +13,18 @@ import {
 import * as Policy from "@maple/domain/policy"
 import { SavedViewState, type SavedViewSurface, type SavedViewVisibility } from "@maple/domain/saved-views"
 import { SavedViewId, type OrgId, type UserId } from "@maple/primitives"
-import { Array as Arr, Clock, Context, Effect, Layer, Option, Order, Schema, String as Str } from "effect"
+import {
+	Number as Num,
+	Array as Arr,
+	Clock,
+	Context,
+	Effect,
+	Layer,
+	Option,
+	Order,
+	Schema,
+	String as Str,
+} from "effect"
 import { Database, type DatabaseError } from "@maple/backend/platform/DatabaseLive"
 import { makeDbExecute, makePersistenceErrorMapper } from "@maple/backend/platform/db-execute"
 import { postgresSqlState } from "@maple/backend/platform/postgres-errors"
@@ -159,7 +170,10 @@ export class SavedViewsService extends Context.Service<SavedViewsService, SavedV
 			const dbExecute = makeDbExecute(database, "SavedViewsService", toPersistenceError)
 			// The owner's names are unique per explorer: a taken one lands on the index.
 			const nameTaken = (name: string) =>
-				new SavedViewNameTakenError({ message: `You already have a view named "${name}"`, name })
+				new SavedViewNameTakenError({
+					message: `You already have a view named "${name}"`,
+					viewName: name,
+				})
 			const dbExecuteNamed = (name: string) =>
 				makeDbExecute(database, "SavedViewsService", (error: DatabaseError) =>
 					postgresSqlState(error) === UNIQUE_VIOLATION
@@ -227,7 +241,7 @@ export class SavedViewsService extends Context.Service<SavedViewsService, SavedV
 				const views = Arr.getSomes(Arr.map(rows, (row) => toView(caller, row)))
 				yield* Effect.annotateCurrentSpan({
 					"result.rowCount": rows.length,
-					"maple.saved_view.unreadable": rows.length - views.length,
+					"maple.saved_view.unreadable": Num.subtract(rows.length, views.length),
 				})
 				return Arr.sort(views, listOrder)
 			})

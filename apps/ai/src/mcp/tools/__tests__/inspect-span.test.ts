@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { Schema, String as Str } from "effect"
 import { McpToolOutputs, type InspectSpanOutput } from "@maple/domain/mcp-outputs"
 import type { SpanDetailResult } from "@maple/query-engine/observability"
+
 import { renderToolDoc } from "../../lib/tool-doc"
 import { registerInspectSpanTool, spanDetailOutput } from "../inspect-span"
 import type { McpToolRegistrar } from "../types"
@@ -96,80 +97,224 @@ describe("inspect_span", () => {
 		expect(text).toContain('"cloud.platform": "cloudflare.workers"')
 	})
 
-	it("adds nothing for a span whose projected cloudflare.* keys are empty", () => {
-		const { output, text } = inspect(
-			found({
-				spanAttributes: { "http.route": "/orders", "cloudflare.colo": "", "cloud.platform": "" },
-			}),
-		)
-		expect(output).not.toHaveProperty("platform")
-		expect(text).not.toContain("Cloudflare")
-		expect(text).not.toContain("Workers limits")
+	it("renders status codes with and without messages", () => {
+		for (const [statusCode, statusMessage, line] of [
+			["Unset", "", "Status: Unset"],
+			["Ok", "", "Status: Ok"],
+			["Error", "", "Status: Error"],
+			["Error", "upstream 503", 'Status: Error: "upstream 503"'],
+		] as const) {
+			const base = found({})
+			const span = base.span === undefined ? expect.unreachable("fixture has a span") : base.span
+			const { output, text } = inspect({ ...base, span: { ...span, statusCode, statusMessage } })
+			expect.soft(output.statusCode, String(statusCode)).toBe(statusCode)
+			expect.soft(Str.split("\n")(text), String(statusCode)).toContain(line)
+		}
 	})
 
-	it("shows the stored name beside a rewritten HTTP display name", () => {
-		const { output, text } = inspect(found({}))
-		expect(output).toMatchObject({ spanName: "GET /orders", rawSpanName: "GET" })
-		expect(text).toContain("Name: GET /orders")
-		expect(text).toContain("Stored name: GET")
-		// The follow-up reads the trace around the span's own start, not unbounded.
-		expect(text).toContain(`inspect_trace trace_id="${TRACE_ID}" timestamp="2026-10-27 07:48:56"`)
-	})
-
-	it.each([
-		["Unset", "", "Status: Unset"],
-		["Ok", "", "Status: Ok"],
-		["Error", "", "Status: Error"],
-		["Error", "upstream 503", 'Status: Error: "upstream 503"'],
-	])("renders status %s with message %j as %j", (statusCode, statusMessage, line) => {
-		const base = found({})
-		const span = base.span === undefined ? expect.unreachable("fixture has a span") : base.span
-		const { output, text } = inspect({ ...base, span: { ...span, statusCode, statusMessage } })
-		expect(output.statusCode).toBe(statusCode)
-		expect(Str.split("\n")(text)).toContain(line)
-	})
-
-	it("summarizes a non-Cloudflare FaaS span from OpenTelemetry semantics", () => {
-		const { output, text } = inspect(
-			found({
-				resourceAttributes: {
-					"cloud.provider": "aws",
-					"cloud.platform": "aws_lambda",
-					"cloud.region": "eu-west-1",
-					"faas.name": "checkout",
-				},
-				spanAttributes: { "faas.coldstart": "true" },
-			}),
-		)
-		expect(output.platform).toEqual({
-			_tag: "cloud",
-			provider: "aws",
-			platform: "aws_lambda",
-			region: "eu-west-1",
-			functionName: "checkout",
-			coldStart: true,
+	describe("events, links, scope and sampling", () => {
+		const event = (name: string, offsetMs: number, attributes: Record<string, string> = {}) => ({
+			name,
+			timestamp: "2026-10-27T07:48:56.123Z",
+			offsetMs,
+			attributes,
 		})
-		expect(text).toContain("Cloud platform")
-		expect(text).toContain("Cold start: true")
-		expect(text).not.toContain("Workers limits")
+
+		it("lists each event with its offset and attributes", () => {
+			{
+				const { output, text } = inspect(
+					found({
+						events: [
+							event("cache.miss", 1.5, { "cache.key": "orders:42" }),
+							event("exception", 8, {
+								"exception.type": "TypeError",
+								"exception.message": "x is not a function",
+							}),
+						],
+					}),
+				)
+				expect.soft(output.eventCount).toBe(2)
+				expect.soft(text).toContain("### Events (2)")
+				expect.soft(text).toContain('+1.5ms "cache.miss"')
+				expect.soft(text).toContain('    "cache.key": "orders:42"')
+				expect.soft(text).toContain('    "exception.type": "TypeError"')
+			}
+			{
+				// caps the events, keeps the exception and says how many were left out
+				const { output, text } = inspect(
+					found({
+						events: [
+							...Array.from({ length: 30 }, (_, index) => event("retry", index)),
+							event("exception", 99, { "exception.type": "TimeoutError" }),
+						],
+					}),
+				)
+				expect.soft(output.eventCount).toBe(31)
+				expect.soft(output.events).toHaveLength(20)
+				// The exception is the last event in time and the first one kept.
+				expect.soft(output.events?.at(-1)?.name).toBe("exception")
+				expect.soft(output.events?.at(0)?.offsetMs).toBe(0)
+				expect
+					.soft(text)
+					.toContain(
+						"### Events (20 of 31 shown, 11 events left out; exception events are kept first)",
+					)
+			}
+			{
+				// clips long attribute text and counts the attributes it drops
+				const stack = "at frame\n".repeat(400)
+				const { output, text } = inspect(
+					found({
+						events: [
+							event("exception", 3, {
+								"exception.stacktrace": stack,
+								...Object.fromEntries(
+									Array.from({ length: 12 }, (_, index) => [`k${index}`, "v"]),
+								),
+							}),
+						],
+					}),
+				)
+				const kept = output.events?.[0]
+				expect.soft(Object.keys(kept?.attributes ?? {})).toHaveLength(10)
+				expect.soft(kept?.omittedAttributes).toBe(3)
+				expect
+					.soft(kept?.attributes["exception.stacktrace"])
+					.toHaveLength(500 + `… (+${stack.length - 500} chars)`.length)
+				expect.soft(text).toContain(`(+${stack.length - 500} chars)`)
+				expect.soft(text).toContain("(+3 more attributes)")
+			}
+			{
+				// keeps an exception's type and message when the attribute cut drops others
+				const { output } = inspect(
+					found({
+						events: [
+							event("exception", 3, {
+								...Object.fromEntries(
+									Array.from({ length: 12 }, (_, index) => [`app.k${index}`, "v"]),
+								),
+								"exception.type": "TypeError",
+								"exception.message": "x is not a function",
+							}),
+						],
+					}),
+				)
+				const kept = Object.keys(output.events?.[0]?.attributes ?? {})
+				expect.soft(kept.slice(0, 2)).toEqual(["exception.message", "exception.type"])
+				expect.soft(output.events?.[0]?.omittedAttributes).toBe(4)
+			}
+			{
+				// bounds event names and attribute keys, and signs an event stamped before the span
+				const { output, text } = inspect(
+					found({ events: [event("n".repeat(900), -5, { ["k".repeat(900)]: "v" })] }),
+				)
+				const kept = output.events?.[0]
+				expect.soft(kept?.name).toHaveLength(200 + "… (+700 chars)".length)
+				expect
+					.soft(Object.keys(kept?.attributes ?? {})[0])
+					.toHaveLength(200 + "… (+700 chars)".length)
+				expect.soft(text).toContain('-5.0ms "nnn')
+				expect.soft(text).not.toContain("+-")
+			}
+			{
+				// reads a weight that rounds to 1 in 1 as unsampled
+				const { output, text } = inspect(found({ sampleRate: 1.005 }))
+				expect.soft(output).not.toHaveProperty("sampleRate")
+				expect.soft(text).not.toContain("Sampled")
+			}
+			{
+				// shows links, the scope and the sampling weight
+				const { output, text } = inspect(
+					found({
+						links: [
+							{ traceId: TRACE_ID, spanId: "a1a1a1a1a1a1a1a1", traceState: "", attributes: {} },
+							{
+								traceId: "11111111111111111111111111111111",
+								spanId: "b2b2b2b2b2b2b2b2",
+								traceState: "vendor=1",
+								attributes: { "messaging.message.id": "m-1" },
+							},
+						],
+						scope: { name: "@acme/queue", version: "", schemaUrl: "", attributes: {} },
+						sampleRate: 10.000000000000002,
+					}),
+				)
+				expect.soft(output.linkCount).toBe(2)
+				expect.soft(output.scope).toEqual({ name: "@acme/queue", version: "" })
+				expect.soft(text).toContain("### Links (2)")
+				expect.soft(text).toContain(`trace="${TRACE_ID}" span="a1a1a1a1a1a1a1a1" (same trace)`)
+				expect.soft(text).toContain('    "messaging.message.id": "m-1"')
+				expect.soft(text).toContain('Scope: "@acme/queue"')
+				expect.soft(text).toContain("Sampled: 1 in 10: this stored span stands for about 10 spans")
+				expect
+					.soft(text)
+					.toContain(
+						`inspect_span trace_id="${TRACE_ID}" span_id="a1a1a1a1a1a1a1a1"\`: the span this one links to, in the same trace`,
+					)
+			}
+		})
+
+		it("adds nothing for a span with no events, links, scope or sampling", () => {
+			const { output, text } = inspect(
+				found({
+					events: [],
+					links: [],
+					scope: { name: "", version: "", schemaUrl: "", attributes: {} },
+					sampleRate: 1,
+				}),
+			)
+			expect(output).toMatchObject({ events: [], eventCount: 0, links: [], linkCount: 0 })
+			expect(output).not.toHaveProperty("scope")
+			expect(output).not.toHaveProperty("sampleRate")
+			expect(text).not.toContain("Events")
+			expect(text).not.toContain("Links")
+			expect(text).not.toContain("Sampled")
+		})
 	})
 
-	it("reports a missing span without span fields or a platform", () => {
-		const { output, text } = inspect({
-			found: false,
-			traceId: TRACE_ID,
-			spanId: SPAN_ID,
-			spanAttributes: {},
-			resourceAttributes: {},
+	describe("where the span ran", () => {
+		it("offers links for the available resource attributes", () => {
+			for (const [_label, resourceAttributes, infra] of [
+				[
+					"a pod with its namespace and node",
+					{ "k8s.pod.name": "api-1", "k8s.namespace.name": "prod", "k8s.node.name": "node-a" },
+					[
+						{ kind: "pod", name: "api-1", namespace: "prod" },
+						{ kind: "node", name: "node-a" },
+					],
+				],
+				[
+					"a node with its cluster",
+					{ "k8s.node.name": "worker-1", "k8s.cluster.name": "eu-west-1" },
+					[{ kind: "node", name: "worker-1", cluster: "eu-west-1" }],
+				],
+				[
+					"a container without its host, then the host",
+					{ "container.name": "api", "host.name": "vm-7" },
+					[
+						{ kind: "container", name: "api" },
+						{ kind: "host", name: "vm-7" },
+					],
+				],
+				["a bare host", { "host.name": "vm-7" }, [{ kind: "host", name: "vm-7" }]],
+				[
+					"a pod only, when host.name is the pod's hostname and the container is its own",
+					{ "k8s.pod.name": "api-1", "host.name": "api-1", "container.name": "app" },
+					[{ kind: "pod", name: "api-1" }],
+				],
+			] as const) {
+				const { output } = inspect(found({ resourceAttributes }))
+				expect.soft(output.infra, String(_label)).toEqual(infra)
+			}
 		})
-		expect(output).toEqual({
-			traceId: TRACE_ID,
-			spanId: SPAN_ID,
-			found: false,
-			attributes: {},
-			resourceAttributes: {},
+
+		it("suggests inspect_infra with cluster for a cluster-tagged node span", () => {
+			const { text } = inspect(
+				found({
+					resourceAttributes: { "k8s.node.name": "worker-1", "k8s.cluster.name": "eu-west-1" },
+				}),
+			)
+			expect(text).toContain('inspect_infra kind="node" name="worker-1" cluster="eu-west-1"')
 		})
-		expect(text).toContain(`Span ${SPAN_ID} not found in trace ${TRACE_ID}`)
-		expect(text).not.toContain("Status:")
 	})
 })

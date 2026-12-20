@@ -1,12 +1,10 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import { buildSessionSummary, buildSessionTurns } from "@maple/agent-sessions"
-import { Component } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Component } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { Effect, Schema } from "effect"
-import { agentFixtureContext } from "../../../native/pages/agent-sessions/fixtures"
-import { sessionSpansFixtureLayer } from "../../../native/pages/agent-sessions/session/fixture-answers"
-import { SessionPageNoDeps } from "../../../native/pages/agent-sessions/session/SessionPage"
+import { agentFixtureContext } from "../../../pages/agent-sessions/fixtures"
+import { sessionSpansFixtureLayer } from "../../../pages/agent-sessions/session/fixture-answers"
+import { SessionPageNoDeps } from "../../../pages/agent-sessions/session/SessionPage"
 import { buildLargeSessionFixture } from "../../agent-transcript-fixture"
 import { installTranscriptBench } from "../../bench/transcript-harness"
 import { labMount, nativeLab } from "../../native-lab"
@@ -43,7 +41,7 @@ const benchPage = (turns: number, timeZone: string) => {
 			h.div
 				.attrs({
 					"data-transcript-bench": "",
-					class: "flex h-screen flex-col bg-background text-foreground",
+					class: "flex h-dvh flex-col bg-background text-foreground",
 				})
 				.children(
 					h.div

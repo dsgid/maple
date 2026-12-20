@@ -28,12 +28,12 @@ import {
 	type EscalationChainRow,
 } from "@maple/db/tables"
 import type { MapleDb } from "@maple/db/client"
-import { Array as Arr, Context, Effect, Layer, Option, Result, Schema } from "effect"
+import { DateTime, Array as Arr, Context, Effect, Layer, Option, Result, Schema } from "effect"
 import { Database } from "@maple/backend/platform/DatabaseLive"
 import { makeDbExecute } from "@maple/backend/platform/db-execute"
 import { OrgMembersService } from "@maple/backend/services/org/OrgMembersService"
 import * as Policy from "@maple/domain/policy"
-import { lockOrgAlertRules, makePersistenceError } from "./alert-persistence"
+import { lockOrgAlertRules, makePersistenceError, validationError } from "./alert-persistence"
 import { AlertRuntime } from "./AlertRuntime"
 
 /** Chains an org may keep; a chain is reusable across rules, so few are needed. */
@@ -89,10 +89,8 @@ export interface EscalationChainsServiceApi {
 	>
 }
 
-const validationError = (message: string) => new AlertValidationError({ message, details: [message] })
-
 const decodeIsoSync = Schema.decodeUnknownSync(IsoDateTimeString)
-const iso = (ms: number) => decodeIsoSync(new Date(ms).toISOString())
+const iso = (ms: number) => decodeIsoSync(DateTime.formatIso(DateTime.makeUnsafe(ms)))
 
 interface RuleRef {
 	readonly id: AlertRuleId
@@ -105,7 +103,7 @@ const ruleRefsByChain = (db: MapleDb, orgId: OrgId) =>
 		.run(
 			PG.from(AlertRules)
 				.select(($) => ({ id: $.id, name: $.name, thresholdsJson: PG.undecoded($.thresholdsJson) }))
-				.where(($) => [$.orgId.eq(orgId), $.thresholdsJson.isNotNull()]),
+				.where(($) => [$.orgId.eq(orgId)]),
 		)
 		.pipe(
 			Effect.map((rows) => {

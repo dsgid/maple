@@ -1,10 +1,8 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import "./styles.css"
 
-import { Component } from "@effect/ui"
-import { BrowserHost } from "@effect/ui/html"
-import { syncSkeletonSweeps } from "@maple/views/ui/skeleton-clock"
+import { Component } from "effect/ui"
+import { BrowserHost } from "effect/ui/html"
+import { syncSkeletonSweeps } from "@maple/views/kit/skeleton-clock"
 import { Effect, Layer } from "effect"
 import {
 	readIsMobile,
@@ -14,7 +12,7 @@ import {
 	readTheme,
 	readTimeFormat,
 } from "./env"
-import { RootRequests } from "./native/requests"
+import { RootRequests } from "./requests"
 import { ResourcesLive } from "./platform/resources"
 import { rootCommandLayers } from "./root/commands"
 import { currentHash, LocalRootNoDeps } from "./root/LocalRoot"

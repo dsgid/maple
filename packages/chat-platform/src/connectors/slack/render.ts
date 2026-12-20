@@ -14,8 +14,9 @@
  */
 import { chatActionControlId, chatAlertAckControlId, type ChatActionToken } from "../../action-token"
 import type { ChatAlertBlock, ChatBlock, ChatToolActivity } from "../../render/blocks"
+import { truncate as clamp } from "@maple/strings"
 import { escapeMrkdwn, toMrkdwn } from "./mrkdwn"
-import { Array as Arr, String as Str } from "effect"
+import { Number as Num, DateTime, Array as Arr, String as Str } from "effect"
 
 export interface SlackText {
 	readonly type: "mrkdwn"
@@ -148,9 +149,6 @@ export const DENY_ACTION = "maple_deny"
 /** A message with nothing in it: Slack rejects a post carrying neither text nor blocks. */
 export const EMPTY_TEXT = "—"
 
-const clamp = (text: string, max: number): string =>
-	text.length <= max ? text : `${Str.slice(0, max - 1)(text)}…`
-
 const section = (text: string): SlackSection => ({
 	type: "section",
 	text: { type: "mrkdwn", text: clamp(text, MAX_SECTION_CHARS) },
@@ -244,7 +242,7 @@ const chartBlocks = (block: Extract<ChatBlock, { kind: "chart" }>): ReadonlyArra
 
 /** `<!date^…>` renders the time in each reader's own timezone; the ISO string is its fallback. */
 const slackDate = (ms: number): string =>
-	`<!date^${Math.floor(ms / 1000)}^{date_short_pretty} at {time}|${new Date(ms).toISOString()}>`
+	`<!date^${Math.floor(Num.divideUnsafe(ms, 1000))}^{date_short_pretty} at {time}|${DateTime.formatIso(DateTime.makeUnsafe(ms))}>`
 
 /**
  * An alert as the card it has always been in Slack: a header, the summary with its facts as

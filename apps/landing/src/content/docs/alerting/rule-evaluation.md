@@ -30,7 +30,21 @@ A check is skipped when its window has no data, or fewer samples than **Minimum 
 
 Turn **Alert when there is no data** on for **SQL** rules, where a query that stops matching otherwise goes quiet instead of firing.
 
-The setting is not available on split rules. When a group stops reporting, Maple checks whether its services still send telemetry. If they do, the group's incident resolves. If their telemetry has stopped, the incident stays open for up to 6 hours and then resolves. On an **SQL** rule that returns a `group` column, the setting counts a breach only when the query returns no rows at all.
+On a split rule the setting watches each group. Once a check has seen a group, a later check without it counts as a breach for that group. Its incident stays open until the group reports again, someone resolves it, or the group has sent no data for 24 hours. After those 24 hours the rule stops expecting the group and resolves its incident, with an all-clear that says so. Resolving the incident by hand does the same at once, which is how you retire a host or a queue that is gone for good.
+
+- A group the rule has never seen opens nothing, so a query that matches nothing stays quiet. Use a rule with no split to catch that.
+- Resolving a group's incident by hand retires the group only if the last breach the incident recorded was for no data, whatever first opened it. If its last recorded breach read a value, the group going silent afterward still fires. A check skipped for too few samples records nothing on the incident.
+- The 24 hours count from the last check that read data for the group. For a group that reports steadily that time is saved every 5 minutes, so the incident can resolve up to 5 minutes early. A report that follows a check without data is saved at once. A group that reports again later is a group like any other.
+- While a live alert flow handles the rule, its incidents belong to the flow, and resolving one by hand does not retire the group. After 24 hours without data the rule ends the group's episode, and the flow's all-clear says the group sent no data for 24 hours. Switch the rule off and on to make it forget its groups at once.
+- Changing what the rule measures (its query, filters, environments or split), changing this setting, or switching the rule off and on, makes it forget every group and start over. A group has to report again after that before its absence can fire.
+- A rule checks at most 50 missing groups on each check, those not yet firing first. The groups past that limit are not checked and do not fire; one that already has an incident keeps it open.
+- The rule resolves an incident on the 24 hours alone only for a group it checked within the last 2 hours. For a group past the limit, or a rule whose checks failed for longer than that, the incident is closed the way the next paragraph describes for the setting off. On a rule a live alert flow handles there is no time limit in that case: the group's episode ends once its services send telemetry again.
+
+With the setting off, a missing group is skipped. If it has an open incident, Maple checks whether its services still send telemetry at half their usual volume or more, and resolves the incident when they do. When their telemetry has stopped, the incident stays open for up to 6 hours and then resolves. When it still arrives at less than half its usual volume, the incident stays open for three windows (at least 30 minutes) and then resolves. When Maple cannot run that check at all, the incident stays open until it can.
+
+That check covers the group's own service on a rule split by service, and the rule's services otherwise. A rule with no service filter that is split by something else, such as HTTP status, is checked against the whole organization, so telemetry from any service resolves the incident, as long as the organization still sends at least half its usual volume.
+
+On an **SQL** rule that returns a `group` column, the setting counts a breach when the query returns no rows at all, and for a group whose row has no value or zero samples.
 
 ## Minimum samples
 

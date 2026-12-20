@@ -9,7 +9,7 @@ order: 3
 The root span is the one span in a trace with no parent. When it never reaches Maple, the rest of the trace still arrives, but:
 
 - the trace is missing from the trace list, its filters and trace search, which list traces by their root span;
-- alert rules on error rate, latency and throughput don't count it, because they are computed over root spans;
+- built-in alert rules on error rate, latency and throughput don't count the root span that never arrived. They read entry-point spans (server and consumer spans, and trace roots), so the server and consumer spans of the trace that did arrive still count;
 - its duration and its waterfall start at the first span that did arrive.
 
 ## How Setup health measures it
@@ -100,3 +100,9 @@ LIMIT 20
 
 6. Report per service: the cause, the trace IDs that show it, and the code or configuration change that fixes it. Don't change any code until I confirm.
 ```
+
+## Next steps
+
+- [Traces](/docs/explore/traces): search traces, filter root spans, and inspect waterfalls.
+- [Sampling and throughput](/docs/concepts/sampling-throughput): how span sampling weights keep counts accurate.
+- [OpenTelemetry conventions](/docs/concepts/otel-conventions): required resource and span attributes.

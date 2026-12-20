@@ -43,7 +43,8 @@ export const GET: APIRoute = ({ site }) => {
 			),
 
 			"## Brand kit",
-			`Everything below in one archive, SVG plus PNG at 256, 512, and 1024: ${url("/brand/maple-brand-kit.zip")}`,
+			`Download logos, icons, press copy and three captioned product stills from ${url("/brand/maple-brand-kit.zip")}`,
+			`[Description and captions](${url("/brand/press/README.md")}) · [Press contact](mailto:hello@maple.dev)`,
 
 			"## Assets",
 			table(
@@ -53,16 +54,16 @@ export const GET: APIRoute = ({ site }) => {
 			"Each `.svg` has PNG siblings: append `-256`, `-512`, or `-1024` before the extension.",
 
 			"## Color",
-			"The brand is one warm amber at hue 59 on a near-black that leans brown rather than blue. For artwork, hex is authoritative; for interface code, the oklch token in `packages/ui/src/styles/tokens.css` is.",
+			"The brand is one warm amber on a near-black that leans brown rather than blue. For artwork, hex is authoritative; for interface code, the oklch token in `packages/ui/src/styles/tokens.css` is.",
 			table(
 				["Name", "Value", "Use"],
 				[
 					["Amber", "`#E86F00`", "the mark"],
 					["Ink", "`#171410`", "tiles and dark grounds"],
 					["Bone", "`#E8E0D6`", "type on dark grounds"],
-					["`--primary` (dark)", "`oklch(0.714 0.154 59)`", "brand accent in the product"],
-					["`--primary` (light)", "`oklch(0.66 0.16 59)`", "brand accent, light theme"],
-					["`--background` (dark)", "`oklch(0.207 0.008 67)`", "app ground"],
+					["`--primary` (dark)", "`oklch(0.74 0.15 62)`", "brand accent in the product"],
+					["`--primary` (light)", "`oklch(0.7 0.155 60)`", "brand accent, light theme"],
+					["`--background` (dark)", "`oklch(0.19 0.005 70)`", "app ground"],
 				],
 			),
 

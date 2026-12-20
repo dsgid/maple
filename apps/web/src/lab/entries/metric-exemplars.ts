@@ -1,17 +1,13 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
+import { Component } from "effect/ui"
 import { toLoadFailure } from "@maple/views/data/load-failure"
 import { Array as Arr, Effect } from "effect"
-import { defineNativePage } from "../../native/island"
-import { metricDetailPageSpec } from "../../native/pages/metrics"
-import {
-	type MetricDetailAnswers,
-	metricDetailIslandLayers,
-} from "../../native/pages/metrics/detail-fixtures"
-import { MetricDetailPageNoDeps } from "../../native/pages/metrics/MetricDetailPage"
-import { bucketMs } from "../../native/pages/metrics/exemplars"
-import type { ExemplarArgs } from "../../native/queries/metric-detail"
+import { defineNativePage } from "../../island"
+import { metricDetailPageSpec } from "../../pages/metrics"
+import { uncomparedSeries } from "../../pages/metrics/detail-derive"
+import { type MetricDetailAnswers, metricDetailIslandLayers } from "../../pages/metrics/detail-fixtures"
+import { MetricDetailPageNoDeps } from "../../pages/metrics/MetricDetailPage"
+import { bucketMs } from "../../pages/metrics/exemplars"
+import type { ExemplarArgs } from "../../queries/metric-detail"
 import { AppRoute } from "../../route"
 import type { MetricSearch } from "../../route/search"
 import type { LabData } from "../lab-state"
@@ -67,7 +63,15 @@ const answersOf = (item: Item, data: LabData): MetricDetailAnswers => ({
 			{ attributeKey: "http.route", usageCount: 14_100 },
 			{ attributeKey: "http.request.method", usageCount: 14_100 },
 		]),
-	timeseries: () => Effect.succeed(EXEMPLARS_TIMESERIES),
+	resourceKeys: () =>
+		Effect.succeed([
+			{ attributeKey: "service.name", usageCount: 14_100 },
+			{ attributeKey: "host.name", usageCount: 14_100 },
+			{ attributeKey: "k8s.pod.name", usageCount: 14_100 },
+		]),
+	scopes: () =>
+		Effect.succeed([{ name: "@opentelemetry/instrumentation-http", version: "0.57.1", count: 14_220 }]),
+	timeseries: () => Effect.succeed(uncomparedSeries(EXEMPLARS_TIMESERIES)),
 	breakdown: () =>
 		Effect.succeed([
 			{ name: "checkout-api", value: 0.31 },

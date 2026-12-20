@@ -1,9 +1,11 @@
-import { Array as Arr, String as Str } from "effect"
+import { Number as Num, Array as Arr, String as Str } from "effect"
 /** Every app `bun dev` can run. */
 export const DEV_APPS = [
 	"api",
 	"ai",
 	"alerting",
+	"pollers",
+	"security-audit",
 	"chat-bot",
 	"electric-sync",
 	"status",
@@ -42,7 +44,11 @@ export const selectedDevApps = (): ReadonlySet<DevApp> => {
 		Arr.map(Str.split(",")(raw), (name) => Str.trim(name)),
 		isDevApp,
 	)
-	return selected.length > 0 ? new Set(selected) : new Set(DEV_APPS)
+	if (selected.length === 0) return new Set(DEV_APPS)
+	const apps = new Set<DevApp>(selected)
+	// `api` forwards `/api/security-audit/*` writes and settings here; keep `bun dev api web` serving them.
+	if (apps.has("api") || apps.has("ai")) apps.add("security-audit")
+	return apps
 }
 
 /** A sibling app's URL from this app's own `PORTLESS_URL`, branch prefix included. */
@@ -54,6 +60,6 @@ export const siblingUrl = (target: string): string | undefined => {
 	const parts = Str.split(".")(url.hostname)
 	const localhostIdx = parts.lastIndexOf("localhost")
 	if (localhostIdx < 1) return undefined
-	parts[localhostIdx - 1] = target
+	parts[Num.decrement(localhostIdx)] = target
 	return `${url.protocol}//${Arr.join(parts, ".")}${url.port ? `:${url.port}` : ""}`
 }

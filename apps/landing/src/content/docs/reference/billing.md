@@ -1,8 +1,9 @@
 ---
-title: "Billing and plans"
-description: "Maple's Startup plan and the 14-day free trial, what each signal includes and costs past its allowance, AI credits, profiles, overage caps, add-ons, and how to change or cancel your plan."
+title: "Billing, plans, and usage allowances"
+description: "Maple Startup plan, 14-day free trial, per-signal allowances and overage rates, AI credits, overage caps, add-ons, and plan management."
 group: "Reference"
 order: 11.5
+navLabel: "Billing and plans"
 ---
 
 Maple bills by usage on one self-serve plan, **Startup**, with add-ons on top. Every new organization starts on a free trial. Manage billing under **Settings → Billing & usage**; changing the plan, caps or add-ons needs the **Manage billing** permission, which only the Admin role holds by default (see [Roles and permissions](/docs/reference/roles)).
@@ -13,7 +14,7 @@ Current prices are on the [pricing page](/pricing). The numbers below come from 
 
 A new organization starts a 14-day free trial. No card is needed.
 
-- Logs, traces and metrics each include 100 GB during the trial. The other allowances match Startup (see [Startup plan](#startup-plan)).
+- Logs, traces and metrics each include 100 GB during the trial. Session and event allowances match [Startup](#startup-plan).
 - Every allowance is a hard cap: when a signal reaches it, ingest for that signal pauses, and the ingest API answers `402` (see [Ingest API](/docs/reference/ingest)). Nothing is billed.
 - The trial includes 10 uptime monitors. Creating an 11th fails until you add a card.
 - Maple AI (chat, investigations, code review and security audits) starts once a card is on file.
@@ -27,18 +28,20 @@ If the trial ends without a card, the organization has no active plan: ingest is
 
 Startup is a monthly base price plus usage. Each signal has its own allowance per billing cycle, and usage past it is billed at the signal's rate.
 
-| Feature            | Included each cycle | Past the allowance            |
-| ------------------ | ------------------- | ----------------------------- |
-| Logs               | 100 GB              | $0.30 per GB                  |
-| Traces             | 100 GB              | $0.30 per GB                  |
-| Metrics            | 100 GB              | $0.30 per GB                  |
-| Profiles           | 10 GB               | $0.60 per GB                  |
-| Session replays    | 5,000 sessions      | $0.002 per session            |
-| Product events     | 1,000,000 events    | $5 per 1,000,000 events (billed per 1,000) |
-| Uptime monitors    | 10 monitors         | $0.50 per monitor per month   |
-| AI credits         | 1 credit            | $1 per credit                 |
+| Feature         | Included each cycle | Past the allowance                         |
+| --------------- | ------------------- | ------------------------------------------ |
+| Logs            | 100 GB              | $0.15 per GB ingested                      |
+| Traces          | 100 GB              | $0.15 per GB ingested                      |
+| Metrics         | 100 GB              | $0.15 per GB ingested                      |
+| Profiles        | 10 GB               | $0.60 per GB                               |
+| Session replays | 5,000 sessions      | $0.002 per session                         |
+| Product events  | 1,000,000 events    | $5 per 1,000,000 events (billed per 1,000) |
+| Uptime monitors | 10 monitors         | $0.50 per monitor per month                |
+| AI credits      | 1 credit            | $1 per credit                              |
 
-See the [pricing page](/pricing) for the base price.
+Startup costs $39 per month plus usage. [Estimate your bill](/pricing#calculator).
+
+**Storage is separate from ingestion.** Each month includes 100 GB-months each for logs and traces, 300 for metrics and 10 for profiles. Storage above each allowance costs $0.15 per GB-month. A GB kept for a full month uses one GB-month. Keeping more data, or keeping it longer, can exceed the storage allowance even at default retention. The free trial includes storage at no charge.
 
 **How volume is measured.** Per signal, on the decoded OpenTelemetry payload: the bytes your spans, log records and metric points take once the ingest endpoint unpacks them, before compression. Allowances are not pooled: sending 250 GB of logs and 10 GB of traces bills 150 GB of log overage. Data an ingest rule drops is never metered, and the usage table shows how much each signal dropped.
 
@@ -50,12 +53,12 @@ How long each signal is kept is on [Retention](/docs/reference/retention). Enter
 
 Add-ons are billed monthly with your plan.
 
-| Add-on                         | Price      | What it does                                                                     |
-| ------------------------------ | ---------- | -------------------------------------------------------------------------------- |
-| Bring Your Own OpenRouter Key  | $15/month  | Maple AI runs on your own OpenRouter key, and its tokens stop drawing AI credits. Add it under **Settings → AI** |
-| Single sign-on                 | $100/month | One SAML or OIDC connection. See [Single sign-on](/docs/reference/single-sign-on) |
-| SCIM provisioning              | $100/month | Member provisioning on top of single sign-on                                     |
-| Bring Your Own Cloud           | $99/month  | Adds **Settings → Data platform**, where you connect your own ClickHouse         |
+| Add-on                        | Price      | What it does                                                                                                     |
+| ----------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------- |
+| Bring Your Own OpenRouter Key | $15/month  | Maple AI runs on your own OpenRouter key, and its tokens stop drawing AI credits. Add it under **Settings → AI** |
+| Single sign-on                | $100/month | One SAML or OIDC connection. See [Single sign-on](/docs/reference/single-sign-on)                                |
+| SCIM provisioning             | $100/month | Member provisioning on top of single sign-on                                                                     |
+| Bring Your Own Cloud          | $99/month  | Adds **Settings → Data platform**, where you connect your own ClickHouse                                         |
 
 ## AI credits
 
@@ -93,9 +96,9 @@ The panel's chart shows cumulative spend by feature over the cycle, and **Cost b
 Open **Settings → Billing & usage**:
 
 - **Compare plans** lists the plans and add-ons you can switch to. **Subscribe** starts a plan; on the free trial the button reads **Add card**.
-- **Manage billing** opens the billing portal, where you change or cancel the plan. Plans are billed monthly and can be cancelled any time.
+- **Manage billing** opens the billing portal, where you change or cancel the plan. Plans are billed monthly and can be canceled any time.
 - Past invoices are listed on the same page, with a link to each.
 
 ### Bill through another organization
 
-An admin of several organizations can move one organization's billing to another they administer: one plan, one usage pool and one invoice, with each organization's data kept separate. Use **Bill through another organization** in the billing settings. If the organization had its own plan, it is cancelled at the end of its current period. The paying organization lists the others under **Billed organizations**, with each one's usage this cycle. Paying for other organizations is not on the self-serve plan: contact support to turn it on.
+An admin of several organizations can move one organization's billing to another they administer: one plan, one usage pool and one invoice, with each organization's data kept separate. Use **Bill through another organization** in the billing settings. If the organization had its own plan, it is canceled at the end of its current period. The paying organization lists the others under **Billed organizations**, with each one's usage this cycle. Paying for other organizations is not on the self-serve plan: contact support to turn it on.

@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /** The frame's small views: the lockup, the sidebar's ingest pill and the stale-data notice. */
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { TONE_BORDER, TONE_SOFT } from "@maple/ui/lib/tone"
 import { cn } from "@maple/ui/lib/utils"
 import { Button } from "@maple/views/kit/Button"
@@ -35,15 +33,18 @@ export const Lockup = <M>(h: Html.H<M>) =>
 export const IngestStatus = <M>(h: Html.H<M>, maybeState: Option.Option<ServerState>, port: string) => {
 	const state = describeStatus(maybeState, port)
 	const tone = STATUS_TONE[state.tone]
-	return h.span
-		.attrs({
-			title: state.title,
-			class: cn(
-				"inline-flex min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium tabular-nums group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0",
-				TONE_SOFT[tone],
-				TONE_BORDER[tone],
-			),
-		})
+	return HStack(h, {
+		as: "span",
+		inline: true,
+		shrink: true,
+		gap: "1.5",
+		className: cn(
+			"rounded-full border px-2.5 py-1 text-xs font-medium tabular-nums group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0",
+			TONE_SOFT[tone],
+			TONE_BORDER[tone],
+		),
+	})
+		.attrs({ title: state.title })
 		.children(
 			StatusDot(h, { tone }),
 			h.span.class("truncate group-data-[collapsible=icon]:sr-only").children(state.label),

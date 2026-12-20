@@ -1,6 +1,6 @@
 ---
-title: "Trace Claude Agent SDK agents and Claude Code sessions with OpenTelemetry"
-description: "Turn on Claude Code's built-in OpenTelemetry so each Agent SDK conversation or Claude Code session shows up in Maple as one Agent Session."
+title: "Trace Claude Code & Agent SDK with OTel"
+description: "Send Claude Agent SDK and Claude Code traces to Maple with OpenTelemetry so every conversation shows up as one Agent Session."
 group: "AI Frameworks"
 order: 14
 navLabel: "Claude Code & Agent SDK"
@@ -72,7 +72,7 @@ export function mapleEnv(): Record<string, string | undefined> {
 		OTEL_METRICS_EXPORTER: "otlp", // optional: token and cost counters
 		OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf",
 		OTEL_EXPORTER_OTLP_ENDPOINT: "https://ingest.maple.dev",
-		OTEL_EXPORTER_OTLP_HEADERS: `Authorization=Bearer ${key}`,
+		OTEL_EXPORTER_OTLP_HEADERS: `Authorization=Bearer%20${key}`,
 		OTEL_SERVICE_NAME: "support-agent",
 		OTEL_RESOURCE_ATTRIBUTES: "deployment.environment.name=production",
 		OTEL_TRACES_EXPORT_INTERVAL: "1000",
@@ -123,7 +123,7 @@ def maple_env() -> dict[str, str]:
         "OTEL_METRICS_EXPORTER": "otlp",  # optional: token and cost counters
         "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
         "OTEL_EXPORTER_OTLP_ENDPOINT": "https://ingest.maple.dev",
-        "OTEL_EXPORTER_OTLP_HEADERS": f"Authorization=Bearer {key}",
+        "OTEL_EXPORTER_OTLP_HEADERS": f"Authorization=Bearer%20{key}",
         "OTEL_SERVICE_NAME": "support-agent",
         "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment.name=production",
         "OTEL_TRACES_EXPORT_INTERVAL": "1000",
@@ -156,7 +156,7 @@ Put the variables under `env` in `~/.claude/settings.json`, then start a new `cl
 		"OTEL_METRICS_EXPORTER": "otlp",
 		"OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "https://ingest.maple.dev",
-		"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer YOUR_INGEST_KEY",
+		"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer%20YOUR_INGEST_KEY",
 		"OTEL_LOG_USER_PROMPTS": "1",
 		"OTEL_LOG_TOOL_DETAILS": "1",
 		"OTEL_LOG_TOOL_CONTENT": "1"
@@ -257,3 +257,4 @@ The transcript has no assistant replies and cost shows as unpriced. Both are on 
 - [Agent Sessions overview](/docs/agent-sessions/overview): what Maple builds from these spans.
 - [Claude API & SDK](/docs/agent-tracing/claude-api): tracing direct calls with the Claude SDK instead of the Agent SDK.
 - Claude Code [Monitoring reference](https://code.claude.com/docs/en/monitoring-usage): every variable, span attribute and event.
+- [All agent tracing guides](/docs/agent-tracing): compare supported frameworks, provider SDKs, and gateways.

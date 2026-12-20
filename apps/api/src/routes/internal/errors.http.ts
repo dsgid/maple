@@ -1,6 +1,6 @@
 import { HttpApiBuilder } from "effect/http-api"
 import { CurrentTenant, ErrorForbiddenError, MapleInternalApi } from "@maple/domain/http"
-import { Effect } from "effect"
+import { Number as Num, Effect } from "effect"
 import { ErrorActorsService } from "@maple/backend/services/errors/ErrorActorsService"
 import { ErrorGroupingService } from "@maple/backend/services/errors/ErrorGroupingService"
 import { ErrorIssueMergeService } from "@maple/backend/services/errors/ErrorIssueMergeService"
@@ -55,7 +55,7 @@ export const HttpErrorsLive = HttpApiBuilder.group(MapleInternalApi, "errors", (
 					const actor = yield* actors.ensureUserActor(tenant.orgId, tenant.userId)
 					const leaseDurationMs =
 						payload.leaseDurationSeconds !== undefined
-							? payload.leaseDurationSeconds * 1000
+							? Num.multiply(payload.leaseDurationSeconds, 1000)
 							: undefined
 					yield* Effect.annotateCurrentSpan({
 						orgId: tenant.orgId,
@@ -286,6 +286,25 @@ export const HttpErrorsLive = HttpApiBuilder.group(MapleInternalApi, "errors", (
 					)
 					return yield* grouping.updateRules(tenant.orgId, tenant.userId, payload)
 				}).pipe(Effect.withSpan("HttpErrors.updateGroupingRules")),
+			)
+			.handle("getNotificationPolicy", () =>
+				Effect.gen(function* () {
+					const tenant = yield* CurrentTenant.Context
+					yield* Effect.annotateCurrentSpan({ orgId: tenant.orgId })
+					return yield* policies.getNotificationPolicy(tenant.orgId)
+				}).pipe(Effect.withSpan("HttpErrors.getNotificationPolicy")),
+			)
+			.handle("upsertNotificationPolicy", ({ payload }) =>
+				Effect.gen(function* () {
+					const tenant = yield* CurrentTenant.Context
+					yield* Effect.annotateCurrentSpan({ orgId: tenant.orgId })
+					return yield* policies.upsertNotificationPolicy(
+						tenant.orgId,
+						tenant.userId,
+						tenant.permissions,
+						payload,
+					)
+				}).pipe(Effect.withSpan("HttpErrors.upsertNotificationPolicy")),
 			)
 			.handle("getEscalationPolicy", () =>
 				Effect.gen(function* () {

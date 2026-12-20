@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import { Array as Arr, Record as Rec, Schema } from "effect"
-import { UiSchema } from "@effect/ui"
+import { UiSchema } from "effect/ui"
 import { ChartEventMarker, MarkerColors } from "./event-marker-spec"
 
 /**
@@ -99,12 +97,6 @@ export const ChartSpec = UiSchema.TaggedEnum({
 		unit: Nullable(Schema.String),
 		showTooltip: Schema.Boolean,
 	},
-	/** The lab pie figure. `activeName` absent = not wired. */
-	PieSpike: {
-		rows: Schema.Array(PieSliceRow),
-		donut: Schema.Boolean,
-		activeName: Schema.optionalKey(Nullable(Schema.String)),
-	},
 	NumericHistogram: {
 		bins: Schema.Array(NumericBin),
 		color: Schema.String,
@@ -132,7 +124,15 @@ export const ChartSpec = UiSchema.TaggedEnum({
 		/** Tooltip names by series key, when the key is an identity ("A") rather than text to show. */
 		seriesLabels: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
 		fallbackColor: Schema.String,
-		chrome: Schema.Struct({ border: Schema.String, background: Schema.String }),
+		chrome: Schema.Struct({
+			border: Schema.String,
+			background: Schema.String,
+			foreground: Schema.optionalKey(Schema.String),
+		}),
+		/** Chart key emphasized by legend/table hover or pin; other series dim without rescaling y. */
+		focusedKey: Schema.optionalKey(Schema.NullOr(Schema.String)),
+		/** Label shown in the tooltip heading for partial/in-flight buckets (defaults to "so far"). */
+		partialBadge: Schema.optionalKey(Schema.String),
 		unit: Nullable(Schema.String),
 		timeZone: Nullable(Schema.String),
 		nowMs: Schema.Number,
@@ -148,6 +148,8 @@ export const ChartSpec = UiSchema.TaggedEnum({
 		/** `showPoints`: every point, none, or (absent) only isolated ones unless they fit. */
 		showPoints: Schema.optionalKey(Schema.Boolean),
 		axis: Schema.optionalKey(TimeseriesAxisSpec),
+		/** Room above the plot, for the marker layer's labels (deploys) that sit in a gutter. */
+		marginTop: Schema.optionalKey(Schema.Number),
 		/** `per_second`: rate values are already per second (PromQL); absent divides by the bucket. */
 		rateBasis: Schema.optionalKey(Schema.Literals(["per_bucket", "per_second"])),
 	},
@@ -161,12 +163,27 @@ export const ChartSpec = UiSchema.TaggedEnum({
 		),
 		colors: Schema.Record(Schema.String, Schema.String),
 		fallbackColor: Schema.String,
+		chrome: Schema.optionalKey(
+			Schema.Struct({
+				border: Schema.String,
+				background: Schema.String,
+				foreground: Schema.optionalKey(Schema.String),
+			}),
+		),
+		/** Chart key emphasized by legend/table hover or pin; other series dim without rescaling y. */
+		focusedKey: Schema.optionalKey(Schema.NullOr(Schema.String)),
+		/** Label shown in the tooltip heading for partial/in-flight buckets (defaults to "so far"). */
+		partialBadge: Schema.optionalKey(Schema.String),
+		/** Optional benchmark value shown as a delta line in the tooltip summary (e.g. daily average). */
+		referenceAvg: Schema.optionalKey(Schema.NullOr(Schema.Number)),
 		unit: Nullable(Schema.String),
 		timeZone: Nullable(Schema.String),
 		nowMs: Schema.Number,
 		stacked: Schema.Boolean,
 		showTooltip: Schema.Boolean,
 		axis: Schema.optionalKey(TimeseriesAxisSpec),
+		/** Room above the plot, for the marker layer's labels (deploys) that sit in a gutter. */
+		marginTop: Schema.optionalKey(Schema.Number),
 		/** Series keys the legend has hidden; they are left out of the plot. */
 		hidden: Schema.optionalKey(Schema.Array(Schema.String)),
 		/** `per_second`: rate values are already per second (PromQL); absent divides by the bucket. */
@@ -193,12 +210,6 @@ export const ChartSpec = UiSchema.TaggedEnum({
 		isSelecting: Schema.Boolean,
 		timeZone: Schema.String,
 	},
-	/** The lab histogram (binX over raw observations). */
-	BinnedHistogram: {
-		values: Schema.Array(Schema.Number),
-		color: Schema.String,
-		logScaleY: Schema.Boolean,
-	},
 	/** `InfraMetricChart`: the host and Kubernetes detail charts. */
 	InfraMetric: {
 		rows: Schema.Array(
@@ -216,6 +227,13 @@ export const ChartSpec = UiSchema.TaggedEnum({
 			"count",
 		]),
 		seriesLabel: Nullable(Schema.String),
+		/** What the shares are of (`ChartAbsolute`), for "45% · 7.2 GB" tooltips; absent for a share alone. */
+		absolute: Schema.optionalKey(
+			Schema.Struct({
+				unit: Schema.Literals(["cores", "bytes"]),
+				totals: Schema.Record(Schema.String, Schema.Number),
+			}),
+		),
 		stacked: Schema.Boolean,
 		showThreshold: Schema.Boolean,
 		/** Bucket ISO strings the x axis spans (siblings sharing one axis); `null` domains over the rows. */
@@ -223,9 +241,19 @@ export const ChartSpec = UiSchema.TaggedEnum({
 		gaps: Schema.Boolean,
 		/** Resolved colour per series name (`resolveSeriesColors`, then the call site's overrides). */
 		colors: Schema.Record(Schema.String, Schema.String),
-		chrome: Schema.Struct({ border: Schema.String, background: Schema.String }),
+		chrome: Schema.Struct({
+			border: Schema.String,
+			background: Schema.String,
+			foreground: Schema.optionalKey(Schema.String),
+		}),
 		/** The 80% rule's colour, `--severity-warn` resolved. */
 		thresholdColor: Schema.String,
+		/** Series names hidden via the interactive legend; left out of the plot. */
+		hidden: Schema.optionalKey(Schema.Array(Schema.String)),
+		/** Series name emphasized via legend hover/pin; other series dim without rescaling y. */
+		focusedKey: Schema.optionalKey(Schema.NullOr(Schema.String)),
+		/** Short strip layout (e.g. 96px correlation strips): fewer y-axis ticks. */
+		compact: Schema.optionalKey(Schema.Boolean),
 		gradientPrefix: Schema.String,
 		timeZone: Schema.String,
 		/** Deploy markers drawn at the same instant on every strip. */
@@ -461,17 +489,6 @@ export const ChartSpec = UiSchema.TaggedEnum({
 		foreground: Schema.String,
 		showTooltip: Schema.Boolean,
 	},
-	/**
-	 * A `/lab/charts` prototype, drawn by the lab's own host (`apps/web/src/lab/charts/spike-host.ts`): the arm
-	 * names its fixture and definition; the legend's emphasis and the resolved tokens ride along.
-	 */
-	LabSpike: {
-		arm: Schema.String,
-		colors: Schema.Record(Schema.String, Schema.String),
-		highlighted: Nullable(Schema.String),
-		active: Nullable(Schema.String),
-		hidden: Schema.Array(Schema.String),
-	},
 })
 export type ChartSpec = typeof ChartSpec.Type
 
@@ -572,7 +589,9 @@ export const ChartTooltip = UiSchema.TaggedEnum({
 	/** A fixed-metric chart's tooltip: the bucket heading and one formatted row per series. */
 	Bucket: {
 		heading: Schema.String,
-		/** The row the tooltip emphasises: the series nearest the cursor. */
+		/** Optional pill next to the heading (e.g. "so far", "estimated" on a partial bucket). */
+		badge: Schema.optionalKey(Schema.String),
+		/** The row the tooltip emphasises: the series nearest the cursor or focused in the legend. */
 		highlighted: Schema.optionalKey(Schema.String),
 		rows: Schema.Array(
 			Schema.Struct({
@@ -580,10 +599,18 @@ export const ChartTooltip = UiSchema.TaggedEnum({
 				color: Schema.String,
 				dashed: Schema.Boolean,
 				value: Schema.String,
+				/** Optional quiet styling for zero values. */
+				quiet: Schema.optionalKey(Schema.Boolean),
+				/** Optional secondary figure beside value (e.g. "% of bucket"). */
+				secondary: Schema.optionalKey(Schema.String),
 			}),
 		),
-		/** A closing total row under the series (the lab's stacked bar). */
+		/** A closing total row under the series (stacked charts). */
 		total: Schema.optionalKey(Schema.String),
+		/** Optional derived summary rows under the total (e.g. "vs daily avg"). */
+		summary: Schema.optionalKey(
+			Schema.Array(Schema.Struct({ label: Schema.String, value: Schema.String })),
+		),
 	},
 })
 export type ChartTooltip = typeof ChartTooltip.Type

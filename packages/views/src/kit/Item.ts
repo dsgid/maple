@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import type { VariantProps } from "@maple/ui/lib/variants"
 import {
@@ -12,7 +10,7 @@ import {
 	itemMediaVariants,
 	itemTitleStyles,
 	itemVariants,
-} from "../ui/item.styles"
+} from "./item.styles"
 
 // The Item row (Effect UI): media, title, description, actions and its group, as `../ui/item`.
 // Each part returns its builder for children.

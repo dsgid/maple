@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import * as BunServices from "@effect/platform-bun/BunServices"
-import { Effect, Exit, Option, Array as Arr } from "effect"
+import { DateTime, Effect, Exit, Option, Array as Arr } from "effect"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -79,7 +79,7 @@ describe("sweepAbandonedStores", () => {
 		const root = join(parent, name)
 		mkdirSync(join(root, "data"), { recursive: true })
 		if (pid !== undefined) writeFileSync(join(root, "maple.pid"), `${pid}\n`)
-		const at = (Date.now() - ageMs) / 1000
+		const at = (DateTime.nowUnsafe().epochMilliseconds - ageMs) / 1000
 		utimesSync(root, at, at)
 		return root
 	}
@@ -151,7 +151,9 @@ describe("inMemoryStartFailuresKey", () => {
 		const exitCode = process.exitCode
 		expect(Exit.isFailure(await fail())).toBe(true)
 		await fail()
-		process.exitCode = exitCode
+		// `?? 0`, not the raw value: assigning `undefined` back is a no-op in Bun, so the 78 a
+		// chDB refusal sets would leak out and fail the whole run with every test passing.
+		process.exitCode = exitCode ?? 0
 
 		const record = await Effect.runPromise(
 			readStartFailureRecord(key).pipe(Effect.provide(BunServices.layer)),

@@ -28,14 +28,15 @@ import {
 	toV2OnCallLayer,
 	v2TimestampMs,
 } from "@maple/domain/http/v2"
-import { Array as Arr, Clock, Effect, Schema, String as Str } from "effect"
+import { Number as Num, Array as Arr, Clock, Effect, Schema, String as Str } from "effect"
 import { Env } from "@maple/backend/platform/Env"
 import { onCallCalendarFeedUrl } from "@/routes/oncall-calendar.http"
 import { auditDiff } from "@/routes/v2/audit-changes"
 import { recordHttpAudit } from "@maple/backend/services/audit/AuditLogService"
 import { OnCallSchedulesService } from "@maple/backend/services/alerts/OnCallSchedulesService"
+import { toCamelKeys } from "./wire-keys"
 
-const DEFAULT_SHIFTS_RANGE_MS = 14 * 86_400_000
+const DEFAULT_SHIFTS_RANGE_MS = Num.multiply(14, 86_400_000)
 
 const scheduleAuditDiff = auditDiff<keyof V2OnCallScheduleUpdateParams & keyof V2OnCallSchedule>({
 	fields: ["name", "description", "time_zone", "layers"],
@@ -134,13 +135,10 @@ export const HttpV2OnCallSchedulesLive = HttpApiBuilder.group(MapleApiV2, "oncal
 			.handle("create", ({ payload }) =>
 				Effect.gen(function* () {
 					const tenant = yield* CurrentTenant.Context
+					const { layers, ...rest } = payload
 					const request = yield* decodeScheduleCreate({
-						name: payload.name,
-						...(payload.description === undefined
-							? undefined
-							: { description: payload.description }),
-						timeZone: payload.time_zone,
-						layers: Arr.map(payload.layers, fromV2OnCallLayer),
+						...toCamelKeys(rest),
+						layers: Arr.map(layers, fromV2OnCallLayer),
 					})
 					const created = yield* schedules.create(
 						tenant.orgId,
@@ -158,15 +156,10 @@ export const HttpV2OnCallSchedulesLive = HttpApiBuilder.group(MapleApiV2, "oncal
 			.handle("update", ({ params, payload }) =>
 				Effect.gen(function* () {
 					const tenant = yield* CurrentTenant.Context
+					const { layers, ...rest } = payload
 					const request = yield* decodeScheduleUpdate({
-						...(payload.name === undefined ? undefined : { name: payload.name }),
-						...(payload.description === undefined
-							? undefined
-							: { description: payload.description }),
-						...(payload.time_zone === undefined ? undefined : { timeZone: payload.time_zone }),
-						...(payload.layers === undefined
-							? undefined
-							: { layers: Arr.map(payload.layers, fromV2OnCallLayer) }),
+						...toCamelKeys(rest),
+						...(layers === undefined ? undefined : { layers: Arr.map(layers, fromV2OnCallLayer) }),
 					})
 					const current = yield* schedules.get(tenant.orgId, params.id)
 					const updated = yield* schedules.update(
@@ -256,7 +249,9 @@ export const HttpV2OnCallSchedulesLive = HttpApiBuilder.group(MapleApiV2, "oncal
 					const fromMs =
 						query.from === undefined ? yield* Clock.currentTimeMillis : v2TimestampMs(query.from)
 					const toMsValue =
-						query.to === undefined ? fromMs + DEFAULT_SHIFTS_RANGE_MS : v2TimestampMs(query.to)
+						query.to === undefined
+							? Num.sum(fromMs, DEFAULT_SHIFTS_RANGE_MS)
+							: v2TimestampMs(query.to)
 					const render = yield* schedules.shifts(tenant.orgId, params.id, fromMs, toMsValue)
 					return {
 						object: "oncall_shifts" as const,

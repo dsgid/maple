@@ -1,5 +1,5 @@
 import { McpAuthInvalidError, McpInvalidInputError, McpQueryError, type McpToolRegistrar } from "./types"
-import { Effect, Option, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+import { Number as Num, Effect, Option, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
 import { InspectChartDataOutput } from "@maple/domain/mcp-outputs"
 import { dataSourceEndpoint } from "@maple/widgets/dashboard"
 import { CurrentMcpTenant } from "../tenant"
@@ -58,7 +58,7 @@ function queryBlocks(query: QueryResult): ReadonlyArray<DocBlock> {
 						`${series.name}: min=${formatNumber(series.min)} max=${formatNumber(series.max)} avg=${formatNumber(series.avg)} (valid=${series.validCount}, null=${series.nullCount}, zero=${series.zeroCount})`,
 				),
 				...(query.stats.seriesStats.length > 10
-					? [`+${query.stats.seriesStats.length - 10} more series`]
+					? [`+${Num.subtract(query.stats.seriesStats.length, 10)} more series`]
 					: []),
 			]),
 		)
@@ -90,21 +90,26 @@ export function registerInspectChartDataTool(server: McpToolRegistrar) {
 		parameters: Schema.Struct({
 			dashboard_id: P.resourceId("dashboard", "Dashboard ID"),
 			widget_id: P.text("Widget ID (get_dashboard lists them)"),
-			start_time: P.optionalTimestamp(
+			include_points: P.optionalFlag(
+				"Return full series for interactive charts when they fit the 2,000-value preview budget. Larger queries keep their summary samples.",
+			),
+			start_time: P.optionalWindowBound(
 				"Start of an override window (pass with end_time; omit both for the widget's pinned timeRange, else the dashboard's)",
 			),
-			end_time: P.optionalTimestamp("End of the override window (pass with start_time)"),
+			end_time: P.optionalWindowBound("End of the override window (pass with start_time)"),
 			variables: P.optionalJson(
 				Schema.Record(Schema.String, Schema.String),
 				'Dashboard variable values by name, as the picker would set them, e.g. {"environment":"production"}; "$__all" selects All. Omitted variables take the board\'s own value (default, then All, then first option).',
 			),
 		}),
+		untrustedOutput: true,
 		hints: { readOnly: true },
 		permission: "telemetry:read",
 		phrases: ["Inspecting chart data"],
 		handler: Effect.fn("McpTool.inspectChartData")(function* ({
 			dashboard_id,
 			widget_id,
+			include_points,
 			start_time,
 			end_time,
 			variables,
@@ -173,6 +178,7 @@ export function registerInspectChartDataTool(server: McpToolRegistrar) {
 
 			const outcome = yield* inspectWidget({
 				tenant,
+				includePoints: include_points === true,
 				dashboardName: dashboard.name,
 				widget,
 				timeRange,

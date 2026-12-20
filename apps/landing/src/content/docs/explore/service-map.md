@@ -1,8 +1,9 @@
 ---
-title: "Service map"
+title: "Service map and dependency graph"
 description: "A live graph of your services and the databases they call, drawn from trace context, with call volume, error rate, and latency on every node and edge."
 group: "Explore"
 order: 5
+navLabel: "Service map"
 ---
 
 The **Service map** draws your services and the databases they call as a graph. Maple builds it from your traces: an edge appears when one service calls another with trace context propagated, or when a service calls a database. Each node shows throughput, error rate and latency. Each edge shows call volume and errors. Click a node to see its details.
@@ -13,7 +14,7 @@ The **Service map** draws your services and the databases they call as a graph. 
 
 Maple draws an edge from service A to service B when a `Client` or `Producer` span in A has a child `Server` or `Consumer` span in B, in the same trace. Calls within one service do not draw an edge.
 
-Both sides must be instrumented, and the caller must propagate trace context (the `traceparent` header) so the callee's span becomes a child of the client span. Instrumented HTTP and RPC clients do this for you. `peer.service` does not create edges.
+Both sides must be instrumented, and the caller must propagate trace context (the `traceparent` header) so the callee's span becomes a child of the client span. Instrumented HTTP and RPC clients do this for you. `peer.service` does not create map edges. On a client span with no host it names an external dependency on the **Dependencies** tab.
 
 ### Service to database
 
@@ -42,12 +43,12 @@ Service nodes show requests per second (**req/s** or **calls/s**), error percent
 
 <figure class="shot">
   <img src="/screenshots/docs/service-map-01-map.webp" alt="The Service map in 2D: services grouped by namespace, each node showing requests per second, error percentage and average latency, with animated edges to databases such as Postgres, ClickHouse and Tinybird on the right." loading="lazy" />
-  <figcaption>The Service map. Databases and external services sit to the right of the services that call them.</figcaption>
+  <figcaption>The Service map. Databases, caches, and queues tagged with `db.system.name` sit to the right of the services that call them.</figcaption>
 </figure>
 
 Node color follows error rate. The legend shows **Healthy**, **Degraded** (above 1%) and **Error** (above 5%).
 
-Each edge shows its call count and, when above zero, its error percentage. Counts come from traced requests. When your SDK samples traces, counts are prefixed with `~` and the real rate may be higher. See [Sampling and throughput](/docs/concepts/sampling-throughput).
+Each edge shows its call count and, when above zero, its error percentage. When your SDK samples traces, Maple estimates call counts from span weights and prefixes them with `~`. See [Sampling and throughput](/docs/concepts/sampling-throughput).
 
 The map shows at most 200 edges.
 
@@ -93,7 +94,7 @@ The [MCP server](/docs/reference/mcp) tool `service_map` returns the edges with 
 - **"No service calls in this window".** Traces are arriving, but no service calls another one yet. Propagate trace context on outgoing HTTP calls so both sides share a trace, or add database instrumentation. If your services are active, widen the time range.
 - **Two services are not connected.** The callee is not instrumented, or the caller drops the `traceparent` header (common across proxies, queues and custom HTTP clients). Open a trace for the call and check that the callee's `Server` span has the client span as its parent.
 - **Every database collapses into one node.** Set `db.namespace` on database spans, or at least `server.address`.
-- **The same database appears twice.** Services spell `db.system.name` differently (for example `postgresql` and `PostgreSQL`). Use the OpenTelemetry well-known values.
+- **The same database appears twice.** Services name it differently: one sets `db.namespace` and another leaves it out, so its node is named after the host. Set the same `db.namespace` everywhere. The spelling of `db.system.name` is not the cause: Maple lowercases it and folds the older OpenTelemetry values, so `PostgreSQL`, `postgres` and `postgresql` are one system.
 - **The Infrastructure tab says "Not linked to any infrastructure".** The service matches no connected platform resource and no Kubernetes workload. Set `OTEL_SERVICE_NAME` to the name of its Cloud Run service, Lambda function, ECS service, Railway service or Cloudflare Worker, and connect that platform. On Kubernetes, see [Kubernetes](/docs/infrastructure/kubernetes).
 
 ## Next steps

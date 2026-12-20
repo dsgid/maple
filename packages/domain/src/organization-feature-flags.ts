@@ -4,11 +4,13 @@ import { Effect, Option, Schema, SchemaGetter } from "effect"
  * Clerk public metadata is untrusted JSON. A rollout flag is enabled only by
  * the literal boolean `true`; missing and malformed values remain disabled.
  */
-const DisabledByDefaultFeatureFlag = Schema.Unknown.pipe(
+const StrictFeatureFlag = Schema.Unknown.pipe(
 	Schema.decodeTo(Schema.Boolean, {
 		decode: SchemaGetter.transform((value: unknown) => value === true),
 		encode: SchemaGetter.passthrough<boolean>(),
 	}),
+)
+const DisabledByDefaultFeatureFlag = StrictFeatureFlag.pipe(
 	Schema.withDecodingDefaultKey(Effect.succeed(false)),
 )
 
@@ -19,23 +21,30 @@ const DisabledByDefaultFeatureFlag = Schema.Unknown.pipe(
  * Clerk's public metadata exactly.
  */
 export const OrganizationFeatureFlags = Schema.Struct({
+	// Omitted in self-hosted mode. This pilot requires a managed scorer.
+	smartAlertsShadow: Schema.optionalKey(StrictFeatureFlag),
 	aiAutoTriage: DisabledByDefaultFeatureFlag,
+	/**
+	 * Gates multi-step alert flows: creating them, the Flows pages, and the engine. Withdrawn, the
+	 * tick skips the org's flows (its rules alert on their own) and the runner stops its runs.
+	 */
+	alertFlows: DisabledByDefaultFeatureFlag,
 	/**
 	 * Gates external data sources: the Settings tab, the v2 API, and the agent tools and prompt
 	 * section that read them.
 	 */
 	dataSources: DisabledByDefaultFeatureFlag,
 	/**
+	 * Gates recorded deploys: the Deployments page and the v2 API, recording included. Outside the
+	 * rollout a record is refused, and the Alchemy recorder logs it without failing the deploy.
+	 */
+	deployments: DisabledByDefaultFeatureFlag,
+	/**
 	 * Gates LLM evals: the Evals tab under Agent sessions, scores on a session, the score filter
 	 * and the evaluation MCP tools. Internal-only while it is built out. Only the product surface:
 	 * `ai_evaluations` stores every org's scores, as any telemetry is stored.
 	 */
 	llmEvals: DisabledByDefaultFeatureFlag,
-	/**
-	 * Gates continuous profiling in the dashboard: the service page's Profiles tab and the span
-	 * panel's Profile tab. Off until profile ingest is live for customers.
-	 */
-	profiling: DisabledByDefaultFeatureFlag,
 	/** Gates the scheduled security audit API; internal-only while it is built out. */
 	securityAudit: DisabledByDefaultFeatureFlag,
 	/**
@@ -45,10 +54,12 @@ export const OrganizationFeatureFlags = Schema.Struct({
 	securityPosture: DisabledByDefaultFeatureFlag,
 }).pipe(
 	Schema.encodeKeys({
+		smartAlertsShadow: "smartalertsshadow",
 		aiAutoTriage: "aiautotriage",
+		alertFlows: "alertflows",
 		dataSources: "datasources",
+		deployments: "deployments",
 		llmEvals: "llmevals",
-		profiling: "profiling",
 		securityAudit: "securityaudit",
 		securityPosture: "securityposture",
 	}),
@@ -61,23 +72,25 @@ const decodeOrganizationFeatureFlags = Schema.decodeUnknownOption(OrganizationFe
 /** Every rollout off: the value for malformed metadata, and for the pre-load window. */
 export const DISABLED_ORGANIZATION_FEATURE_FLAGS: OrganizationFeatureFlags = {
 	aiAutoTriage: false,
+	alertFlows: false,
 	dataSources: false,
+	deployments: false,
 	llmEvals: false,
-	profiling: false,
 	securityAudit: false,
 	securityPosture: false,
 }
 
 /**
- * Every rollout on, for the self-hosted build where there is no Clerk to read metadata from, as
+ * All locally available rollouts on, for the self-hosted build where there is no Clerk to read metadata from, as
  * the settings nav (`apps/web/src/page/settings/nav.ts`) does: a flag is a staged-rollout tool for
  * the managed product, and leaving them all off would hide the features from self-hosters forever.
  */
 export const ENABLED_ORGANIZATION_FEATURE_FLAGS: OrganizationFeatureFlags = {
 	aiAutoTriage: true,
+	alertFlows: true,
 	dataSources: true,
+	deployments: true,
 	llmEvals: true,
-	profiling: true,
 	securityAudit: true,
 	securityPosture: true,
 }

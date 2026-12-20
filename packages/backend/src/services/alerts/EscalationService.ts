@@ -26,7 +26,18 @@ import {
 	type IssueEscalationPolicyRow,
 	type IssueEscalationRow,
 } from "@maple/db/tables"
-import { Cause, Clock, Context, Effect, Layer, Option, Schema, Array as Arr } from "effect"
+import {
+	Number as Num,
+	Cause,
+	Clock,
+	Context,
+	Effect,
+	Layer,
+	Option,
+	Ref,
+	Schema,
+	Array as Arr,
+} from "effect"
 import { Database } from "@maple/backend/platform/DatabaseLive"
 import { makeDbExecute } from "@maple/backend/platform/db-execute"
 import { OrgProductService } from "@maple/backend/services/org/OrgProductService"
@@ -39,7 +50,8 @@ import { transitionRow } from "@maple/backend/platform/transition-row"
 const ESCALATIONS_PER_TICK = 50
 const MAX_ATTEMPTS = 3
 // A claim that never reaches its pre-dispatch "sent" flip (a defect) frees the row after this.
-const CLAIM_LEASE_MS = 5 * 60 * 1000
+export const ESCALATION_CLAIM_LEASE_MS = Num.multiply(Num.multiply(5, 60), 1000)
+const CLAIM_LEASE_MS = ESCALATION_CLAIM_LEASE_MS
 
 type EscalationStatus = IssueEscalationRow["status"]
 
@@ -67,6 +79,14 @@ interface EscalationTickResult {
 
 export interface EscalationServiceApi {
 	readonly runEscalationTick: Effect.Effect<EscalationTickResult, AlertPersistenceError>
+	/**
+	 * Single-row drain for the Effect Cluster `IssueEscalationEntity`. Returns the next retry
+	 * epoch ms if delivery failed transiently, or `null` when settled/skipped/exhausted.
+	 */
+	readonly processById: (
+		orgId: OrgId,
+		escalationId: IssueEscalationRow["id"],
+	) => Effect.Effect<{ readonly nextAtMs: number | null }, AlertPersistenceError>
 }
 
 /*
@@ -144,6 +164,7 @@ const make: Effect.Effect<EscalationServiceApi, never, EscalationServiceRequirem
 		const processOne = Effect.fn("EscalationService.processOne")(function* (
 			row: IssueEscalationRow,
 			policyCache: Map<OrgId, IssueEscalationPolicyRow | null>,
+			claimedAtRef?: Ref.Ref<number | null>,
 		) {
 			const timestamp = yield* Clock.currentTimeMillis
 
@@ -161,14 +182,17 @@ const make: Effect.Effect<EscalationServiceApi, never, EscalationServiceRequirem
 										error: "max_attempts_exceeded",
 										processedAt: timestamp,
 									}
-								: { attempts: row.attempts + 1, claimedAt: timestamp },
+								: { attempts: Num.increment(row.attempts), claimedAt: timestamp },
 						)
 						.where(($) => [
 							$.orgId.eq(row.orgId),
 							$.id.eq(row.id),
 							$.status.eq("queued"),
 							$.attempts.eq(row.attempts),
-							PG.or($.claimedAt.isNull(), $.claimedAt.lt(timestamp - CLAIM_LEASE_MS)),
+							PG.or(
+								$.claimedAt.isNull(),
+								$.claimedAt.lt(Num.subtract(timestamp, CLAIM_LEASE_MS)),
+							),
 						])
 						// The returned row is the claim: empty means the CAS lost.
 						.returning("id"),
@@ -180,7 +204,10 @@ const make: Effect.Effect<EscalationServiceApi, never, EscalationServiceRequirem
 			if (exhausted) {
 				return "failed" as const
 			}
-			const claim: EscalationClaim = { row, attempt: row.attempts + 1 }
+			if (claimedAtRef !== undefined) {
+				yield* Ref.set(claimedAtRef, timestamp)
+			}
+			const claim: EscalationClaim = { row, attempt: Num.increment(row.attempts) }
 
 			let policy = policyCache.get(row.orgId)
 			if (policy === undefined) {
@@ -274,6 +301,7 @@ const make: Effect.Effect<EscalationServiceApi, never, EscalationServiceRequirem
 				value: null,
 				sampleCount: null,
 				linkUrl,
+				occurredAtMs: row.createdAt,
 				escalation: {
 					issue: {
 						id: issue.id,
@@ -341,7 +369,7 @@ const make: Effect.Effect<EscalationServiceApi, never, EscalationServiceRequirem
 						.select()
 						.where(($) => [
 							$.status.eq("queued"),
-							PG.or($.claimedAt.isNull(), $.claimedAt.lt(now - CLAIM_LEASE_MS)),
+							PG.or($.claimedAt.isNull(), $.claimedAt.lt(Num.subtract(now, CLAIM_LEASE_MS))),
 						])
 						.orderBy(["createdAt", "asc"])
 						.limit(ESCALATIONS_PER_TICK),
@@ -373,7 +401,7 @@ const make: Effect.Effect<EscalationServiceApi, never, EscalationServiceRequirem
 			const count = (outcome: (typeof outcomes)[number]) =>
 				Arr.filter(outcomes, (o) => o === outcome).length
 			return {
-				processed: outcomes.length - count("contended"),
+				processed: Num.subtract(outcomes.length, count("contended")),
 				sent: count("sent"),
 				skipped: count("skipped"),
 				failed: count("failed"),
@@ -381,7 +409,91 @@ const make: Effect.Effect<EscalationServiceApi, never, EscalationServiceRequirem
 			}
 		}).pipe(Effect.withSpan("EscalationService.runEscalationTick"))
 
-		return EscalationService.of({ runEscalationTick })
+		const nextForCurrentRow = (orgId: OrgId, escalationId: IssueEscalationRow["id"]) =>
+			Effect.gen(function* () {
+				const now = yield* Clock.currentTimeMillis
+				const [current] = yield* dbExecute((db) =>
+					db.run(
+						PG.from(IssueEscalations)
+							.select("status", "claimedAt")
+							.where(($) => [$.orgId.eq(orgId), $.id.eq(escalationId)])
+							.limit(1),
+					),
+				)
+				if (current === undefined || current.status !== "queued") {
+					return { nextAtMs: null }
+				}
+				if (current.claimedAt !== null && current.claimedAt >= Num.subtract(now, CLAIM_LEASE_MS)) {
+					return { nextAtMs: Num.sum(current.claimedAt, CLAIM_LEASE_MS) }
+				}
+				return { nextAtMs: Num.sum(now, 15_000) }
+			})
+
+		const processById: EscalationServiceApi["processById"] = Effect.fn("EscalationService.processById")(
+			function* (orgId: OrgId, escalationId: IssueEscalationRow["id"]) {
+				const now = yield* Clock.currentTimeMillis
+				const [row] = yield* dbExecute((db) =>
+					db.run(
+						PG.from(IssueEscalations)
+							.select()
+							.where(($) => [$.orgId.eq(orgId), $.id.eq(escalationId), $.status.eq("queued")])
+							.limit(1),
+					),
+				)
+				if (row === undefined) return { nextAtMs: null }
+				if (row.claimedAt !== null && row.claimedAt >= Num.subtract(now, CLAIM_LEASE_MS)) {
+					return { nextAtMs: Num.sum(row.claimedAt, CLAIM_LEASE_MS) }
+				}
+				const policyCache = new Map<OrgId, IssueEscalationPolicyRow | null>()
+				const claimedAtRef = yield* Ref.make<number | null>(null)
+				const outcome = yield* processOne(row, policyCache, claimedAtRef).pipe(
+					Effect.catchCause((cause) =>
+						Cause.hasInterruptsOnly(cause)
+							? Effect.interrupt
+							: Effect.logError("Escalation processing failed").pipe(
+									Effect.annotateLogs({
+										escalationId: row.id,
+										orgId: row.orgId,
+										cause: summarizeCause(cause),
+									}),
+									Effect.as("failed" as const),
+								),
+					),
+				)
+				if (outcome === "failed") {
+					const myClaimedAt = yield* Ref.get(claimedAtRef)
+					if (myClaimedAt !== null) {
+						// Release only if this invocation still owns the claim so a newer holder is untouched.
+						yield* dbExecute((db) =>
+							db.run(
+								PG.update(IssueEscalations)
+									.set({ claimedAt: null })
+									.where(($) => [
+										$.orgId.eq(orgId),
+										$.id.eq(row.id),
+										$.status.eq("queued"),
+										$.claimedAt.eq(myClaimedAt),
+									]),
+							),
+						).pipe(Effect.ignore)
+					}
+					const next = yield* nextForCurrentRow(orgId, escalationId)
+					if (next.nextAtMs === null) return next
+					const after = yield* Clock.currentTimeMillis
+					return { nextAtMs: Num.ReducerMax.combine(next.nextAtMs, Num.sum(after, 60_000)) }
+				}
+				if (outcome === "contended") {
+					return yield* nextForCurrentRow(orgId, escalationId)
+				}
+				if (outcome === "retried") {
+					const after = yield* Clock.currentTimeMillis
+					return { nextAtMs: Num.sum(after, 60_000) }
+				}
+				return { nextAtMs: null }
+			},
+		)
+
+		return EscalationService.of({ runEscalationTick, processById })
 	},
 )
 

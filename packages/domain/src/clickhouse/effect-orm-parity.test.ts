@@ -105,10 +105,11 @@ const KNOWN_DIFFERENCES = {
 /**
  * Where the emitter keeps one period per table on purpose: self-managed inserts never stamp
  * `RetentionDays`, so a row-level TTL there reads the column default. Rewrites the rendered
- * row-level layout to that form; returns `undefined` for any other table.
+ * row-level layout to that form; returns `undefined` for any other table. A primary key may name
+ * an expression (`toStartOfHour(Bucket)` on `metric_resources`), so it is matched up to ORDER BY.
  */
 const ROW_RETENTION =
-	/PARTITION BY \(RetentionDays, (toDate\(\w+\))\) ((?:PRIMARY KEY \([^)]*\) )?ORDER BY .*) TTL toDate\(\w+\) \+ toIntervalDay\(RetentionDays\) SETTINGS ttl_only_drop_parts = 1$/
+	/PARTITION BY \(RetentionDays, (toDate\(\w+\))\) ((?:PRIMARY KEY \(.*?\) )?ORDER BY .*) TTL toDate\(\w+\) \+ toIntervalDay\(RetentionDays\) SETTINGS ttl_only_drop_parts = 1$/
 const asOnePeriod = (sql: string): string | undefined =>
 	Option.getOrUndefined(
 		Option.flatMap(
@@ -171,25 +172,23 @@ describe("effect-orm DDL parity", () => {
 	it("ships each ClickHouse-only column", () => {
 		for (const [name, columns] of clickHouseOnlyColumns) {
 			for (const column of columns) {
-				expect(shippedWithClickHouseOnly.get(name)).toContain(column)
-				expect(rendered.get(name)).not.toContain(column)
+				expect.soft(shippedWithClickHouseOnly.get(name)).toContain(column)
+				expect.soft(rendered.get(name)).not.toContain(column)
 			}
 		}
-	})
 
-	it("renders every object the emitter ships, and nothing else", () => {
-		expect([...rendered.keys()].sort()).toEqual([...shipped.keys()].sort())
-	})
+		// renders every object the emitter ships, and nothing else
+		expect.soft([...rendered.keys()].sort()).toEqual([...shipped.keys()].sort())
 
-	it("renders each object as the emitter does, apart from the known differences", () => {
+		// renders each object as the emitter does, apart from the known differences
 		const differing = Arr.map(
 			Arr.filter([...shipped], ([name, sql]) => rendered.get(name) !== sql),
 			([name]) => name,
 		)
-		expect(differing.sort()).toEqual(Rec.keys(KNOWN_DIFFERENCES).sort())
+		expect.soft(differing.sort()).toEqual(Rec.keys(KNOWN_DIFFERENCES).sort())
 		for (const [name, fragment] of Rec.toEntries(KNOWN_DIFFERENCES)) {
-			expect(rendered.get(name)).toContain(fragment)
-			expect(shipped.get(name)).not.toContain(fragment)
+			expect.soft(rendered.get(name)).toContain(fragment)
+			expect.soft(shipped.get(name)).not.toContain(fragment)
 		}
 	})
 })

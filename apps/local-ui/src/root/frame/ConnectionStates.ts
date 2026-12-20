@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /** The screens shown in place of the views when the server is unreachable or refuses this page. */
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { Button } from "@maple/views/kit/Button"
 import { CopyableField } from "@maple/views/kit/CopyableField"
 import { Separator } from "@maple/views/kit/Display"
@@ -20,7 +18,7 @@ import { HStack } from "@maple/views/kit/Stack"
 import { TabsView } from "@maple/views/kit/Tabs"
 import { TextLink } from "@maple/views/kit/TextLink"
 import { Typography } from "@maple/views/kit/Typography"
-import { typographyClass } from "@maple/views/ui/typography.helpers"
+import { typographyClass } from "@maple/views/kit/typography.helpers"
 import { Array as Arr, Option } from "effect"
 import type { LocalEnv } from "../../env"
 import { DEFAULT_LOCAL_PORT } from "../../lib/constants"

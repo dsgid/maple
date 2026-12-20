@@ -1,20 +1,18 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * The app's one tooltip (Effect UI), as `../ui/tooltip-host`: any element carrying `tooltipTrigger`
  * (`./TooltipTrigger`) opens it, through events delegated on `document`, so stateless views get
  * Base UI's tooltip without a Model of their own. Mount it once at the app root.
  */
-import { Command, Mount, Subscription } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Command, Mount, Subscription } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Duration, Effect, Schema } from "effect"
-import { iconButtonTooltipStyles } from "../ui/icon-button.styles"
-import { popupId, portalId } from "../ui/overlay/popup-state.helpers"
-import { Align, Side } from "../ui/overlay/position"
-import { OPEN_DELAY } from "../ui/tooltip.helpers"
-import { Shown } from "../ui/tooltip-host.helpers"
-import { tooltipPopupStyles, tooltipPositionerStyles, tooltipViewportStyles } from "../ui/tooltip.styles"
+import { Number as Num, Duration, Effect, Schema } from "effect"
+import { iconButtonTooltipStyles } from "./icon-button.styles"
+import { popupId, portalId } from "./overlay/popup-state.helpers"
+import { Align, Side } from "./overlay/position"
+import { OPEN_DELAY } from "./tooltip.helpers"
+import { Shown } from "./tooltip-host.helpers"
+import { tooltipPopupStyles, tooltipPositionerStyles, tooltipViewportStyles } from "./tooltip.styles"
 import { AppTooltipContent } from "./AppTooltipContent"
 import { AppTooltipMessage, engagedEvents, triggerEvents } from "./AppTooltipEvents"
 import { isPopupMounted, phaseOf, stateAttributes } from "./presence"
@@ -110,7 +108,7 @@ const remember = (model: AppTooltipModel, triggerId: string, shown: Shown): AppT
 const closed = (model: AppTooltipModel): AppTooltipModel => ({
 	...model,
 	isOpen: false,
-	hoverGeneration: model.hoverGeneration + 1,
+	hoverGeneration: Num.increment(model.hoverGeneration),
 })
 
 const isEngaged = (model: AppTooltipModel): boolean =>
@@ -145,7 +143,7 @@ export const AppTooltip = AppTooltipDef.make({
 		const leave = (next: AppTooltipModel) => {
 			const left = closed({ ...next, isPressingTrigger: false })
 			if (!next.isOpen) return left
-			const generation = next.warmGeneration + 1
+			const generation = Num.increment(next.warmGeneration)
 			return $.set({ ...left, isWarm: true, warmGeneration: generation }).run(
 				WaitWarmWindow.make({ generation }),
 			)
@@ -156,7 +154,7 @@ export const AppTooltip = AppTooltipDef.make({
 		return AppTooltipMessage.match(message, {
 			EnteredTrigger: ({ triggerId, shown }) => {
 				const next = remember(
-					{ ...model, closeGeneration: model.closeGeneration + 1 },
+					{ ...model, closeGeneration: Num.increment(model.closeGeneration) },
 					triggerId,
 					shown,
 				)
@@ -167,9 +165,9 @@ export const AppTooltip = AppTooltipDef.make({
 						isOpen: true,
 						isWarm: false,
 						triggerId,
-						hoverGeneration: next.hoverGeneration + 1,
+						hoverGeneration: Num.increment(next.hoverGeneration),
 					}
-				const generation = next.hoverGeneration + 1
+				const generation = Num.increment(next.hoverGeneration)
 				return $.set({ ...next, hoverGeneration: generation, triggerId }).run(
 					WaitOpenDelay.make({ generation }),
 				)
@@ -182,7 +180,12 @@ export const AppTooltip = AppTooltipDef.make({
 			},
 			CheckedFocusVisible: ({ triggerId, isFocusVisible }) =>
 				isFocusVisible
-					? { ...model, isOpen: true, triggerId, hoverGeneration: model.hoverGeneration + 1 }
+					? {
+							...model,
+							isOpen: true,
+							triggerId,
+							hoverGeneration: Num.increment(model.hoverGeneration),
+						}
 					: model,
 			ChangedTriggerText: ({ triggerId, text }) => {
 				const shown = model.shown[triggerId]
@@ -197,7 +200,7 @@ export const AppTooltip = AppTooltipDef.make({
 			LeftTrigger: ({ triggerId }) => {
 				if (model.isOpen && model.shown[triggerId]?.isGrouped === true) {
 					if (triggerId !== model.triggerId) return model
-					const generation = model.closeGeneration + 1
+					const generation = Num.increment(model.closeGeneration)
 					return $.set({ ...model, closeGeneration: generation }).run(
 						WaitCloseGrace.make({ generation }),
 					)

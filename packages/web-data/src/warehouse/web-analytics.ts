@@ -3,7 +3,7 @@
 // packages/query-engine/src/ch/queries/web-analytics.ts for why the page reads
 // two tables and what each half covers.
 
-import { Effect, Schema } from "effect"
+import { Number as Num, Effect, Schema } from "effect"
 import {
 	WebAnalyticsAiCrawlersRequest,
 	WebAnalyticsAiReferralsRequest,
@@ -16,8 +16,8 @@ import {
 	WebAnalyticsTimeseriesRequest,
 } from "@maple/domain/http"
 import type { AiContentFormat } from "@maple/domain/ai-traffic"
-import { MapleInternalHttp } from "./warehouse-services"
-import { WarehouseDateTimeString, decodeInput, runWarehouseQuery } from "./effect-utils"
+import { WarehouseDateTimeString, decodeInput } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
 
 export const WebAnalyticsFilterFields = {
 	host: Schema.optional(Schema.String),
@@ -200,7 +200,7 @@ export interface WebAnalyticsBreakdowns {
 }
 
 const ratio = (numerator: number, denominator: number): number =>
-	denominator > 0 ? numerator / denominator : 0
+	denominator > 0 ? Num.divideUnsafe(numerator, denominator) : 0
 
 export function getWebAnalyticsSummary({ data }: { data: GetWebAnalyticsSummaryInput }) {
 	return getWebAnalyticsSummaryEffect({ data })
@@ -213,12 +213,9 @@ const getWebAnalyticsSummaryEffect = Effect.fn("QueryEngine.getWebAnalyticsSumma
 }) {
 	const input = yield* decodeInput(WebAnalyticsSummaryInputSchema, data, "getWebAnalyticsSummary")
 
-	const result = yield* runWarehouseQuery("webAnalyticsSummary", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.webAnalyticsSummary({
-				payload: new WebAnalyticsSummaryRequest(input),
-			})
+	const result = yield* runInternalHttp("webAnalyticsSummary", (client) =>
+		client.queryEngine.webAnalyticsSummary({
+			payload: new WebAnalyticsSummaryRequest(input),
 		}),
 	)
 
@@ -227,7 +224,8 @@ const getWebAnalyticsSummaryEffect = Effect.fn("QueryEngine.getWebAnalyticsSumma
 	return {
 		...row,
 		coverage: ratio(row.identifiedSessions, row.sessions),
-		bounceRate: row.identifiedSessions > 0 ? row.bouncedSessions / row.identifiedSessions : null,
+		bounceRate:
+			row.identifiedSessions > 0 ? Num.divideUnsafe(row.bouncedSessions, row.identifiedSessions) : null,
 		botShare: partitioned ? null : ratio(row.botSessions, row.sessions),
 	} satisfies WebAnalyticsSummary
 })
@@ -243,12 +241,9 @@ const getWebAnalyticsLiveEffect = Effect.fn("QueryEngine.getWebAnalyticsLive")(f
 }) {
 	const input = yield* decodeInput(WebAnalyticsLiveInputSchema, data, "getWebAnalyticsLive")
 
-	const result = yield* runWarehouseQuery("webAnalyticsLive", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.webAnalyticsLive({
-				payload: new WebAnalyticsLiveRequest(input),
-			})
+	const result = yield* runInternalHttp("webAnalyticsLive", (client) =>
+		client.queryEngine.webAnalyticsLive({
+			payload: new WebAnalyticsLiveRequest(input),
 		}),
 	)
 
@@ -266,12 +261,9 @@ const getWebAnalyticsTimeseriesEffect = Effect.fn("QueryEngine.getWebAnalyticsTi
 }) {
 	const input = yield* decodeInput(WebAnalyticsTimeseriesInputSchema, data, "getWebAnalyticsTimeseries")
 
-	const result = yield* runWarehouseQuery("webAnalyticsTimeseries", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.webAnalyticsTimeseries({
-				payload: new WebAnalyticsTimeseriesRequest(input),
-			})
+	const result = yield* runInternalHttp("webAnalyticsTimeseries", (client) =>
+		client.queryEngine.webAnalyticsTimeseries({
+			payload: new WebAnalyticsTimeseriesRequest(input),
 		}),
 	)
 
@@ -289,12 +281,9 @@ const getWebAnalyticsPageviewsEffect = Effect.fn("QueryEngine.getWebAnalyticsPag
 }) {
 	const input = yield* decodeInput(WebAnalyticsTimeseriesInputSchema, data, "getWebAnalyticsPageviews")
 
-	const result = yield* runWarehouseQuery("webAnalyticsPageviews", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.webAnalyticsPageviews({
-				payload: new WebAnalyticsPageviewsRequest(input),
-			})
+	const result = yield* runInternalHttp("webAnalyticsPageviews", (client) =>
+		client.queryEngine.webAnalyticsPageviews({
+			payload: new WebAnalyticsPageviewsRequest(input),
 		}),
 	)
 
@@ -312,12 +301,9 @@ const getWebAnalyticsPagesEffect = Effect.fn("QueryEngine.getWebAnalyticsPages")
 }) {
 	const input = yield* decodeInput(WebAnalyticsPagesInputSchema, data, "getWebAnalyticsPages")
 
-	const result = yield* runWarehouseQuery("webAnalyticsPages", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.webAnalyticsPages({
-				payload: new WebAnalyticsPagesRequest(input),
-			})
+	const result = yield* runInternalHttp("webAnalyticsPages", (client) =>
+		client.queryEngine.webAnalyticsPages({
+			payload: new WebAnalyticsPagesRequest(input),
 		}),
 	)
 
@@ -335,12 +321,9 @@ const getWebAnalyticsEventsEffect = Effect.fn("QueryEngine.getWebAnalyticsEvents
 }) {
 	const input = yield* decodeInput(WebAnalyticsEventsInputSchema, data, "getWebAnalyticsEvents")
 
-	const result = yield* runWarehouseQuery("webAnalyticsEvents", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.webAnalyticsEvents({
-				payload: new WebAnalyticsEventsRequest(input),
-			})
+	const result = yield* runInternalHttp("webAnalyticsEvents", (client) =>
+		client.queryEngine.webAnalyticsEvents({
+			payload: new WebAnalyticsEventsRequest(input),
 		}),
 	)
 
@@ -358,12 +341,9 @@ const getWebAnalyticsBreakdownsEffect = Effect.fn("QueryEngine.getWebAnalyticsBr
 }) {
 	const input = yield* decodeInput(WebAnalyticsBreakdownsInputSchema, data, "getWebAnalyticsBreakdowns")
 
-	const result = yield* runWarehouseQuery("webAnalyticsBreakdowns", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.webAnalyticsBreakdowns({
-				payload: new WebAnalyticsBreakdownsRequest(input),
-			})
+	const result = yield* runInternalHttp("webAnalyticsBreakdowns", (client) =>
+		client.queryEngine.webAnalyticsBreakdowns({
+			payload: new WebAnalyticsBreakdownsRequest(input),
 		}),
 	)
 
@@ -420,12 +400,9 @@ const getWebAnalyticsAiReferralsEffect = Effect.fn("QueryEngine.getWebAnalyticsA
 }) {
 	const input = yield* decodeInput(WebAnalyticsAiReferralsInputSchema, data, "getWebAnalyticsAiReferrals")
 
-	const result = yield* runWarehouseQuery("webAnalyticsAiReferrals", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.webAnalyticsAiReferrals({
-				payload: new WebAnalyticsAiReferralsRequest(input),
-			})
+	const result = yield* runInternalHttp("webAnalyticsAiReferrals", (client) =>
+		client.queryEngine.webAnalyticsAiReferrals({
+			payload: new WebAnalyticsAiReferralsRequest(input),
 		}),
 	)
 
@@ -443,12 +420,9 @@ const getWebAnalyticsAiCrawlersEffect = Effect.fn("QueryEngine.getWebAnalyticsAi
 }) {
 	const input = yield* decodeInput(WebAnalyticsAiCrawlersInputSchema, data, "getWebAnalyticsAiCrawlers")
 
-	const result = yield* runWarehouseQuery("webAnalyticsAiCrawlers", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.webAnalyticsAiCrawlers({
-				payload: new WebAnalyticsAiCrawlersRequest(input),
-			})
+	const result = yield* runInternalHttp("webAnalyticsAiCrawlers", (client) =>
+		client.queryEngine.webAnalyticsAiCrawlers({
+			payload: new WebAnalyticsAiCrawlersRequest(input),
 		}),
 	)
 

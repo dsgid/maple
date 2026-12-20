@@ -149,6 +149,17 @@ export const DATA_SOURCE_TOOLS: ReadonlySet<string> = new Set(["list_data_source
 /** The LLM evaluation tools: absent for an org outside the `llmEvals` rollout. */
 export const LLM_EVALS_TOOLS: ReadonlySet<string> = new Set(["list_evaluations", "get_evaluation_scores"])
 
+/** Hidden from orgs outside the `alertFlows` rollout; the services refuse them too. */
+export const ALERT_FLOWS_TOOLS: ReadonlySet<string> = new Set([
+	"list_alert_flows",
+	"get_alert_flow",
+	"validate_alert_flow",
+	"upsert_alert_flow",
+	"backtest_alert_flow",
+	"list_alert_flow_runs",
+	"get_alert_flow_run",
+])
+
 /**
  * The permission a tool asks of the caller, or `null` for one anybody may call ({@link FEEDBACK_TOOL}).
  * Declared on every tool; the registry hides and refuses a tool whose permission the caller lacks.
@@ -249,6 +260,7 @@ const ANONYMOUS_TOOLS: ReadonlySet<string> = new Set([
 	"get_error_notification_policy",
 	"get_incident_timeline",
 	"get_instrumentation_recommendations",
+	"get_metric_distribution",
 	"get_metric_exemplars",
 	"get_service_top_operations",
 	"get_status_page",
@@ -277,6 +289,7 @@ const ANONYMOUS_TOOLS: ReadonlySet<string> = new Set([
 	"route_usage",
 	"search_logs",
 	"search_traces",
+	"service_dependencies",
 	"service_deployments",
 	"service_map",
 	"who_is_on_call",

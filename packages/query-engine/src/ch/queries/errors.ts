@@ -3,11 +3,12 @@
 // DSL-based query definitions for error aggregation and timeseries.
 
 import { finiteOrZero } from "./format"
+import { likeLiteral } from "../like"
 import { edgeCondition, hourGrain, utcInteriorConditions } from "./rollup-splice"
 import * as CH from "@maple-dev/effect-orm/expr"
 // From the root, not `/expr`: these overloads take a `CHQuery`, keeping the
 // subquery's params, table names and column types checked.
-import { exists, inSubquery } from "@maple-dev/effect-orm/clickhouse"
+import { inSubquery } from "@maple-dev/effect-orm/clickhouse"
 import { defineCondFn, param } from "@maple-dev/effect-orm/clickhouse"
 import {
 	from,
@@ -19,8 +20,7 @@ import {
 import type { ColumnDefs } from "@maple-dev/effect-orm/clickhouse"
 import * as T from "@maple-dev/effect-orm/clickhouse"
 import { unionAll, type CHUnionQuery } from "@maple-dev/effect-orm/clickhouse"
-import type { SpanId, TraceId } from "@maple/domain"
-import { Schema, type DateTime, Array as Arr, String as Str } from "effect"
+import { Number as Num, Option, type DateTime, Array as Arr, Record as Rec } from "effect"
 import * as Datasources from "@maple/domain/tinybird/datasources"
 import {
 	asDateTime64,
@@ -38,9 +38,11 @@ import {
 	type FacetOutput,
 } from "./query-helpers"
 import { deploymentEnvExpr } from "@maple/domain/tinybird/semconv-renames"
-import { httpDisplaySpanName } from "../../traces-shared"
-import { CHNumber } from "../schema"
-import { DateTimeUtcFromWarehouse } from "../../datetime"
+import type { AttributeFilter } from "@maple/domain/query-engine"
+import { spanFieldOf } from "@maple/domain/where-clause"
+import type { AttributeIndexMode } from "../../capabilities"
+import { buildAttrFilterCondition, httpDisplaySpanName } from "../../traces-shared"
+import { optionalSpanId, optionalTraceId } from "./optional-id"
 
 function errorEventsTableForRecentScan(opts: {
 	fingerprintHashes?: readonly string[] | undefined
@@ -185,18 +187,6 @@ export interface ErrorsByTypeOpts extends ErrorsSharedFilters {
 	limit?: number | undefined
 }
 
-export interface ErrorsByTypeOutput {
-	readonly fingerprintHash: string
-	readonly errorLabel: string
-	readonly sampleMessage: string
-	readonly count: number
-	readonly affectedServicesCount: number
-	/** Up to three of the services that raised it, sorted; `affectedServicesCount` has the total. */
-	readonly serviceNames: readonly string[]
-	readonly firstSeen: DateTime.Utc
-	readonly lastSeen: DateTime.Utc
-}
-
 /** How many service names a by-type row carries; enough to name a small blast radius. */
 const ERRORS_BY_TYPE_SERVICE_NAMES = 3
 
@@ -235,17 +225,9 @@ export function errorsByTypeQuery(opts: ErrorsByTypeOpts) {
 		.format("JSON")
 }
 
-/** A namespace prefix is a literal, so its `%`/`_` must not act as LIKE wildcards. */
-const likeLiteral = (value: string): string => Str.replace(/[\\%_]/g, "\\$&")(value)
-
 export interface ErrorsTimeseriesOpts {
 	fingerprintHash: string
 	services?: readonly string[] | undefined
-}
-
-export interface ErrorsTimeseriesOutput {
-	readonly bucket: DateTime.Utc
-	readonly count: number
 }
 
 export function errorsTimeseriesQuery(opts: ErrorsTimeseriesOpts) {
@@ -281,13 +263,6 @@ export function errorsTimeseriesQuery(opts: ErrorsTimeseriesOpts) {
 export interface ErrorsSparkOpts extends ErrorsSharedFilters {
 	fingerprintHashes: readonly string[]
 }
-
-export const ErrorsSparkOutputSchema = Schema.Struct({
-	fingerprintHash: Schema.String,
-	bucket: DateTimeUtcFromWarehouse,
-	count: CHNumber,
-})
-export type ErrorsSparkOutput = typeof ErrorsSparkOutputSchema.Type
 
 export function errorsSparkQuery(opts: ErrorsSparkOpts) {
 	return from(Datasources.errorEvents)
@@ -325,7 +300,10 @@ const TREE_SPAN_ATTR_KEYS = [
 	"server.address",
 	"net.peer.name",
 	"url.path",
+	"url.template",
 	"http.target",
+	// What the sender hid: the header says "path redacted" instead of showing a bare host.
+	"maple.redacted.keys",
 	"http.status_code",
 	"http.response.status_code",
 	"cache.system",
@@ -381,8 +359,6 @@ export const SPAN_HIERARCHY_MAX_SPANS = 5_000
 export interface SpanHierarchyOpts {
 	traceId: string
 	spanId?: string | undefined
-	/** Override the default cap for callers that fetch one sentinel row. */
-	limit?: number
 	/**
 	 * When true, the generated SQL adds `Timestamp BETWEEN startTime AND endTime`
 	 * filters using parameter placeholders. Callers must then pass `startTime`
@@ -458,9 +434,28 @@ export function spanHierarchyQuery(opts: SpanHierarchyOpts) {
 			// ORDER BY + LIMIT bounds pathological traces — the earliest spans keep
 			// the root subtree connected. buildSpanTree (web) re-sorts children anyway.
 			.orderBy(["startTime", "asc"])
-			.limit(opts.limit ?? SPAN_HIERARCHY_MAX_SPANS)
+			// One sentinel row past the cap: a reader that gets it trims it and knows the trace was cut.
+			.limit(Num.increment(SPAN_HIERARCHY_MAX_SPANS))
 			.format("JSON")
 	)
+}
+
+/**
+ * How many spans a trace stores, for a hierarchy read that hit `SPAN_HIERARCHY_MAX_SPANS`.
+ * Seeked like `spanHierarchyQuery` and reads only key columns, so it stays cheap on a
+ * trace too wide to return.
+ */
+export function traceSpanCountQuery(opts: Pick<SpanHierarchyOpts, "traceId" | "narrowByTime">) {
+	return from(Datasources.traces)
+		.select(() => ({ spanCount: CH.count() }))
+		.where(($) => [
+			$.TraceId.eq(opts.traceId),
+			$.OrgId.eq(orgIdParam),
+			inTraces((id) => id.eq(opts.traceId), opts.narrowByTime ? paramTraceWindow() : undefined),
+			CH.whenTrue(!!opts.narrowByTime, () => $.Timestamp.gte(param.dateTime("startTime"))),
+			CH.whenTrue(!!opts.narrowByTime, () => $.Timestamp.lte(param.dateTime("endTime"))),
+		])
+		.format("JSON")
 }
 
 export interface SpanDetailOpts {
@@ -472,30 +467,20 @@ export interface SpanDetailOpts {
 	 * `endTime` to `compile()`.
 	 */
 	narrowByTime?: boolean
+	/**
+	 * Reads the span's flags and what its SDK dropped (migration 0085). Off, each reads NULL, as
+	 * it does for a span stored before the columns: the row a warehouse without them can answer.
+	 */
+	fidelity?: boolean
 }
 
-export interface SpanDetailOutput {
-	readonly traceId: string
-	readonly spanId: string
-	readonly parentSpanId: string
-	readonly spanName: string
-	/** The stored `SpanName`, before the HTTP display rewrite. Keys `spanEventsQuery`. */
-	readonly rawSpanName: string
-	readonly serviceName: string
-	readonly spanKind: string
-	readonly durationMs: number
-	readonly startTime: DateTime.Utc
-	readonly statusCode: string
-	readonly statusMessage: string
-	readonly spanAttributes: string
-	readonly resourceAttributes: string
-}
+/** A count or flag field nothing stored: unknown, which 0 would not say. */
+const UNKNOWN_UINT32 = CH.rawExpr("NULL", T.nullable(T.uint32))
 
 /**
- * Point lookup for one span's full attribute maps, seeked through
- * `trace_index` like the hierarchy. Used by the trace
- * detail panel to lazily load the attributes the trimmed `spanHierarchyQuery`
- * intentionally omits.
+ * Point lookup for everything one span stores that the trimmed `spanHierarchyQuery`
+ * leaves out: the full attribute maps, its events and links, scope and sampling.
+ * Seeked through `trace_index` like the hierarchy, so the row is read once.
  */
 export function spanDetailQuery(opts: SpanDetailOpts) {
 	return from(Datasources.traces)
@@ -517,6 +502,25 @@ export function spanDetailQuery(opts: SpanDetailOpts) {
 			statusMessage: $.StatusMessage,
 			spanAttributes: CH.toJSONString($.SpanAttributes),
 			resourceAttributes: CH.toJSONString($.ResourceAttributes),
+			traceState: $.TraceState,
+			sampleRate: $.SampleRate,
+			resourceSchemaUrl: $.ResourceSchemaUrl,
+			scopeSchemaUrl: $.ScopeSchemaUrl,
+			scopeName: $.ScopeName,
+			scopeVersion: $.ScopeVersion,
+			scopeAttributes: CH.toJSONString($.ScopeAttributes),
+			spanStart: CH.toString_($.Timestamp),
+			eventsTimestamp: CH.toJSONString($.EventsTimestamp),
+			eventsName: CH.toJSONString($.EventsName),
+			eventsAttributes: CH.toJSONString($.EventsAttributes),
+			linksTraceId: CH.toJSONString($.LinksTraceId),
+			linksSpanId: CH.toJSONString($.LinksSpanId),
+			linksTraceState: CH.toJSONString($.LinksTraceState),
+			linksAttributes: CH.toJSONString($.LinksAttributes),
+			flags: opts.fidelity ? $.Flags : UNKNOWN_UINT32,
+			droppedAttributesCount: opts.fidelity ? $.DroppedAttributesCount : UNKNOWN_UINT32,
+			droppedEventsCount: opts.fidelity ? $.DroppedEventsCount : UNKNOWN_UINT32,
+			droppedLinksCount: opts.fidelity ? $.DroppedLinksCount : UNKNOWN_UINT32,
 		}))
 		.where(($) => [
 			$.TraceId.eq(opts.traceId),
@@ -530,61 +534,11 @@ export function spanDetailQuery(opts: SpanDetailOpts) {
 		.format("JSON")
 }
 
-export interface SpanEventsOpts {
-	traceId: string
-	spanId: string
-	serviceName: string
-	/** The stored `SpanName` (`SpanDetailOutput.rawSpanName`), not the display name. */
-	spanName: string
-}
-
-export interface SpanEventsOutput {
-	/** The span's own start, rendered like the event timestamps so offsets keep ns precision. */
-	readonly spanStart: string
-	readonly eventsTimestamp: string
-	readonly eventsName: string
-	readonly eventsAttributes: string
-}
-
-/**
- * Events for one span. `traces` sorts by `(OrgId, ServiceName, 5-minute bucket,
- * TraceId)`, so the span's service, exact start second (`startTime` and `endTime`
- * one second apart) and trace id seek a handful of granules.
- */
-export function spanEventsQuery(opts: SpanEventsOpts) {
-	return from(Datasources.traces)
-		.select(($) => ({
-			spanStart: CH.toString_($.Timestamp),
-			eventsTimestamp: CH.toJSONString($.EventsTimestamp),
-			eventsName: CH.toJSONString($.EventsName),
-			eventsAttributes: CH.toJSONString($.EventsAttributes),
-		}))
-		.where(($) => [
-			$.OrgId.eq(orgIdParam),
-			$.ServiceName.eq(opts.serviceName),
-			$.SpanName.eq(opts.spanName),
-			$.Timestamp.gte(param.dateTime("startTime")),
-			$.Timestamp.lte(param.dateTime("endTime")),
-			$.TraceId.eq(opts.traceId),
-			$.SpanId.eq(opts.spanId),
-		])
-		.limit(1)
-		.format("JSON")
-}
-
-export interface SpanEventsByTraceOutput {
-	readonly spanId: string
-	/** The span's own start, rendered like the event timestamps so offsets keep ns precision. */
-	readonly spanStart: string
-	readonly eventsTimestamp: string
-	readonly eventsName: string
-}
-
 const notEmpty = defineCondFn<[CH.Expr<ReadonlyArray<string>>]>("notEmpty")
 
 /**
  * Event times and names for the spans of one trace that recorded any, for the
- * timeline markers. Attributes stay on `spanEventsQuery`, loaded per span.
+ * timeline markers. Attributes stay on `spanDetailQuery`, loaded per span.
  * Seeked through `trace_index`; the trace's own `startTime`/`endTime` window
  * also prunes partitions.
  */
@@ -613,12 +567,65 @@ export function spanEventsByTraceQuery(opts: { traceId: string; limit?: number }
 	)
 }
 
-export interface TraceTimeProbeOutput {
-	readonly traceId: string
-	/** The trace's first span start. */
-	readonly timestamp: DateTime.Utc
-	/** The trace's last span start, so a window can cover a trace longer than its padding. */
-	readonly endTimestamp: DateTime.Utc
+/** Event names kept per span by {@link traceSpanSignalsQuery}; `eventCount` still counts all. */
+export const TRACE_SIGNALS_EVENT_NAMES = 8
+/** Characters kept of each of those names. */
+export const TRACE_SIGNALS_EVENT_NAME_CHARS = 120
+/** Characters kept of an exception event's type and message. */
+export const TRACE_SIGNALS_EXCEPTION_CHARS = 300
+
+export interface TraceSpanSignalsOutput {
+	readonly spanId: string
+	/** The span's own start; only orders the rows like `spanHierarchyQuery`. */
+	readonly spanStart: string
+	/** How many population spans the stored row stands for; 1 when unsampled. */
+	readonly sampleRate: number
+	readonly eventCount: number
+	/** JSON array of the first {@link TRACE_SIGNALS_EVENT_NAMES} event names, in stored order. */
+	readonly eventNames: string
+	readonly exceptionCount: number
+	/** `exception.type` and `exception.message` of the first exception event, clipped; empty when none. */
+	readonly exceptionType: string
+	readonly exceptionMessage: string
+}
+
+const firstExceptionAttribute = (key: string) =>
+	CH.rawExpr<string>(
+		`substring(arrayFirst((a, n) -> n = 'exception', EventsAttributes, EventsName)['${key}'], 1, ${TRACE_SIGNALS_EXCEPTION_CHARS})`,
+		T.string,
+	)
+
+/**
+ * What the trimmed `spanHierarchyQuery` leaves out and an agent needs per span: how many
+ * events it recorded, its first exception, and its sampling weight. One row per span that
+ * has events or was sampled, seeked, ordered and capped like the hierarchy.
+ */
+export function traceSpanSignalsQuery(opts: Pick<SpanHierarchyOpts, "traceId" | "narrowByTime">) {
+	return from(Datasources.traces)
+		.select(($) => ({
+			spanId: $.SpanId,
+			spanStart: CH.toString_($.Timestamp),
+			sampleRate: $.SampleRate,
+			eventCount: CH.rawExpr<number>("toUInt32(length(EventsName))", T.uint32),
+			eventNames: CH.rawExpr<string>(
+				`toJSONString(arrayMap(n -> substring(n, 1, ${TRACE_SIGNALS_EVENT_NAME_CHARS}), arraySlice(EventsName, 1, ${TRACE_SIGNALS_EVENT_NAMES})))`,
+				T.string,
+			),
+			exceptionCount: CH.rawExpr<number>("toUInt32(countEqual(EventsName, 'exception'))", T.uint32),
+			exceptionType: firstExceptionAttribute("exception.type"),
+			exceptionMessage: firstExceptionAttribute("exception.message"),
+		}))
+		.where(($) => [
+			$.TraceId.eq(opts.traceId),
+			$.OrgId.eq(orgIdParam),
+			inTraces((id) => id.eq(opts.traceId), opts.narrowByTime ? paramTraceWindow() : undefined),
+			CH.whenTrue(!!opts.narrowByTime, () => $.Timestamp.gte(param.dateTime("startTime"))),
+			CH.whenTrue(!!opts.narrowByTime, () => $.Timestamp.lte(param.dateTime("endTime"))),
+			CH.or(notEmpty($.EventsName), $.SampleRate.gt(1)),
+		])
+		.orderBy(["spanStart", "asc"])
+		.limit(Num.increment(SPAN_HIERARCHY_MAX_SPANS))
+		.format("JSON")
 }
 
 /**
@@ -692,6 +699,9 @@ export interface TracesDurationStatsOpts {
 		| undefined
 	/** Read only `trace_list_mv`: for clusters that have not applied migration 0034. */
 	rawOnly?: boolean
+	/** The root span's kind and status code, in the stored spelling (`Client`, `Error`). */
+	rootSpanKind?: string | undefined
+	rootStatusCode?: string | undefined
 }
 
 /** The facet dimensions, spelled the same on `trace_list_mv` and `trace_facets_hourly`. */
@@ -749,6 +759,9 @@ export function canUseTraceFacetsRollup(
 ): boolean {
 	return (
 		!opts.rawOnly &&
+		// The rollup keeps neither the root's kind nor its status code.
+		opts.rootSpanKind === undefined &&
+		opts.rootStatusCode === undefined &&
 		opts.minDurationMs == null &&
 		opts.maxDurationMs == null &&
 		!opts.attributeFilterKey &&
@@ -760,7 +773,7 @@ export function canUseTraceFacetsRollup(
  * The first hour `trace_facets_hourly` answers: the window's first whole hour, or the oldest
  * day the rollup's TTL surely still holds, whichever is later. Epoch arithmetic keeps it in UTC.
  */
-const TRACE_FACETS_ROLLUP_START = `greatest(${hourGrain.firstFullBucket}, toDateTime(intDiv(toUnixTimestamp(now()), 86400) * 86400 - ${(Datasources.TRACE_FACETS_HOURLY_RETENTION_DAYS - 1) * 86400}))`
+const TRACE_FACETS_ROLLUP_START = `greatest(${hourGrain.firstFullBucket}, toDateTime(intDiv(toUnixTimestamp(now()), 86400) * 86400 - ${Num.multiply(Num.decrement(Datasources.TRACE_FACETS_HOURLY_RETENTION_DAYS), 86400)}))`
 
 /** `trace_list_mv` rows the rollup does not answer: its expired hours and the partial end hours. */
 const traceFacetsRawEdgeCondition = (): CH.Condition =>
@@ -776,8 +789,10 @@ function traceListWindowConditions(
 		$.Timestamp.gte(utcSecondsParam("startTime")),
 		$.Timestamp.lte(utcSecondsParam("endTime")),
 		...traceFacetDimensionConditions($, opts),
-		CH.when(opts.minDurationMs, (v: number) => $.Duration.gte(v * 1000000)),
-		CH.when(opts.maxDurationMs, (v: number) => $.Duration.lte(v * 1000000)),
+		CH.when(opts.minDurationMs, (v: number) => $.Duration.gte(Num.multiply(v, 1000000))),
+		CH.when(opts.maxDurationMs, (v: number) => $.Duration.lte(Num.multiply(v, 1000000))),
+		CH.when(opts.rootSpanKind, (v: string) => $.SpanKind.eq(v)),
+		CH.when(opts.rootStatusCode, (v: string) => $.StatusCode.eq(v)),
 		CH.whenTrue(canUseTraceFacetsRollup(opts), traceFacetsRawEdgeCondition),
 	]
 }
@@ -858,6 +873,7 @@ export interface TracesFacetsOpts extends TracesDurationStatsOpts {
 	resourceFilterKey?: string | undefined
 	resourceFilterValue?: string | undefined
 	resourceFilterValueMatchMode?: "contains" | undefined
+	attributeIndexMode?: AttributeIndexMode
 	/** When set, compile only this dimension's UNION branch (single-list consumers). */
 	facet?: TracesFacetDimension | undefined
 }
@@ -871,75 +887,105 @@ type StringColumn<Cols extends ColumnDefs> = {
 	[K in keyof Cols & string]: Cols[K] extends T.CHString ? (T.CHString extends Cols[K] ? K : never) : never
 }[keyof Cols & string]
 
+const traceFacetDimensions = {
+	service: "ServiceName",
+	spanName: "SpanName",
+	httpMethod: "HttpMethod",
+	httpStatus: "HttpStatusCode",
+	deploymentEnv: "DeploymentEnv",
+	serviceNamespace: "ServiceNamespace",
+} as const satisfies Record<
+	TracesFacetDimension,
+	StringColumn<typeof Datasources.traceListMv.columns> &
+		StringColumn<typeof Datasources.traceFacetsHourly.columns>
+>
+
+const traceFacetLimit = (facet: TracesFacetDimension) => (facet === "service" ? 50 : 20)
+
+/** One exact frequency map per dimension, truncated only after all matching roots have been counted. */
+function filteredFacetValues(facet: TracesFacetDimension) {
+	const counts = `sumMap([${traceFacetDimensions[facet]}], [toUInt64(1)])`
+	const pairs = `arrayZip(${counts}.1, ${counts}.2)`
+	const values = facet === "service" ? pairs : `arrayFilter(x -> x.1 != '', ${pairs})`
+	const limit = traceFacetLimit(facet)
+	const top = `arraySlice(arrayPartialReverseSort(x -> x.2, ${limit}, ${values}), 1, ${limit})`
+	return `arrayMap(x -> ('${facet}', x.1, x.2), ${top})`
+}
+
 export function tracesFacetsQuery(opts: TracesFacetsOpts): CHUnionQuery<TracesFacetsOutput> {
-	const rawWhere = (
-		$: ColumnAccessor<typeof Datasources.traceListMv.columns>,
-	): Array<CH.Condition | undefined> => {
-		const conditions: Array<CH.Condition | undefined> = traceListWindowConditions($, opts)
+	// Either attribute can match a downstream span. Intersect by trace id, keeping
+	// the typically selective resource lookup inside the span lookup so a broad
+	// span match does not build a second large set of unrelated ids.
+	const attributeIds = (
+		map: "SpanAttributes" | "ResourceAttributes",
+		filter: AttributeFilter,
+		resourceIds?: CHQuery<ColumnDefs, { traceId: string }>,
+	) => {
+		// A span field (kind, status) is the root's, as in the trace list the counts sit above.
+		const rootField = map === "SpanAttributes" && Option.isSome(spanFieldOf(filter.key))
+		return from(Datasources.traces)
+			.select((t) => ({ traceId: t.TraceId }))
+			.where((t) => [
+				t.OrgId.eq(orgIdParam),
+				t.Timestamp.gte(param.dateTime("startTime")),
+				t.Timestamp.lte(param.dateTime("endTime")),
+				buildAttrFilterCondition(filter, map, opts.attributeIndexMode),
+				rootField ? t.ParentSpanId.eq("") : undefined,
+				resourceIds && inSubquery(t.TraceId, resourceIds),
+			])
+	}
 
-		// Attribute filter EXISTS subqueries (correlated — references outer TraceId)
-		if (opts.attributeFilterKey) {
-			const attrCol = CH.mapGet(
-				CH.dynamicColumn<Record<string, string>>("t_attr.SpanAttributes"),
-				opts.attributeFilterKey,
-			)
-			const matchCond =
-				opts.attributeFilterValueMatchMode === "contains"
-					? CH.positionCaseInsensitive(attrCol, CH.lit(opts.attributeFilterValue ?? "")).gt(0)
-					: attrCol.eq(opts.attributeFilterValue ?? "")
-			conditions.push(
-				exists(
-					from(Datasources.traces, "t_attr")
-						.select(() => ({ _: CH.lit(1) }))
-						.where(($) => [
-							CH.dynamicColumn("t_attr.TraceId").eq(CH.outerRef("TraceId")),
-							// Typed so the compiler sees the subquery's tenant filter.
-							$.OrgId.eq(orgIdParam),
-							CH.dynamicColumn("t_attr.Timestamp").gte(param.dateTimeString("startTime")),
-							CH.dynamicColumn("t_attr.Timestamp").lte(param.dateTimeString("endTime")),
-							matchCond,
-						]),
-				),
-			)
-		}
-		if (opts.resourceFilterKey) {
-			const resCol = CH.mapGet(
-				CH.dynamicColumn<Record<string, string>>("t_res.ResourceAttributes"),
-				opts.resourceFilterKey,
-			)
-			const matchCond =
-				opts.resourceFilterValueMatchMode === "contains"
-					? CH.positionCaseInsensitive(resCol, CH.lit(opts.resourceFilterValue ?? "")).gt(0)
-					: resCol.eq(opts.resourceFilterValue ?? "")
-			conditions.push(
-				exists(
-					from(Datasources.traces, "t_res")
-						.select(() => ({ _: CH.lit(1) }))
-						.where(($) => [
-							CH.dynamicColumn("t_res.TraceId").eq(CH.outerRef("TraceId")),
-							// Typed so the compiler sees the subquery's tenant filter.
-							$.OrgId.eq(orgIdParam),
-							CH.dynamicColumn("t_res.Timestamp").gte(param.dateTimeString("startTime")),
-							CH.dynamicColumn("t_res.Timestamp").lte(param.dateTimeString("endTime")),
-							matchCond,
-						]),
-				),
-			)
-		}
+	const resourceIds = opts.resourceFilterKey
+		? attributeIds("ResourceAttributes", {
+				key: opts.resourceFilterKey,
+				value: opts.resourceFilterValue ?? "",
+				mode: opts.resourceFilterValueMatchMode ?? "equals",
+			})
+		: undefined
 
-		return conditions
+	const ids = opts.attributeFilterKey
+		? attributeIds(
+				"SpanAttributes",
+				{
+					key: opts.attributeFilterKey,
+					value: opts.attributeFilterValue ?? "",
+					mode: opts.attributeFilterValueMatchMode ?? "equals",
+				},
+				resourceIds,
+			)
+		: resourceIds
+	const rawWhere = ($: ColumnAccessor<typeof Datasources.traceListMv.columns>) => [
+		...traceListWindowConditions($, opts),
+		ids && inSubquery($.TraceId, ids),
+	]
+
+	// An attribute lookup can scan the entire span window. Repeating it in seven
+	// UNION branches dominates this query. Expand only the bounded result arrays,
+	// including the single error count even when there were no matching roots.
+	if (ids && !opts.facet) {
+		const arrays = Arr.map(Rec.keys(traceFacetDimensions), filteredFacetValues)
+		const rows = from(Datasources.traceListMv)
+			.select(() => ({
+				facet: CH.untypedExpr(
+					`arrayJoin(arrayConcat(${Arr.join(arrays, ", ")}, [('errorCount', 'error', countIf(HasError = 1))]))`,
+				),
+			}))
+			.where(rawWhere)
+		return unionAll(
+			fromQuery(rows, "trace_facets").select(() => ({
+				name: CH.rawExpr<string>("facet.2", T.string),
+				count: CH.rawExpr<number>("facet.3", T.uint64),
+				facetType: CH.rawExpr<string>("facet.1", T.string),
+			})),
+		).format("JSON")
 	}
 
 	// `colName` is a real column of both tiers, so the accessor already knows how
 	// it decodes — naming it as a `dynamicColumn` threw that away and cost every
 	// facet branch its row schema.
-	const makeFacetQuery = (
-		colName: StringColumn<typeof Datasources.traceListMv.columns> &
-			StringColumn<typeof Datasources.traceFacetsHourly.columns>,
-		facetType: string,
-		dropEmpty: boolean,
-		limit = 50,
-	) => {
+	const makeFacetQuery = (facetType: TracesFacetDimension) => {
+		const colName = traceFacetDimensions[facetType]
+		const dropEmpty = facetType !== "service"
 		const raw = from(Datasources.traceListMv)
 			.select(($) => ({ name: $[colName], count: CH.count() }))
 			.where(($) => [...rawWhere($), CH.whenTrue(dropEmpty, () => $[colName].neq(""))])
@@ -963,7 +1009,7 @@ export function tracesFacetsQuery(opts: TracesFacetsOpts): CHUnionQuery<TracesFa
 			}))
 			.groupBy("name")
 			.orderBy(["count", "desc"])
-			.limit(limit)
+			.limit(traceFacetLimit(facetType))
 	}
 
 	const errorCountQuery = () => {
@@ -984,26 +1030,15 @@ export function tracesFacetsQuery(opts: TracesFacetsOpts): CHUnionQuery<TracesFa
 		}))
 	}
 
-	const facetBranches = {
-		service: () => makeFacetQuery("ServiceName", "service", false),
-		spanName: () => makeFacetQuery("SpanName", "spanName", true, 20),
-		httpMethod: () => makeFacetQuery("HttpMethod", "httpMethod", true, 20),
-		httpStatus: () => makeFacetQuery("HttpStatusCode", "httpStatus", true, 20),
-		deploymentEnv: () => makeFacetQuery("DeploymentEnv", "deploymentEnv", true, 20),
-		serviceNamespace: () => makeFacetQuery("ServiceNamespace", "serviceNamespace", true, 20),
-	} satisfies Record<TracesFacetDimension, () => ReturnType<typeof makeFacetQuery>>
-
-	if (opts.facet) {
-		return unionAll(facetBranches[opts.facet]()).format("JSON")
-	}
+	if (opts.facet) return unionAll(makeFacetQuery(opts.facet)).format("JSON")
 
 	return unionAll(
-		facetBranches.service(),
-		facetBranches.spanName(),
-		facetBranches.httpMethod(),
-		facetBranches.httpStatus(),
-		facetBranches.deploymentEnv(),
-		facetBranches.serviceNamespace(),
+		makeFacetQuery("service"),
+		makeFacetQuery("spanName"),
+		makeFacetQuery("httpMethod"),
+		makeFacetQuery("httpStatus"),
+		makeFacetQuery("deploymentEnv"),
+		makeFacetQuery("serviceNamespace"),
 		errorCountQuery(),
 	).format("JSON")
 }
@@ -1094,14 +1129,6 @@ export function errorsFacetsQuery(opts: ErrorsFacetsOpts): CHUnionQuery<ErrorsFa
 export interface ErrorsSummaryOpts extends ErrorsSharedFilters {
 	rootOnly?: boolean | undefined
 	fingerprintHashes?: readonly string[] | undefined
-}
-
-export interface ErrorsSummaryOutput {
-	readonly totalErrors: number
-	readonly totalSpans: number
-	readonly errorRate: number
-	readonly affectedServicesCount: number
-	readonly affectedTracesCount: number
 }
 
 export function errorsSummaryQuery(opts: ErrorsSummaryOpts) {
@@ -1217,19 +1244,6 @@ export interface ErrorIssuesOpts {
 	limit?: number
 }
 
-export interface ErrorIssuesOutput {
-	readonly fingerprintHash: string
-	readonly serviceName: string
-	readonly exceptionType: string
-	readonly exceptionMessage: string
-	readonly errorLabel: string
-	readonly topFrame: string
-	readonly count: number
-	readonly affectedServicesCount: number
-	readonly firstSeen: DateTime.Utc
-	readonly lastSeen: DateTime.Utc
-}
-
 export function errorIssuesQuery(opts: ErrorIssuesOpts) {
 	// Broad issue scans use the time-ordered sibling so ClickHouse prunes by
 	// (OrgId, Timestamp). When the caller narrows to known fingerprints, switch
@@ -1322,6 +1336,33 @@ export function errorFingerprintLineageQuery(opts: { readonly fingerprintHashes:
 }
 
 /**
+ * Distinct deployment environments (and their observed service versions) for
+ * fingerprints in a half-open tick window. Queried only for fingerprints that
+ * may open a notified incident, so quiet ticks pay nothing and
+ * `error_fingerprints_minutely` needs no schema change.
+ *
+ * `error_events` sorts by `(OrgId, FingerprintHash, Timestamp)`, so the hash
+ * list seeks directly.
+ */
+export function errorTickEnvironmentsQuery(opts: { readonly fingerprintHashes: readonly string[] }) {
+	return from(Datasources.errorEvents)
+		.select(($) => ({
+			fingerprintHash: CH.toString_($.FingerprintHash),
+			deploymentEnv: $.DeploymentEnv,
+			serviceVersions: CH.groupUniqArray($.ServiceVersion),
+			count: CH.count(),
+		}))
+		.where(($) => [
+			$.OrgId.eq(orgIdParam),
+			$.Timestamp.gte(utcSecondsParam("startTime")),
+			$.Timestamp.lt(utcSecondsParam("endTime")),
+			fingerprintHashIn($.FingerprintHash, opts.fingerprintHashes),
+		])
+		.groupBy("fingerprintHash", "deploymentEnv")
+		.format("JSON")
+}
+
+/**
  * The first minute in a half-open window that holds any error for the org, or
  * no row. Lets the tick move a cursor that fell behind while the org was not
  * being scanned straight to where there is something to process.
@@ -1375,11 +1416,6 @@ export interface ErrorFingerprintsOpts {
 	limit?: number
 }
 
-export interface ErrorFingerprintsOutput {
-	readonly fingerprintHash: string
-	readonly lastSeen: DateTime.Utc
-}
-
 /**
  * The distinct error fingerprints seen for a service/environment scope in a
  * window. Backs the issue list's deployment-environment filter: the Postgres
@@ -1417,11 +1453,6 @@ export interface IssueFingerprintsOpts {
 	readonly fingerprintHashes: readonly string[]
 }
 
-export interface ErrorIssueTimeseriesOutput {
-	readonly bucket: DateTime.Utc
-	readonly count: number
-}
-
 export function errorIssueTimeseriesQuery(opts: IssueFingerprintsOpts) {
 	return from(Datasources.errorEvents)
 		.select(($) => ({
@@ -1439,25 +1470,14 @@ export function errorIssueTimeseriesQuery(opts: IssueFingerprintsOpts) {
 		.format("JSON")
 }
 
-/** `TraceId`/`SpanId` brands come off `error_events`' branded columns: the
- *  derived row schema carries them, so no declared schema is needed. */
-export interface ErrorIssueSampleTracesOutput {
-	readonly traceId: TraceId
-	readonly spanId: SpanId
-	readonly serviceName: string
-	readonly timestamp: DateTime.Utc
-	readonly exceptionMessage: string
-	readonly durationMicros: number
-}
-
 /** `withUserId: false` projects an empty user for a cluster without migration 0057's `UserId`. */
 export function errorIssueSampleTracesQuery(
 	opts: IssueFingerprintsOpts & { limit?: number; withUserId?: boolean },
 ) {
 	return from(Datasources.errorEvents)
 		.select(($) => ({
-			traceId: $.TraceId,
-			spanId: $.SpanId,
+			traceId: optionalTraceId($.TraceId),
+			spanId: optionalSpanId($.SpanId),
 			serviceName: $.ServiceName,
 			timestamp: $.Timestamp,
 			exceptionMessage: $.ExceptionMessage,
@@ -1516,12 +1536,6 @@ export function errorIssueLatestStacktraceQuery(opts: IssueFingerprintsOpts) {
 // start at an arbitrary instant (the merge), and a minute-granular rollup would
 // smear occurrences across the boundary in exactly the direction that matters.
 
-export const ErrorIssueVersionsSinceOutputSchema = Schema.Struct({
-	serviceVersion: Schema.String,
-	count: CHNumber,
-})
-export type ErrorIssueVersionsSinceOutput = typeof ErrorIssueVersionsSinceOutputSchema.Type
-
 export function errorIssueVersionsSinceQuery(opts: IssueFingerprintsOpts & { limit?: number }) {
 	return (
 		from(Datasources.errorEvents)
@@ -1576,30 +1590,6 @@ export interface ErrorDetailTracesOpts {
 	limit?: number | undefined
 }
 
-export interface ErrorDetailTracesOutput {
-	readonly traceId: string
-	readonly startTime: DateTime.Utc
-	readonly durationMicros: number
-	readonly spanCount: number
-	readonly services: readonly string[]
-	readonly rootSpanName: string
-	readonly errorMessage: string
-	readonly errorSpanId: string
-	readonly errorSpanName: string
-	readonly errorServiceName: string
-	readonly errorModel: string
-	readonly errorToolName: string
-	readonly errorHttpMethod: string
-	readonly errorHttpRoute: string
-	readonly errorHttpStatus: string
-	readonly errorQueryContext: string
-	readonly errorType: string
-	/** The fingerprint's own occurrence in this trace, as `error_events` recorded it. */
-	readonly errorLabel: string
-	readonly exceptionType: string
-	readonly exceptionMessage: string
-}
-
 export function errorDetailTracesQuery(opts: ErrorDetailTracesOpts) {
 	const limit = opts.limit ?? 10
 
@@ -1621,6 +1611,8 @@ export function errorDetailTracesQuery(opts: ErrorDetailTracesOpts) {
 			fingerprintHashEq($.FingerprintHash, opts.fingerprintHash),
 			$.Timestamp.gte(utcSecondsParam("startTime")),
 			$.Timestamp.lte(utcSecondsParam("endTime")),
+			// An occurrence with no trace joins nothing below; it must not take one of the N slots.
+			CH.toString_($.TraceId).neq(""),
 			CH.whenTrue(!!opts.rootOnly, () => $.ParentSpanId.eq("")),
 			opts.services !== undefined && opts.services.length > 0
 				? CH.inList($.ServiceName, opts.services)
@@ -1709,6 +1701,8 @@ export function errorFingerprintSummaryQuery(opts: ErrorFingerprintSummaryOpts) 
 			serviceCount: CH.uniq($.ServiceName),
 			services: CH.arraySort(CH.groupUniqArrayIf(5)($.ServiceName, $.ServiceName.neq(""))),
 			noExceptionCount: CH.countIf($.ExceptionType.eq("")),
+			// Occurrences with no span: the traces read cannot sample them, so the caller reads them apart.
+			spanlessCount: CH.countIf(CH.toString_($.SpanId).eq("")),
 		}))
 		.where(($) => [
 			$.OrgId.eq(orgIdParam),
@@ -1719,6 +1713,37 @@ export function errorFingerprintSummaryQuery(opts: ErrorFingerprintSummaryOpts) 
 				? CH.inList($.ServiceName, opts.services)
 				: undefined,
 		])
+		.format("JSON")
+}
+
+/**
+ * The newest occurrences of one fingerprint that have no span, from `error_events`
+ * alone: `errorDetailTracesQuery` joins `traces` on the occurrence's span and cannot
+ * return them. Sorted `(OrgId, FingerprintHash, Timestamp)`, so the fingerprint seeks.
+ */
+export function errorDetailSpanlessOccurrencesQuery(opts: ErrorFingerprintSummaryOpts & { limit?: number }) {
+	return from(Datasources.errorEvents)
+		.select(($) => ({
+			timestamp: $.Timestamp,
+			// Set when the record carried trace context, without naming a span in it.
+			traceId: optionalTraceId($.TraceId),
+			serviceName: $.ServiceName,
+			errorLabel: $.ErrorLabel,
+			exceptionType: $.ExceptionType,
+			exceptionMessage: $.ExceptionMessage,
+		}))
+		.where(($) => [
+			$.OrgId.eq(orgIdParam),
+			fingerprintHashEq($.FingerprintHash, opts.fingerprintHash),
+			$.Timestamp.gte(utcSecondsParam("startTime")),
+			$.Timestamp.lte(utcSecondsParam("endTime")),
+			CH.toString_($.SpanId).eq(""),
+			opts.services !== undefined && opts.services.length > 0
+				? CH.inList($.ServiceName, opts.services)
+				: undefined,
+		])
+		.orderBy(["timestamp", "desc"])
+		.limit(opts.limit ?? 5)
 		.format("JSON")
 }
 
@@ -1761,8 +1786,9 @@ export function errorFingerprintOccurrencesQuery(opts: { fingerprintHashes: read
 	return from(Datasources.errorEvents)
 		.select(($) => ({
 			fingerprintHash: CH.toString_($.FingerprintHash),
-			traceId: CH.argMax($.TraceId, $.Timestamp),
-			spanId: CH.argMax($.SpanId, $.Timestamp),
+			// `None` when the newest occurrence has no span: there is nothing to label it from.
+			traceId: optionalTraceId(CH.argMax($.TraceId, $.Timestamp)),
+			spanId: optionalSpanId(CH.argMax($.SpanId, $.Timestamp)),
 		}))
 		.where(($) => [
 			$.OrgId.eq(orgIdParam),
@@ -1795,7 +1821,7 @@ export function errorOccurrenceSpansQuery(opts: { traceIds: readonly string[]; s
 			$.Timestamp.gte(param.dateTime("startTime")),
 			$.Timestamp.lte(param.dateTime("endTime")),
 		])
-		.limit(Math.max(opts.spanIds.length, 1))
+		.limit(Num.ReducerMax.combine(opts.spanIds.length, 1))
 		.format("JSON")
 }
 
@@ -1841,8 +1867,8 @@ export function errorGroupingSamplesQuery(opts: { readonly fingerprintHashes: re
 				// Matches source maps uploaded by service and version, for a stack's frames.
 				serviceVersion: CH.argMax($.ServiceVersion, latest),
 				timestamp: CH.max_($.Timestamp),
-				traceId: CH.argMax($.TraceId, latest),
-				spanId: CH.argMax($.SpanId, latest),
+				traceId: optionalTraceId(CH.argMax($.TraceId, latest)),
+				spanId: optionalSpanId(CH.argMax($.SpanId, latest)),
 				exceptionType: CH.argMax($.ExceptionType, latest),
 				// The view's message precedence: the span's status message, else the event's.
 				statusMessage: CH.argMax(

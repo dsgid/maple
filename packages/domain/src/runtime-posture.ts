@@ -1,4 +1,4 @@
-import { Array as Arr, Option, String as Str } from "effect"
+import { Number as Num, Array as Arr, Option, String as Str } from "effect"
 // Runtime posture for the Security Center's Runtimes tab: which language runtime a service reports
 // (`process.runtime.*`, `telemetry.sdk.language`) and how its version stands against the release
 // cycles endoflife.date publishes. Pure, so the web bundle and the API share it.
@@ -70,6 +70,20 @@ export function runtimeProductOf(runtimeName: string, sdkLanguage: string): Runt
 }
 
 /**
+ * The product of one process: `runtimeProductOf`, except that a Node.js SDK on a Bun or Deno
+ * executable (`process.executable.name`) is that runtime, whatever name the SDK reports.
+ */
+export function runtimeProductOnExecutable(
+	runtimeName: string,
+	sdkLanguage: string,
+	executableName: string,
+): RuntimeProduct | undefined {
+	const product = runtimeProductOf(runtimeName, sdkLanguage)
+	const emulator = NODE_EMULATORS.get(Str.toLowerCase(Str.trim(executableName)))
+	return product === "nodejs" && emulator !== undefined ? emulator : product
+}
+
+/**
  * The dotted numeric version, undefined when there is none: `v22.1.0` and `go1.22.1` drop their
  * prefix, Java's `17.0.9+9` its build, and `1.8.0_392` and `8u392-b08` become `8.0.392`.
  */
@@ -89,10 +103,10 @@ export function compareVersions(a: string, b: string): number {
 	const left = parts(a)
 	const right = parts(b)
 	const differences = Array.from(
-		{ length: Math.max(left.length, right.length) },
-		(_, index) => (left[index] ?? 0) - (right[index] ?? 0),
+		{ length: Num.ReducerMax.combine(left.length, right.length) },
+		(_, index) => Num.subtract(left[index] ?? 0, right[index] ?? 0),
 	)
-	return Math.sign(
+	return Num.sign(
 		Option.getOrElse(
 			Arr.findFirst(differences, (difference) => difference !== 0),
 			() => 0,

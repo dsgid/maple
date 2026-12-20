@@ -1,10 +1,10 @@
 import { CacheBackend, EdgeCacheService, makeMemoryBackend, type EdgeCacheBackend } from "@maple/cache"
-import { Effect, Layer, Ref } from "effect"
+import { Number as Num, Effect, Layer, Ref } from "effect"
 import type { OrgId } from "@maple/domain/http"
 import {
 	ORG_CH_CONFIG_CACHE_BUCKET,
-	OrgClickHouseSettingsService,
-} from "../services/org/OrgClickHouseSettingsService"
+	OrgClickHouseRuntimeConfig,
+} from "../services/org/OrgClickHouseRuntimeConfig"
 import {
 	WarehouseQueryService,
 	type WarehouseQueryServiceApi,
@@ -21,14 +21,16 @@ export const makeOrgConfigProbe = Effect.gen(function* () {
 		...inner,
 		put: (bucket, hash, value, ttlSeconds, nowMs) =>
 			Effect.andThen(
-				bucket === ORG_CH_CONFIG_CACHE_BUCKET ? Ref.update(computes, (n) => n + 1) : Effect.void,
+				bucket === ORG_CH_CONFIG_CACHE_BUCKET
+					? Ref.update(computes, (n) => Num.increment(n))
+					: Effect.void,
 				inner.put(bucket, hash, value, ttlSeconds, nowMs),
 			),
 	}
 	const edgeCacheLive = EdgeCacheService.layer.pipe(Layer.provide(Layer.succeed(CacheBackend, backend)))
-	// The real settings service, reading through the counting cache.
-	const orgChSettingsLive = OrgClickHouseSettingsService.layer.pipe(Layer.provide(edgeCacheLive))
-	return { backend, edgeCacheLive, orgChSettingsLive, coldReads: Ref.get(computes) }
+	// The real runtime-config reader, reading through the counting cache.
+	const orgChRuntimeConfigLive = OrgClickHouseRuntimeConfig.layer.pipe(Layer.provide(edgeCacheLive))
+	return { backend, edgeCacheLive, orgChRuntimeConfigLive, coldReads: Ref.get(computes) }
 })
 
 /**
@@ -37,11 +39,11 @@ export const makeOrgConfigProbe = Effect.gen(function* () {
  */
 export const configResolvingWarehouse = (
 	make: (resolveConfig: (orgId: OrgId) => Effect.Effect<void>) => WarehouseQueryServiceApi,
-): Layer.Layer<WarehouseQueryService, never, OrgClickHouseSettingsService> =>
+): Layer.Layer<WarehouseQueryService, never, OrgClickHouseRuntimeConfig> =>
 	Layer.effect(
 		WarehouseQueryService,
 		Effect.gen(function* () {
-			const settings = yield* OrgClickHouseSettingsService
+			const settings = yield* OrgClickHouseRuntimeConfig
 			return make((orgId) => settings.resolveRuntimeConfig(orgId).pipe(Effect.orDie, Effect.asVoid))
 		}),
 	)

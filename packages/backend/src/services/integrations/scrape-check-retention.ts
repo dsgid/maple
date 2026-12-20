@@ -1,8 +1,8 @@
 import type { ScrapeTargetId } from "@maple/domain"
 import * as PG from "@maple-dev/effect-orm/postgres"
 import { ScrapeTargetChecks, ScrapeTargets } from "@maple/db/tables"
-import { Clock, Effect, Array as Arr } from "effect"
-import { Database } from "@maple/backend/platform/DatabaseLive"
+import { Number as Num, Clock, Effect, Array as Arr } from "effect"
+import { Database, type DatabaseApi } from "@maple/backend/platform/DatabaseLive"
 
 /**
  * Check-history retention for `scrape_target_checks`.
@@ -18,7 +18,7 @@ import { Database } from "@maple/backend/platform/DatabaseLive"
  */
 
 /** Retention: 24h sliding window… */
-const CHECK_RETENTION_MS = 24 * 60 * 60 * 1000
+const CHECK_RETENTION_MS = Num.multiply(Num.multiply(Num.multiply(24, 60), 60), 1000)
 /** …with a per-target row cap as backstop against very short intervals. */
 const CHECK_MAX_ROWS_PER_TARGET = 10_000
 
@@ -46,7 +46,10 @@ export interface RetentionTarget {
 export const canExceedRowCap = (target: RetentionTarget): boolean => {
 	if (target.targetType === "planetscale") return true
 	if (target.scrapeIntervalSeconds <= 0) return true
-	return CHECK_RETENTION_MS / 1000 / target.scrapeIntervalSeconds >= CHECK_MAX_ROWS_PER_TARGET
+	return (
+		Num.divideUnsafe(Num.divideUnsafe(CHECK_RETENTION_MS, 1000), target.scrapeIntervalSeconds) >=
+		CHECK_MAX_ROWS_PER_TARGET
+	)
 }
 
 /**
@@ -56,15 +59,15 @@ export const canExceedRowCap = (target: RetentionTarget): boolean => {
  * invocation's pool is reused across executes (`DatabasePgLive`); only an entry
  * point with no connection scope still dials per execute.
  */
-export const pruneChecksForTargets = Effect.fn("ScrapeCheckRetention.pruneForTargets")(function* (
+const pruneChecksForTargets = Effect.fn("ScrapeCheckRetention.pruneForTargets")(function* (
+	database: DatabaseApi,
 	targets: ReadonlyArray<RetentionTarget>,
 ) {
 	const [firstId, ...restIds] = Arr.map(targets, (target) => target.id)
 	if (firstId === undefined) return
 	const now = yield* Clock.currentTimeMillis
-	const cutoff = now - CHECK_RETENTION_MS
+	const cutoff = Num.subtract(now, CHECK_RETENTION_MS)
 	const capCandidates = Arr.filter(targets, canExceedRowCap)
-	const database = yield* Database
 
 	yield* database.execute((db) =>
 		Effect.gen(function* () {
@@ -89,7 +92,7 @@ export const pruneChecksForTargets = Effect.fn("ScrapeCheckRetention.pruneForTar
 								.where(($) => [$.targetId.eq(target.id)])
 								.orderBy(["checkedAt", "desc"])
 								.limit(1)
-								.offset(CHECK_MAX_ROWS_PER_TARGET - 1),
+								.offset(Num.decrement(CHECK_MAX_ROWS_PER_TARGET)),
 						)
 						if (boundary === undefined) return
 						yield* db.run(
@@ -110,20 +113,20 @@ export const pruneChecksForTargets = Effect.fn("ScrapeCheckRetention.pruneForTar
 })
 
 /** The cron program: apply retention across every scrape target. */
-export const runScrapeCheckRetention = Effect.gen(function* () {
-	const database = yield* Database
-	const rows = yield* database.execute((db) =>
-		db.run(PG.from(ScrapeTargets).select("id", "targetType", "scrapeIntervalSeconds")),
-	)
-	yield* pruneChecksForTargets(rows)
-	yield* Effect.annotateCurrentSpan({
-		"maple.scrape.retention.targets": rows.length,
-		"maple.scrape.retention.outcome": "completed",
-	})
-	yield* Effect.logInfo("[scrape] check retention tick complete").pipe(
-		Effect.annotateLogs({ targets: rows.length }),
-	)
-}).pipe(
+export const pruneScrapeChecks = Effect.fn("ScrapeCheckRetention.tick")(
+	function* (database: DatabaseApi) {
+		const rows = yield* database.execute((db) =>
+			db.run(PG.from(ScrapeTargets).select("id", "targetType", "scrapeIntervalSeconds")),
+		)
+		yield* pruneChecksForTargets(database, rows)
+		yield* Effect.annotateCurrentSpan({
+			"maple.scrape.retention.targets": rows.length,
+			"maple.scrape.retention.outcome": "completed",
+		})
+		yield* Effect.logInfo("[scrape] check retention tick complete").pipe(
+			Effect.annotateLogs({ targets: rows.length }),
+		)
+	},
 	// tapCause lets the cause propagate so `withSpan` marks the tick as Error.
 	Effect.tapCause((cause) =>
 		Effect.annotateCurrentSpan({ "maple.scrape.retention.outcome": "failed" }).pipe(
@@ -134,5 +137,6 @@ export const runScrapeCheckRetention = Effect.gen(function* () {
 			),
 		),
 	),
-	Effect.withSpan("ScrapeCheckRetention.tick"),
 )
+
+export const runScrapeCheckRetention = Effect.flatMap(Database, pruneScrapeChecks)

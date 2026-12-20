@@ -1,4 +1,4 @@
-import { Array as Arr } from "effect"
+import { Number as Num, Array as Arr, Option } from "effect"
 import * as CH from "@maple/query-engine/ch"
 import * as Integrations from "@maple/query-engine-integrations"
 import { defineQuery, windowParams } from "@maple/query-engine/registry"
@@ -35,6 +35,7 @@ import type {
 	RailwayInfraServiceTimeseriesRequest,
 	ServiceCloudflareStatsRequest,
 	SpanDetailRequest,
+	SpanLinkedFromRequest,
 	VercelInfraBreakdownRequest,
 	VercelInfraFunctionTimeseriesRequest,
 	VercelInfraProjectDetailRequest,
@@ -57,6 +58,7 @@ import {
 	toCloudflareFilters,
 	workloadMetricSpec,
 } from "./query-helpers"
+import { SPAN_LINKED_FROM_LIMIT } from "@maple/domain/http"
 import { traceCacheTtlSeconds } from "@maple/backend/services/warehouse/trace-detail-cache"
 import type { OrgId } from "@maple/domain"
 
@@ -233,7 +235,7 @@ const planetscaleInfraTimeseries = defineQuery({
 	compile: (payload: PlanetScaleInfraTimeseriesRequest, orgId: OrgId) => {
 		const base = {
 			...windowParams(payload, orgId),
-			bucketSeconds: Math.max(60, Math.floor(payload.bucketSeconds)),
+			bucketSeconds: Num.ReducerMax.combine(60, Math.floor(payload.bucketSeconds)),
 			database: payload.database,
 		}
 		return payload.branch === undefined
@@ -260,7 +262,7 @@ const railwayInfraServiceTimeseries = defineQuery({
 	compile: (payload: RailwayInfraServiceTimeseriesRequest, orgId: OrgId) =>
 		CH.compile(Integrations.railwayServiceTimeseriesSQL(), {
 			...windowParams(payload, orgId),
-			bucketSeconds: Math.max(60, Math.floor(payload.bucketSeconds)),
+			bucketSeconds: Num.ReducerMax.combine(60, Math.floor(payload.bucketSeconds)),
 			environmentId: payload.environmentId,
 			serviceId: payload.serviceId,
 		}),
@@ -298,7 +300,7 @@ const webAnalyticsFilter = (
 
 const vercelBucketed = (payload: VercelInfraTimeseriesRequest, orgId: OrgId) => ({
 	...vercelWindow(payload, orgId),
-	bucketSeconds: Math.max(60, Math.floor(payload.bucketSeconds)),
+	bucketSeconds: Num.ReducerMax.combine(60, Math.floor(payload.bucketSeconds)),
 })
 
 const vercelInfraProjectRequests = defineQuery({
@@ -578,7 +580,7 @@ const supabaseInfraProjectCpu = defineQuery({
 
 const supabaseProjectSeriesParams = (payload: SupabaseInfraProjectTimeseriesRequest, orgId: OrgId) => ({
 	...windowParams(payload, orgId),
-	bucketSeconds: Math.max(60, Math.floor(payload.bucketSeconds)),
+	bucketSeconds: Num.ReducerMax.combine(60, Math.floor(payload.bucketSeconds)),
 	projectRef: payload.projectRef,
 })
 
@@ -704,7 +706,7 @@ const awsInfraSparklines = defineQuery({
 	cache: 15,
 	compile: (payload: AwsInfraSparklinesRequest, orgId: OrgId) => {
 		// The stream sends one point per minute.
-		const bucketSeconds = Math.max(60, payload.bucketSeconds)
+		const bucketSeconds = Num.ReducerMax.combine(60, payload.bucketSeconds)
 		const buckets = Integrations.awsInfraBucketCount(payload.startTime, payload.endTime, bucketSeconds)
 		return CH.compile(Integrations.awsInfraSparklinesSQL(payload.kind, buckets), {
 			...windowParams(payload, orgId),
@@ -720,7 +722,7 @@ const awsInfraTimeseries = defineQuery({
 	compile: (payload: AwsInfraTimeseriesRequest, orgId: OrgId) =>
 		CH.compile(Integrations.awsInfraTimeseriesSQL(payload.kind, payload.keys), {
 			...windowParams(payload, orgId),
-			bucketSeconds: Math.max(60, payload.bucketSeconds),
+			bucketSeconds: Num.ReducerMax.combine(60, payload.bucketSeconds),
 		}),
 })
 
@@ -751,7 +753,7 @@ const gcpInfraTimeseries = defineQuery({
 			startTime: payload.startTime,
 			endTime: payload.endTime,
 			// The poller stores one point per minute.
-			bucketSeconds: Math.max(60, payload.bucketSeconds),
+			bucketSeconds: Num.ReducerMax.combine(60, payload.bucketSeconds),
 		}),
 })
 
@@ -765,7 +767,7 @@ const gcpInfraSparklines = defineQuery({
 			startTime: payload.startTime,
 			endTime: payload.endTime,
 			// The poller stores one point per minute.
-			bucketSeconds: Math.max(60, payload.bucketSeconds),
+			bucketSeconds: Num.ReducerMax.combine(60, payload.bucketSeconds),
 		}),
 })
 
@@ -1001,6 +1003,15 @@ const hostInfraGaugeTimeseries = defineQuery({
 	},
 })
 
+// The filesystem strip's per-mount sizes, beside its percents ("62% · 120 GB").
+const hostInfraFilesystemTotals = defineQuery({
+	id: "hostInfraFilesystemTotals",
+	profile: "aggregation",
+	cache: 15,
+	compile: (payload: HostInfraTimeseriesRequest, orgId: OrgId) =>
+		CH.compile(CH.hostFilesystemTotalsQuery(payload), windowParams(payload, orgId)),
+})
+
 // Same split as the host defs: sum metrics (network, block IO, memory bytes)
 // read metrics_sum, everything else the gauge family. Both keep the id
 // "containerInfraTimeseries" for span continuity.
@@ -1011,22 +1022,22 @@ const containerInfraSumTimeseries = defineQuery({
 	cache: 15,
 	compile: (payload: ContainerInfraTimeseriesRequest, orgId: OrgId) => {
 		const spec = containerMetricSpec(payload.metric)
-		return CH.compile(
-			CH.containerSumTimeseriesQuery({
-				containerName: payload.containerName,
-				...(payload.hostName === undefined ? undefined : { hostName: payload.hostName }),
-				metricNames: spec.metricNames,
-				...(spec.metricLabels === undefined ? undefined : { metricLabels: spec.metricLabels }),
-				...(spec.groupByAttributeKey === undefined
-					? undefined
-					: { groupByAttributeKey: spec.groupByAttributeKey }),
-				...(spec.average === undefined ? undefined : { average: spec.average }),
-			}),
-			{
-				...windowParams(payload, orgId),
-				bucketSeconds: payload.bucketSeconds ?? 60,
-			},
-		)
+		const baseOpts = {
+			containerName: payload.containerName,
+			...(payload.hostName === undefined ? undefined : { hostName: payload.hostName }),
+			metricNames: spec.metricNames,
+			...(spec.metricLabels === undefined ? undefined : { metricLabels: spec.metricLabels }),
+			...(spec.groupByAttributeKey === undefined
+				? undefined
+				: { groupByAttributeKey: spec.groupByAttributeKey }),
+		}
+		const queryParams = {
+			...windowParams(payload, orgId),
+			bucketSeconds: payload.bucketSeconds ?? 60,
+		}
+		return spec.average
+			? CH.compile(CH.containerSumTimeseriesQuery({ ...baseOpts, average: true }), queryParams)
+			: CH.compile(CH.containerCounterRateTimeseriesQuery(baseOpts), queryParams)
 	},
 })
 
@@ -1130,6 +1141,33 @@ const cloudflareInfraZoneBreakdownTimeseries = defineQuery({
 		),
 })
 
+/** One log by its key. `fidelity` reads the columns migration 0085 added to `logs`. */
+const compileGetLog = (payload: GetLogRequest, orgId: OrgId, fidelity: boolean) => {
+	const { startTime, endTime } = partitionWindowAround(payload.timestamp)
+	const key = {
+		serviceName: payload.serviceName,
+		...(payload.traceId === undefined ? undefined : { traceId: payload.traceId }),
+		...(payload.spanId === undefined ? undefined : { spanId: payload.spanId }),
+	}
+	return CH.compile(CH.getLogByKeyQuery({ ...key, fidelity }), {
+		orgId,
+		startTime,
+		endTime,
+		timestamp: payload.timestamp,
+	})
+}
+
+/** One span's detail. `fidelity` reads the columns migration 0085 added to `traces`. */
+const compileSpanDetail = (payload: SpanDetailRequest, orgId: OrgId, fidelity: boolean) => {
+	// Without both bounds there is no window to narrow to, and passing a
+	// half-open range would widen the scan rather than prune it.
+	const narrowByTime = payload.startTime != null && payload.endTime != null
+	return CH.compile(
+		CH.spanDetailQuery({ traceId: payload.traceId, spanId: payload.spanId, narrowByTime, fidelity }),
+		narrowByTime ? { orgId, startTime: payload.startTime, endTime: payload.endTime } : { orgId },
+	)
+}
+
 export const Queries = {
 	...Core,
 
@@ -1140,22 +1178,19 @@ export const Queries = {
 	 */
 	getLog: defineQuery({
 		id: "getLog",
+		// 3: the row carries the observed time, the event name and the dropped attribute count.
+		revision: 3,
 		profile: "list",
 		cache: 15,
-		compile: (payload: GetLogRequest, orgId: OrgId) => {
-			const { startTime, endTime } = partitionWindowAround(payload.timestamp)
-			const key = {
-				serviceName: payload.serviceName,
-				...(payload.traceId === undefined ? undefined : { traceId: payload.traceId }),
-				...(payload.spanId === undefined ? undefined : { spanId: payload.spanId }),
-			}
-			return CH.compile(CH.getLogByKeyQuery(key), {
-				orgId,
-				startTime,
-				endTime,
-				timestamp: payload.timestamp,
-			})
-		},
+		compile: (payload: GetLogRequest, orgId: OrgId) => compileGetLog(payload, orgId, true),
+	}),
+
+	/** `getLog` for a warehouse below migration 0085: the name from the attribute, the rest unknown. */
+	getLogWithoutFidelity: defineQuery({
+		id: "getLogWithoutFidelity",
+		profile: "list",
+		cache: 15,
+		compile: (payload: GetLogRequest, orgId: OrgId) => compileGetLog(payload, orgId, false),
 	}),
 
 	/**
@@ -1165,50 +1200,37 @@ export const Queries = {
 	 */
 	spanDetail: defineQuery({
 		id: "spanDetail",
+		// 3: the row gained the span's flags and dropped counts.
+		revision: 3,
 		profile: "discovery",
 		cache: (payload: SpanDetailRequest, nowMs: number) => traceCacheTtlSeconds(payload.endTime, nowMs),
-		compile: (payload: SpanDetailRequest, orgId: OrgId) => {
-			// Without both bounds there is no window to narrow to, and passing a
-			// half-open range would widen the scan rather than prune it.
-			const narrowByTime = payload.startTime != null && payload.endTime != null
-			return CH.compile(
-				CH.spanDetailQuery({
-					traceId: payload.traceId,
-					spanId: payload.spanId,
-					narrowByTime,
-				}),
-				narrowByTime ? { orgId, startTime: payload.startTime, endTime: payload.endTime } : { orgId },
-			)
-		},
+		compile: (payload: SpanDetailRequest, orgId: OrgId) => compileSpanDetail(payload, orgId, true),
+	}),
+
+	/** `spanDetail` for a warehouse below migration 0085: flags and dropped counts read unknown. */
+	spanDetailWithoutFidelity: defineQuery({
+		id: "spanDetailWithoutFidelity",
+		profile: "discovery",
+		cache: (payload: SpanDetailRequest, nowMs: number) => traceCacheTtlSeconds(payload.endTime, nowMs),
+		compile: (payload: SpanDetailRequest, orgId: OrgId) => compileSpanDetail(payload, orgId, false),
 	}),
 
 	/**
-	 * Events of a span `spanDetail` already resolved. Keyed by the span's exact
-	 * start second, so the row it reads is written and immutable.
+	 * The spans whose links name one span, newest first, one past the limit so the answer can say
+	 * more exist. A link can land long after the span it names ended, so the cache stays short.
 	 */
-	spanEvents: defineQuery({
-		id: "spanEvents",
+	spanLinkedFrom: defineQuery({
+		id: "spanLinkedFrom",
 		profile: "discovery",
-		cache: 600,
-		compile: (
-			payload: {
-				readonly traceId: string
-				readonly spanId: string
-				readonly serviceName: string
-				readonly spanName: string
-				readonly startTime: string
-				readonly endTime: string
-			},
-			orgId: OrgId,
-		) =>
+		cache: 30,
+		compile: (payload: SpanLinkedFromRequest, orgId: OrgId) =>
 			CH.compile(
-				CH.spanEventsQuery({
+				CH.spanLinkedFromQuery({
 					traceId: payload.traceId,
 					spanId: payload.spanId,
-					serviceName: payload.serviceName,
-					spanName: payload.spanName,
+					limit: Num.increment(SPAN_LINKED_FROM_LIMIT),
 				}),
-				windowParams(payload, orgId),
+				{ orgId, startTime: payload.startTime, endTime: payload.endTime },
 			),
 	}),
 
@@ -1248,6 +1270,10 @@ export const Queries = {
 			CH.compile(
 				CH.nodeGaugeTimeseriesQuery({
 					nodeName: payload.nodeName,
+					...Option.match(Option.fromUndefinedOr(payload.clusterName), {
+						onNone: () => undefined,
+						onSome: (clusterName) => ({ clusterName }),
+					}),
 					...nodeMetricSpec(payload.metric),
 				}),
 				{
@@ -1363,6 +1389,7 @@ export const Queries = {
 	cloudflareInfraZoneFacets,
 	hostInfraNetworkTimeseries,
 	hostInfraGaugeTimeseries,
+	hostInfraFilesystemTotals,
 	containerInfraSumTimeseries,
 	containerInfraGaugeTimeseries,
 	cloudflareInfraZoneBreakdownTotals,

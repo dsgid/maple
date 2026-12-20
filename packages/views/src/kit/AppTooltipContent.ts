@@ -1,14 +1,12 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /** What the app tooltip (`./AppTooltip`) draws for a trigger, as `../ui/tooltip-host` draws it. */
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { TONE_FILL, TONE_SOFT, TONE_TEXT, type Tone } from "@maple/ui/lib/tone"
 import { getBrowserTimeZone } from "@maple/ui/lib/timezone"
 import { cn } from "@maple/ui/lib/utils"
 import { Array as Arr } from "effect"
-import { timestampDistance, timestampZoneRows } from "../ui/timestamp.helpers"
-import { isIconName, isTone, type Shown } from "../ui/tooltip-host.helpers"
+import { timestampDistance, timestampZoneRows } from "./timestamp.helpers"
+import { isIconName, isTone, type Shown } from "./tooltip-host.helpers"
 import { Icon } from "./Icon"
 import { PersonCard } from "./PersonAvatar"
 import { Typography } from "./Typography"

@@ -1,15 +1,13 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
+import { Component } from "effect/ui"
 import { toLoadFailure } from "@maple/views/data/load-failure"
-import { Array as Arr } from "effect"
-import { defineNativePage } from "../../native/island"
-import { replaysListPageSpec } from "../../native/pages/replays"
-import { LIST_NOW } from "../../native/pages/replays/fixture-data"
-import { type ReplaysListFixture, replaysListIslandLayers } from "../../native/pages/replays/fixtures"
-import type { Search } from "../../native/pages/replays/list-search"
-import { ReplaysListPageNoDeps } from "../../native/pages/replays/ReplaysListPage"
-import type { ReplaysPage } from "../../native/queries/replays-list"
+import { Number as Num, Array as Arr } from "effect"
+import { defineNativePage } from "../../island"
+import { replaysListPageSpec } from "../../pages/replays"
+import { LIST_NOW } from "../../pages/replays/fixture-data"
+import { type ReplaysListFixture, replaysListIslandLayers } from "../../pages/replays/fixtures"
+import type { Search } from "../../pages/replays/list-search"
+import { ReplaysListPageNoDeps } from "../../pages/replays/ReplaysListPage"
+import type { ReplaysPage } from "../../queries/replays-list"
 import { AppRoute } from "../../route"
 import type { LabData } from "../lab-state"
 import { nativeShellLab } from "../native-shell-lab"
@@ -53,7 +51,7 @@ const failure = (data: LabData) =>
 /** The day's sessions in two pages: the first ends on a cursor whose page answers or fails. */
 const fixtureOf = (item: Item, data: LabData): ReplaysListFixture => {
 	const sessions = labSessions(LIST_NOW)
-	const half = Math.ceil(sessions.length / 2)
+	const half = Math.ceil(Num.divideUnsafe(sessions.length, 2))
 	const paged = item === "has-more" || item === "next-failed"
 	const first: ReplaysPage = {
 		rows: paged ? Arr.take(sessions, half) : sessions,

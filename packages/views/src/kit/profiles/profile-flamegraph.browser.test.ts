@@ -1,5 +1,4 @@
-// @effect-diagnostics experimentalApiUsage:off
-import { BrowserHost, Html } from "@effect/ui/html"
+import { BrowserHost, Html } from "effect/ui/html"
 import { Effect, Fiber, Layer, Schema } from "effect"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { ProfileFlamegraph } from "./ProfileFlamegraph"

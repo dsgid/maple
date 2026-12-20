@@ -4,7 +4,7 @@ import { Config, Context, Effect, Layer, Option, Redacted } from "effect"
 import { requiredTrimmed, trimmedOption } from "./config-helpers.ts"
 
 /**
- * Everything a deploy hands a secret to: the Workers, the three ECS services, the site build, the
+ * Everything a deploy hands a secret to: the Workers, the ECS services, the site build, the
  * account's Workers Observability destinations and the dev stages' managed Hyperdrive config.
  */
 export type SecretConsumer =
@@ -12,6 +12,8 @@ export type SecretConsumer =
 	| "audit-archive"
 	| "ai"
 	| "alerting"
+	| "pollers"
+	| "security-audit"
 	| "org-eraser"
 	| "chat-bot"
 	| "electric-sync"
@@ -21,6 +23,7 @@ export type SecretConsumer =
 	| "landing"
 	| "ingest"
 	| "scraper"
+	| "smart-alerts"
 	| "electric"
 	| "workers-observability"
 	| "managed-db"

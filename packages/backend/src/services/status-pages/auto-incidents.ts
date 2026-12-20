@@ -22,7 +22,7 @@ import {
 } from "@maple/primitives"
 import * as Orm from "@maple-dev/effect-orm/database"
 import { msToSqlTimestamp } from "@maple/backend/platform/time"
-import { Effect, Schema, Array as Arr } from "effect"
+import { Number as Num, Effect, Schema, Array as Arr } from "effect"
 import { bumpPage } from "./outbox"
 
 // Status page incidents opened and resolved by an uptime monitor's alert incident, on every
@@ -154,6 +154,128 @@ export const openForAlertIncident = (db: MapleDb, input: OpenForAlertIncidentInp
 		return toOpen.length
 	})
 
+export interface OpenForFlowComponentInput {
+	readonly orgId: OrgId
+	readonly alertIncidentId: AlertIncidentId
+	readonly pageId: StatusPageId
+	readonly componentId: StatusPageComponentId
+	readonly status: "degraded" | "down"
+	readonly at: number
+}
+
+/**
+ * An alert flow's status page node: one incident on the named component, published when the page
+ * publishes automatic incidents and a draft otherwise. Idempotent per alert incident and page.
+ */
+/** What a status_page node did: opened the incident, joined it, found it there already, or found no component. */
+export type FlowComponentOutcome = "created" | "attached" | "unchanged" | "missing"
+
+export const openForFlowComponent = (db: MapleDb, input: OpenForFlowComponentInput) =>
+	Effect.gen(function* () {
+		const rows = yield* db.run(
+			PG.from(StatusPageComponents, "c")
+				.innerJoin(StatusPages, "p", (c, p) => c.pageId.eq(p.id).and(c.orgId.eq(p.orgId)))
+				.select(($) => ({ name: $.name, autoIncidents: $.p.autoIncidents }))
+				.where(($) => [
+					$.orgId.eq(input.orgId),
+					$.id.eq(input.componentId),
+					$.pageId.eq(input.pageId),
+				])
+				.limit(1),
+		)
+		const component = rows[0]
+		if (component === undefined) return "missing" as const
+		yield* db.execute(
+			Orm.sql`select pg_advisory_xact_lock(hashtext(${input.alertIncidentId}), hashtext('status_page_auto_incident'))`,
+		)
+		const existing = yield* db.run(
+			PG.from(StatusPageIncidents)
+				.select("id")
+				.where(($) => [
+					$.orgId.eq(input.orgId),
+					$.alertIncidentId.eq(input.alertIncidentId),
+					$.pageId.eq(input.pageId),
+				]),
+		)
+		const open = existing[0]
+		if (open !== undefined) return yield* attachFlowComponent(db, input, open.id, component.name)
+		const id = StatusPageIncidentId.make(randomUUID())
+		const down = input.status === "down"
+		yield* db.run(
+			PG.insertInto(StatusPageIncidents).values({
+				id,
+				orgId: input.orgId,
+				pageId: input.pageId,
+				kind: "incident",
+				title: down ? `${component.name} is down` : `${component.name} is degraded`,
+				impact: down ? "major" : "minor",
+				status: "investigating",
+				published: component.autoIncidents === "publish",
+				alertIncidentId: input.alertIncidentId,
+				scheduledStart: null,
+				scheduledEnd: null,
+				startedAt: input.at,
+				resolvedAt: null,
+				createdBy: null,
+				createdAt: input.at,
+				updatedAt: input.at,
+			}),
+		)
+		yield* db.run(
+			PG.insertInto(StatusPageIncidentComponents)
+				.values({ incidentId: id, componentId: input.componentId, orgId: input.orgId })
+				.onConflictDoNothing(),
+		)
+		yield* db.run(
+			PG.insertInto(StatusPageIncidentUpdates).values({
+				id: StatusPageIncidentUpdateId.make(randomUUID()),
+				orgId: input.orgId,
+				incidentId: id,
+				status: "investigating",
+				body: `We are investigating ${down ? "an outage" : "degraded performance"} of ${component.name}.`,
+				source: "auto",
+				createdBy: null,
+				overlayEntryId: null,
+				createdAt: input.at,
+			}),
+		)
+		yield* bumpPage(db, input.orgId, input.pageId)
+		return "created" as const
+	})
+
+/** A later status_page node on a page this alert already opened an incident on: its component joins it. */
+const attachFlowComponent = (
+	db: MapleDb,
+	input: OpenForFlowComponentInput,
+	incidentId: StatusPageIncidentId,
+	componentName: string,
+) =>
+	Effect.gen(function* () {
+		const added = yield* db.run(
+			PG.insertInto(StatusPageIncidentComponents)
+				.values({ incidentId, componentId: input.componentId, orgId: input.orgId })
+				.onConflictDoNothing()
+				.returning(($) => ({ componentId: $.componentId })),
+		)
+		if (added.length === 0) return "unchanged" as const
+		const down = input.status === "down"
+		yield* db.run(
+			PG.insertInto(StatusPageIncidentUpdates).values({
+				id: StatusPageIncidentUpdateId.make(randomUUID()),
+				orgId: input.orgId,
+				incidentId,
+				status: "investigating",
+				body: `${componentName} is also affected: ${down ? "an outage" : "degraded performance"}.`,
+				source: "auto",
+				createdBy: null,
+				overlayEntryId: null,
+				createdAt: input.at,
+			}),
+		)
+		yield* bumpPage(db, input.orgId, input.pageId)
+		return "attached" as const
+	})
+
 /** Posts the auto resolve update on each just-resolved incident and republishes its page. */
 const announceResolved = (
 	db: MapleDb,
@@ -207,7 +329,7 @@ const MissingAutoIncidentRow = Schema.Struct({
 })
 
 /** How long after an alert opens the repair still opens its missing page incidents. */
-export const AUTO_INCIDENT_OPEN_RETRY_MS = 15 * 60_000
+export const AUTO_INCIDENT_OPEN_RETRY_MS = Num.multiply(15, 60_000)
 
 /**
  * Opens page incidents the open hook missed (it runs after the alert commit, bounded, and may
@@ -231,8 +353,9 @@ export const repairMissingAutoIncidents = (db: MapleDb, at: number) =>
 				JOIN alert_incidents a ON a.org_id = m.org_id AND a.rule_id = m.alert_rule_id
 				LEFT JOIN status_page_incidents i ON i.alert_incident_id = a.id AND i.page_id = p.id
 				WHERE a.status <> 'resolved'
+					AND a.flow_id IS NULL
 					AND a.severity = 'critical'
-					AND a.first_triggered_at >= ${msToSqlTimestamp(at - AUTO_INCIDENT_OPEN_RETRY_MS)}::timestamptz
+					AND a.first_triggered_at >= ${msToSqlTimestamp(Num.subtract(at, AUTO_INCIDENT_OPEN_RETRY_MS))}::timestamptz
 					AND i.id IS NULL
 				ORDER BY first_triggered_ms
 				LIMIT ${AUTO_INCIDENT_REPAIR_BATCH}`,
@@ -248,7 +371,7 @@ export const repairMissingAutoIncidents = (db: MapleDb, at: number) =>
 				}),
 			),
 		)
-		return Arr.reduce(counts, 0, (sum, n) => sum + n)
+		return Arr.reduce(counts, 0, (sum, n) => Num.sum(sum, n))
 	})
 
 /** Auto incidents one repair pass resolves at most. */
@@ -291,5 +414,5 @@ export const repairOrphanedAutoIncidents = (db: MapleDb, at: number) =>
 				}),
 			),
 		)
-		return Arr.reduce(counts, 0, (sum, n) => sum + n)
+		return Arr.reduce(counts, 0, (sum, n) => Num.sum(sum, n))
 	})

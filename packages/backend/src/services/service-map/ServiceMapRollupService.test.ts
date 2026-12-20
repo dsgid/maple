@@ -3,12 +3,12 @@ import * as PG from "@maple-dev/effect-orm/postgres"
 import { OrgClickHouseSettings, OrgIngestKeys } from "@maple/db/tables"
 import { OrgId } from "@maple/domain/http"
 import { compiledQueryOf } from "@maple/query-engine/execution"
-import { ConfigProvider, Effect, Layer, Schema, Array as Arr, String as Str } from "effect"
+import { Context, Random, ConfigProvider, Effect, Layer, Schema, Array as Arr, String as Str } from "effect"
 import { Database } from "@maple/backend/platform/DatabaseLive"
 import { cleanupTestDbs, createTestDb, type TestDb } from "@maple/backend/testing/test-pglite"
 import { EdgeCacheService, makeEdgeCacheService, makeMemoryBackend } from "@maple/cache"
 import { Env } from "@maple/backend/platform/Env"
-import { OrgClickHouseSettingsService } from "@maple/backend/services/org/OrgClickHouseSettingsService"
+import { OrgClickHouseRuntimeConfig } from "@maple/backend/services/org/OrgClickHouseRuntimeConfig"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
 import { configResolvingWarehouse, makeOrgConfigProbe } from "@maple/backend/testing/org-config-probe"
 import {
@@ -17,6 +17,8 @@ import {
 	makeWarehouseServiceStub,
 } from "@maple/backend/testing/warehouse-test-support"
 import { ServiceMapRollupService } from "./ServiceMapRollupService"
+
+const liveRandom = Context.get(Context.empty(), Random.Random)
 
 const asOrgId = Schema.decodeUnknownSync(OrgId)
 const rowOrgId = (row: unknown) =>
@@ -130,7 +132,7 @@ describe("ServiceMapRollupService", () => {
 						Layer.provide(
 							Layer.mergeAll(
 								Layer.succeed(WarehouseQueryService, warehouse),
-								OrgClickHouseSettingsService.layer,
+								OrgClickHouseRuntimeConfig.layer,
 							),
 						),
 						Layer.provide(
@@ -153,7 +155,7 @@ describe("ServiceMapRollupService", () => {
 	)
 
 	// Fresh org ids per run: the runtime-config memo is module-scoped.
-	const runId = Str.slice(2, 10)(Math.random().toString(36))
+	const runId = Str.slice(2, 10)(liveRandom.nextDoubleUnsafe().toString(36))
 	it.effect("resolves every target org's warehouse config in one batched read", () =>
 		Effect.gen(function* () {
 			const testDb = createTestDb(createdDbs)
@@ -182,7 +184,7 @@ describe("ServiceMapRollupService", () => {
 				Effect.provide(
 					Layer.effect(ServiceMapRollupService, ServiceMapRollupService.make).pipe(
 						Layer.provide(warehouse),
-						Layer.provideMerge(probe.orgChSettingsLive),
+						Layer.provideMerge(probe.orgChRuntimeConfigLive),
 						Layer.provide(Layer.mergeAll(testDb.layer, envLive, probe.edgeCacheLive)),
 					),
 				),

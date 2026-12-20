@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { getServiceColor } from "@maple/ui/lib/colors"
 import { EMPTY_VALUE } from "@maple/ui/lib/empty-value"
 import { ERROR_RATE_TEXT, errorRateLevel } from "@maple/ui/lib/error-rate"
@@ -13,7 +11,7 @@ import {
 	type LatencyScale,
 } from "@maple/ui/lib/latency-tone"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, String as Str } from "effect"
+import { Number as Num, Array as Arr, String as Str } from "effect"
 import { RollingNumber } from "./RollingNumber"
 import {
 	LATENCY_UNIT,
@@ -21,13 +19,13 @@ import {
 	SERVICE_DOT_SIZE,
 	type ServiceDotSize,
 	UNIT_AFTER_DIGIT,
-} from "../ui/values.helpers"
+} from "./values.helpers"
 import { styleText } from "./style-text"
 
 // Small value components (Effect UI): latency, error rate and the service dot, as `../ui/values`,
 // and `RollingNumber` (`../ui/rolling-number`), which the rolling error rate draws.
 
-export { NIL_VALUE, type ServiceDotSize } from "../ui/values.helpers"
+export { NIL_VALUE, type ServiceDotSize } from "./values.helpers"
 
 /** The `—` placeholder for a missing value, in the nil grey. */
 export const EmptyValue = <M>(h: Html.H<M>, className?: string) =>
@@ -45,7 +43,9 @@ export const Measure = <M>(
 				Str.split(UNIT_AFTER_DIGIT)(text),
 				(part, index): ReadonlyArray<View.Content<M> | string> => {
 					if (part === "") return []
-					return index % 2 === 1 ? [h.span.class(unitClassName).children(part)] : [part]
+					return Num.remainder(index, 2) === 1
+						? [h.span.class(unitClassName).children(part)]
+						: [part]
 				},
 			)
 

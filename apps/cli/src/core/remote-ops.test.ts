@@ -79,6 +79,20 @@ const stubV2 = (respond: (url: string) => StubResponse) => {
 
 const RANGE = { startTime: "2026-08-15 12:00:00", endTime: "2026-08-15 13:00:00" }
 
+// A trace search with no filter flag given.
+const NO_TRACE_FILTERS = {
+	range: RANGE,
+	service: Option.none(),
+	spanName: Option.none(),
+	hasError: false,
+	minDurationMs: Option.none(),
+	maxDurationMs: Option.none(),
+	httpMethod: Option.none(),
+	environment: Option.none(),
+	limit: 20,
+	offset: 0,
+}
+
 const v2Client = makeV2Client("https://api.maple.test", "maple_ak_testtoken").pipe(
 	Effect.provide(FetchHttpClient.layer),
 	Effect.provideService(FetchHttpClient.Fetch, fetchStub),
@@ -99,7 +113,11 @@ beforeEach(() => {
 describe("remote-ops request shapes", () => {
 	it("listServices GETs /v2/services with the window and a bearer token", async () => {
 		const requests = stubV2(() => listEnvelope([]))
-		await Effect.runPromise(Effect.flatMap(v2Client, (v2) => Remote.listServices(v2, { range: RANGE })))
+		await Effect.runPromise(
+			Effect.flatMap(v2Client, (v2) =>
+				Remote.listServices(v2, { range: RANGE, environment: Option.none() }),
+			),
+		)
 
 		expect(requests).toHaveLength(1)
 		const request = requests[0]
@@ -118,7 +136,12 @@ describe("remote-ops request shapes", () => {
 		const requests = stubV2(() => listEnvelope([]))
 		await Effect.runPromise(
 			Effect.flatMap(v2Client, (v2) =>
-				Remote.searchTraces(v2, { range: RANGE, service: "api", hasError: true, limit: 5 }),
+				Remote.searchTraces(v2, {
+					...NO_TRACE_FILTERS,
+					service: Option.some("api"),
+					hasError: true,
+					limit: 5,
+				}),
 			),
 		)
 
@@ -141,7 +164,9 @@ describe("remote-ops request shapes", () => {
 		const requests = stubV2(() => listEnvelope([]))
 		const exit = await Effect.runPromise(
 			Effect.flatMap(v2Client, (v2) =>
-				Effect.exit(Remote.searchTraces(v2, { range: RANGE, spanName: "GET /checkout" })),
+				Effect.exit(
+					Remote.searchTraces(v2, { ...NO_TRACE_FILTERS, spanName: Option.some("GET /checkout") }),
+				),
 			),
 		)
 
@@ -155,7 +180,19 @@ describe("remote-ops request shapes", () => {
 		const requests = stubV2(() => listEnvelope([]))
 		const exit = await Effect.runPromise(
 			Effect.flatMap(v2Client, (v2) =>
-				Effect.exit(Remote.searchLogs(v2, { range: RANGE, offset: 40 })),
+				Effect.exit(
+					Remote.searchLogs(v2, {
+						range: RANGE,
+						service: Option.none(),
+						severity: Option.none(),
+						search: Option.none(),
+						traceId: Option.none(),
+						environment: Option.none(),
+						limit: 20,
+						offset: 40,
+						includeAttributes: false,
+					}),
+				),
 			),
 		)
 
@@ -277,7 +314,14 @@ describe("remote-ops request shapes", () => {
 			]),
 		)
 		const rows = await Effect.runPromise(
-			Effect.flatMap(v2Client, (v2) => Remote.listMetrics(v2, { range: RANGE })),
+			Effect.flatMap(v2Client, (v2) =>
+				Remote.listMetrics(v2, {
+					range: RANGE,
+					service: Option.none(),
+					search: Option.none(),
+					limit: 20,
+				}),
+			),
 		)
 
 		// `maple metrics` prints the row's own keys, so a pass-through of the v2
@@ -308,7 +352,17 @@ describe("remote-ops request shapes", () => {
 		let call = 0
 		stubV2(() => point(++call))
 		const rows = await Effect.runPromise(
-			Effect.flatMap(v2Client, (v2) => Remote.tracesTimeseries(v2, { range: RANGE })),
+			Effect.flatMap(v2Client, (v2) =>
+				Remote.tracesTimeseries(v2, {
+					range: RANGE,
+					service: Option.none(),
+					spanName: Option.none(),
+					groupBy: "none",
+					errorsOnly: false,
+					environment: Option.none(),
+					bucketSeconds: Option.none(),
+				}),
+			),
 		)
 
 		expect(rows).toHaveLength(1)
@@ -445,86 +499,74 @@ describe("remote-ops window properties", () => {
 	const SEARCH_CAP_MS = MAX_LIST_RANGE_SECONDS * 1000
 	// 2020-01-01 .. 2030-01-01, as epoch ms.
 	const epochMs = int(1_577_836_800_000, 1_893_456_000_000)
-	const traceDurationMs = Arbitrary.flatMap(
-		pick(["instant", "tiny", "at_cap", "past_cap", "any"]),
-		(span) => {
-			switch (span) {
-				case "instant":
-					return Arbitrary.Constant(0)
-				case "tiny":
-					return int(1, 5)
-				case "at_cap":
-					return int(SEARCH_CAP_MS - 2, SEARCH_CAP_MS + 2)
-				case "past_cap":
-					return int(SEARCH_CAP_MS, 60 * DAY_MS)
-				case "any":
-					return int(0, SEARCH_CAP_MS)
-			}
-		},
-	)
 	const decodeLogSearch = Schema.decodeUnknownOption(V2LogSearchParams)
 	const decodeWindowQuery = Schema.decodeUnknownOption(V2TelemetryWindowQuery)
 
-	it("inspectTrace covers any trace's bounds with log windows the logs search accepts", async () => {
-		const traces = Arbitrary.all({ startMs: epochMs, durationMs: traceDurationMs })
-		const result = await Effect.runPromise(
-			Arbitrary.checkEffect(
-				traces,
-				({ startMs, durationMs }) =>
-					Effect.gen(function* () {
-						const start = DateTime.formatIso(DateTime.makeUnsafe(startMs))
-						const sent = stubV2((url) =>
-							Str.includes("/logs/search")(url)
-								? listEnvelope([])
-								: {
-										id: "671403778c461093dbe435b41b677d18",
-										object: "trace",
-										start_time: start,
-										end_time: DateTime.formatIso(
-											DateTime.makeUnsafe(startMs + durationMs),
-										),
-										duration_ms: durationMs,
-										span_count: 0,
-										service_count: 0,
-										truncated: false,
-										spans: [],
-									},
-						)
-						const before = sent.length
-						const v2 = yield* v2Client
-						yield* Remote.inspectTrace(v2, { traceId: "671403778c461093dbe435b41b677d18" })
-						const searches = Arr.map(
-							Arr.filter(sent.slice(before), (r) => Str.includes("/logs/search")(r.url)),
-							(r) => decodeLogSearch(r.body),
-						)
-						if (!Arr.every(searches, Option.isSome)) return false
-						const windows = Arr.map(searches, (search) => ({
-							startMs: Date.parse(search.value.start_time),
-							endMs: Date.parse(search.value.end_time),
-						})).sort((a, b) => a.startMs - b.startMs)
-						// Every window is one the logs search serves (it reads the raw logs
-						// table, so it carries the list cap). Logs keep nanoseconds, so the
-						// windows share boundaries and reach past the millisecond-truncated end.
-						return (
-							windows.length > 0 &&
-							Arr.every(
-								windows,
-								(w) =>
-									timeWindowViolation(w.startMs, w.endMs, MAX_LIST_RANGE_SECONDS) ===
-									undefined,
-							) &&
-							Arr.getUnsafe(windows, 0).startMs === startMs &&
-							Arr.every(
-								windows,
-								(w, i) => i === 0 || w.startMs === Arr.getUnsafe(windows, i - 1).endMs,
-							) &&
-							Arr.getUnsafe(windows, windows.length - 1).endMs > startMs + durationMs
-						)
-					}),
-				{ runs: 200 },
-			),
-		)
-		expect(Arbitrary.formatCheckFailure(result)).toBeUndefined()
+	it("covers both ends of a trace with adjacent, server-valid log windows", async () => {
+		// A subsecond start catches rounding. Exercise both sides of the split
+		// and a long trace that needs several requests.
+		const startMs = 1_700_000_000_999
+		for (const durationMs of [
+			0,
+			1,
+			5,
+			SEARCH_CAP_MS - 1,
+			SEARCH_CAP_MS,
+			SEARCH_CAP_MS + 1,
+			2 * SEARCH_CAP_MS,
+			60 * DAY_MS,
+		]) {
+			const covered = await Effect.runPromise(
+				Effect.gen(function* () {
+					const start = DateTime.formatIso(DateTime.makeUnsafe(startMs))
+					const sent = stubV2((url) =>
+						Str.includes("/logs/search")(url)
+							? listEnvelope([])
+							: {
+									id: "671403778c461093dbe435b41b677d18",
+									object: "trace",
+									start_time: start,
+									end_time: DateTime.formatIso(DateTime.makeUnsafe(startMs + durationMs)),
+									duration_ms: durationMs,
+									span_count: 0,
+									service_count: 0,
+									truncated: false,
+									spans: [],
+								},
+					)
+					const before = sent.length
+					const v2 = yield* v2Client
+					yield* Remote.inspectTrace(v2, { traceId: "671403778c461093dbe435b41b677d18" })
+					const searches = Arr.map(
+						Arr.filter(sent.slice(before), (r) => Str.includes("/logs/search")(r.url)),
+						(r) => decodeLogSearch(r.body),
+					)
+					if (!Arr.every(searches, Option.isSome)) return false
+					const windows = Arr.map(searches, (search) => ({
+						startMs: Date.parse(search.value.start_time),
+						endMs: Date.parse(search.value.end_time),
+					})).sort((a, b) => a.startMs - b.startMs)
+					// Every window is one the logs search serves (it reads the raw logs
+					// table, so it carries the list cap). Logs keep nanoseconds, so the
+					// windows share boundaries and reach past the millisecond-truncated end.
+					return (
+						windows.length > 0 &&
+						Arr.every(
+							windows,
+							(w) =>
+								timeWindowViolation(w.startMs, w.endMs, MAX_LIST_RANGE_SECONDS) === undefined,
+						) &&
+						Arr.getUnsafe(windows, 0).startMs === startMs &&
+						Arr.every(
+							windows,
+							(w, i) => i === 0 || w.startMs === Arr.getUnsafe(windows, i - 1).endMs,
+						) &&
+						Arr.getUnsafe(windows, windows.length - 1).endMs > startMs + durationMs
+					)
+				}),
+			)
+			expect({ durationMs, covered }).toEqual({ durationMs, covered: true })
+		}
 	})
 
 	it("every range the CLI accepts becomes a non-empty v2 window", async () => {
@@ -537,7 +579,7 @@ describe("remote-ops window properties", () => {
 			),
 			bounds: pick(["both", "start", "end", "none"]),
 		})
-		const iso = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString()
+		const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(Math.floor(ms / 1000) * 1000))
 		const result = await Effect.runPromise(
 			Arbitrary.checkEffect(flags, ({ since, startMs, deltaSeconds, bounds }) =>
 				resolveRangeChecked({

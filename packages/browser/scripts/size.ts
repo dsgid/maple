@@ -53,7 +53,11 @@ const BUDGET = {
 	 * (13.74 → 9.64 kB).
 	 */
 	deferred: 10.5,
-	lazy: 68,
+	/**
+	 * 68.5 since 2026-12: rrweb 2.2.2 → 2.4.0 (recorder stylesheet leak fix,
+	 * idempotent replay mutations) took main's 67.86 kB to 68.08 kB.
+	 */
+	lazy: 68.5,
 	/**
 	 * Our own eager code, with `@opentelemetry/api` and rrweb left external.
 	 *
@@ -97,8 +101,10 @@ const BUDGET = {
 	 * ids on every exception event, on the capture path) adds ~0.2 kB.
 	 * 36 since 2026-11: main measured 35.31 kB; the session event sink lifecycle (rotation
 	 * handoff, per-part upload outcomes) and the offline queue stop add ~0.48 kB.
+	 * 36.25 since 2026-12: main measured 36.00 kB; the shared ingest transport returning
+	 * `Retry-After`, so the Effect SDK backs off for as long as ingest asks, adds ~0.01 kB.
 	 */
-	firstParty: 36,
+	firstParty: 36.25,
 }
 
 /** How close to a ceiling counts as worth warning about. */

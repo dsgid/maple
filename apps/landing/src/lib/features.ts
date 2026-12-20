@@ -11,7 +11,6 @@
  * it keeps it and the other takes a live artifact — `service-catalog` gives up
  * `surface-map` to `microservices-debugging` and gets `LiveServiceMap`;
  * `distributed-tracing` takes `hero-traces` (3600 w) over `flow-02-trace`.
- * `flow-04-agent` stays homepage-only: at 1984 w it renders soft on a plate.
  *
  * The hero shows the product: the live artifact by default, else a `heroShot` or a
  * `heroAside`. Whatever goes there appears nowhere else on the page. Plates and gallery
@@ -24,7 +23,7 @@
  */
 import * as m from "../paraglide/messages.js"
 import { APP_MAIN, type Feature } from "./page-registry"
-import { Array as Arr } from "effect"
+import { Number as Num, Array as Arr } from "effect"
 
 export const features: Feature[] = [
 	{
@@ -539,7 +538,7 @@ export const features: Feature[] = [
 				height: 1320,
 				alt: "An error-rate rule's detail page: the evaluator-produced preview chart crossing the 5% threshold, with the rule reported healthy",
 				// A 1280 px capture, so the same 256 px sidebar is a fifth of it.
-				crop: { x: 0.2, y: 0, zoom: 1.25, aspect: 1024 / 660 },
+				crop: { x: 0.2, y: 0, zoom: 1.25, aspect: Num.divideUnsafe(1024, 660) },
 			},
 			facts: [
 				{ key: "signals", value: "error_rate · p95 · p99 · apdex · throughput" },
@@ -630,7 +629,7 @@ export const features: Feature[] = [
 			},
 		],
 		plan: {
-			meters: [],
+			meters: ["uptime_monitors"],
 			retention: null,
 			limit: m.feat_plan_limit_uptime,
 			docs: "/docs/alerting/uptime-monitoring",
@@ -717,6 +716,82 @@ export const features: Feature[] = [
 	},
 
 	{
+		slug: "agent-sessions",
+		navLabel: m.nav_agent_sessions,
+		navDesc: m.nav_desc_agent_sessions,
+		seoTitle: m.feat_agent_sessions_seo_title,
+		seoDescription: m.feat_agent_sessions_seo_desc,
+		heroTitle: m.feat_agent_sessions_hero_title,
+		heroLede: m.feat_agent_sessions_hero_lede,
+		heroShot: {
+			id: "docs/agent-sessions-03-transcript",
+			route: "/agent-sessions/:id",
+			title: "One conversation, every model and tool call",
+			alt: "An Agent Sessions transcript showing user turns, assistant replies, model calls, tool calls, tokens and a linked trace",
+			crop: { x: 0.18, y: 0.08, zoom: 1.28, aspect: 1.55 },
+		},
+		panel: {
+			route: "/agent-sessions",
+			constant: "session dspy-maple-proof-session",
+			plate: {
+				src: "/screenshots/docs/agent-sessions-01-list.webp",
+				width: 2880,
+				height: 1330,
+				alt: "The Agent Sessions list in Maple with one row per AI conversation, including services, model, duration, LLM calls, tool calls, tokens, cost and errors",
+				crop: { x: 0.16, y: 0.08, zoom: 1.22, aspect: 1.9 },
+			},
+			facts: [
+				{ key: "signal", value: "agent sessions" },
+				{ key: "input", value: "OpenTelemetry GenAI spans" },
+				{ key: "groups.on", value: "gen_ai.conversation.id" },
+				{ key: "calls", value: "model · tool · workflow" },
+				{ key: "frameworks", value: "DSPy · LangChain · Pydantic AI · Vercel AI SDK · more" },
+				{ key: "joins.on", value: "trace_id · span_id" },
+			],
+			title: m.feat_agent_sessions_panel_title,
+			lede: m.feat_agent_sessions_panel_lede,
+		},
+		artifact: null,
+		extraSections: [],
+		gallery: [
+			{
+				id: "docs/agent-sessions-02-overview",
+				route: "/agent-sessions/:id",
+				title: "Tokens, latency and errors by turn",
+				alt: "An Agent Sessions overview with model and tool call counts, token usage, cost, duration and failures for one AI conversation",
+				crop: { x: 0.18, y: 0.06, zoom: 1.2, aspect: 1.75 },
+			},
+			{
+				id: "docs/agent-sessions-04-tools",
+				route: "/agent-sessions/:id/tools",
+				title: "Tool calls and results",
+				alt: "The tools tab for an AI agent session, listing each tool call with status, latency and the trace span behind it",
+				crop: { x: 0.18, y: 0.08, zoom: 1.22, aspect: 1.75 },
+			},
+			{
+				id: "docs/agent-sessions-05-trace",
+				route: "/traces/:id",
+				title: "Open the trace behind the agent",
+				alt: "A trace opened from an AI agent session, showing the underlying OpenTelemetry spans for the conversation",
+				crop: { x: 0.18, y: 0.06, zoom: 1.2, aspect: 1.9 },
+			},
+		],
+		capTitle: m.feat_agent_sessions_cap_title,
+		capabilities: [
+			{ op: "gen_ai.conversation.id", title: m.feat_agent_sessions_cap_1_title, body: m.feat_agent_sessions_cap_1_body },
+			{ op: "gen_ai.input.messages", title: m.feat_agent_sessions_cap_2_title, body: m.feat_agent_sessions_cap_2_body },
+			{ op: "gen_ai.usage.*", title: m.feat_agent_sessions_cap_3_title, body: m.feat_agent_sessions_cap_3_body },
+			{ op: "execute_tool", title: m.feat_agent_sessions_cap_4_title, body: m.feat_agent_sessions_cap_4_body },
+			{ op: "trace_id", title: m.feat_agent_sessions_cap_5_title, body: m.feat_agent_sessions_cap_5_body },
+			{ op: "DSPy · LangChain · OTel", title: m.feat_agent_sessions_cap_6_title, body: m.feat_agent_sessions_cap_6_body },
+		],
+		plan: { meters: ["traces"], retention: m.feat_plan_ret_traces, limit: null, docs: "/docs/agent-sessions/overview" },
+		related: ["distributed-tracing", "ai-mcp-integration", "log-management"],
+		relatedUseCases: ["api-performance"],
+		locales: ["en", "ja", "ko"],
+	},
+
+	{
 		slug: "ai-mcp-integration",
 		illustration: "/art/features/ai-mcp-integration.webp",
 		illustrationAlt: "Engraving of an armillary sphere on a table inside a small Roman temple",
@@ -766,7 +841,7 @@ export const features: Feature[] = [
 		capabilities: [
 			{ op: "diagnose_service()", title: m.feat_mcp_cap_1_title, body: m.feat_mcp_cap_1_body },
 			{ op: "find_slow_traces()", title: m.feat_mcp_cap_2_title, body: m.feat_mcp_cap_2_body },
-			{ op: "read_source_file()", title: m.feat_mcp_cap_3_title, body: m.feat_mcp_cap_3_body },
+			{ op: "inspect_trace()", title: m.feat_mcp_cap_3_title, body: m.feat_mcp_cap_3_body },
 			{ op: "claim_error_issue()", title: m.feat_mcp_cap_4_title, body: m.feat_mcp_cap_4_body },
 			{ op: "org scope", title: m.feat_mcp_cap_5_title, body: m.feat_mcp_cap_5_body },
 		],

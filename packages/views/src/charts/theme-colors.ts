@@ -1,8 +1,6 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import { tokenFallback } from "@maple/ui/lib/colors"
 import { Effect, Queue, Schema, Stream, Array as Arr, Record as Rec, String as Str } from "effect"
-import { UiSchema } from "@effect/ui"
+import { UiSchema } from "effect/ui"
 
 /**
  * Design tokens resolved to literal colours, keyed by custom property name (`--chart-1`).
@@ -24,7 +22,8 @@ export const tokenProperty = (token: string): string | undefined => {
 	return Str.startsWith("--")(name) ? name : undefined
 }
 
-/** A plot colour token against a resolved snapshot. */
+/** A plot colour token against a resolved snapshot. Normalizes Tailwind's `--color-*` alias so
+ * `var(--color-severity-error)` and `var(--severity-error)` hit the same resolved entry. */
 export const resolveColor = (
 	colors: ThemeColors,
 	token: string,
@@ -32,8 +31,16 @@ export const resolveColor = (
 ): string => {
 	const property = tokenProperty(token)
 	if (property === undefined) return token
-	const value = colors[property]
-	return value === undefined || value === "" ? fallback : value
+	const direct = colors[property]
+	if (direct !== undefined && direct !== "") return direct
+	// Identity hues are theme-independent. Keep the assigned colour even when a chart
+	// supplies a generic fallback and has not mounted the identity tokens.
+	if (Str.startsWith("--identity-")(property)) return tokenFallback(property)
+	if (Str.startsWith("--color-")(property)) {
+		const base = colors[`--${Str.slice("--color-".length)(property)}`]
+		if (base !== undefined && base !== "") return base
+	}
+	return fallback
 }
 
 const readTokens = (element: Element, tokens: ReadonlyArray<string>): ThemeColors => {

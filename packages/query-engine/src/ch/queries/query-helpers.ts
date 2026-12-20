@@ -15,7 +15,7 @@ import { deploymentEnvExpr } from "@maple/domain/tinybird/semconv-renames"
 import { buildAttrFilterCondition, httpDisplaySpanName } from "../../traces-shared"
 import type { AttributeIndexMode } from "../../capabilities"
 import * as T from "@maple-dev/effect-orm/clickhouse"
-import { Array as Arr, String as Str } from "effect"
+import { Number as Num, Array as Arr, String as Str } from "effect"
 
 /**
  * A timeseries row's bucket. `wholeRange` keys every row at `startTime`, so the
@@ -65,7 +65,7 @@ export function apdexExprs(
 	errorCondition?: CH.Condition,
 ) {
 	const satisfiedLatency = durationMs.lt(thresholdMs)
-	const toleratingLatency = durationMs.gte(thresholdMs).and(durationMs.lt(thresholdMs * 4))
+	const toleratingLatency = durationMs.gte(thresholdMs).and(durationMs.lt(Num.multiply(thresholdMs, 4)))
 	// Gate the latency buckets on "not an error" so failed requests fall through
 	// to frustrated. `total` still counts every span, so errors pull the score down.
 	const satisfiedCond = errorCondition ? CH.not(errorCondition).and(satisfiedLatency) : satisfiedLatency
@@ -103,6 +103,9 @@ export const ROOT_SPAN_ATTR_KEYS = [
 	"http.url",
 	"url.full",
 	"url.path",
+	"url.template",
+	// What the sender hid: a hidden path labels the span by its host alone.
+	"maple.redacted.keys",
 	"server.address",
 	"net.peer.name",
 	// Mobile screen spans (`ui.screen` / `screen.load`) carry their only useful
@@ -266,7 +269,7 @@ export function severitySpellings(level: string): readonly string[] {
 	if (trimmed === "") return []
 	const upper = Str.toUpperCase(trimmed)
 	const lower = Str.toLowerCase(trimmed)
-	const title = Str.slice(0, 1)(upper) + Str.slice(1)(lower)
+	const title = `${Str.slice(0, 1)(upper)}${Str.slice(1)(lower)}`
 	return [...new Set([upper, title, lower])]
 }
 
@@ -327,7 +330,7 @@ type TracesBaseWhereColumns = Pick<
  */
 export const rawSpanNameCandidates = (name: string): ReadonlyArray<string> => [
 	name,
-	...Arr.flatMap(Arr.range(0, name.length - 1), (i) =>
+	...Arr.flatMap(Arr.range(0, Num.decrement(name.length)), (i) =>
 		name[i] === " " ? [Str.slice(0, i)(name), `http.server ${Str.slice(0, i)(name)}`] : [],
 	),
 ]
@@ -343,6 +346,7 @@ export const rawSpanNameCandidates = (name: string): ReadonlyArray<string> => [
 export function tracesBaseWhereConditions(
 	$: ColumnAccessor<TracesBaseWhereColumns>,
 	opts: TracesBaseWhereOpts,
+	endBound: "inclusive" | "exclusive" = "inclusive",
 ): Array<CH.Condition | undefined> {
 	const mm = opts.matchModes
 	const services = inclusionValues(opts.serviceName, opts.serviceNames)
@@ -350,7 +354,9 @@ export function tracesBaseWhereConditions(
 	const conditions: Array<CH.Condition | undefined> = [
 		$.OrgId.eq(orgIdParam),
 		$.Timestamp.gte(param.dateTime("startTime")),
-		$.Timestamp.lte(param.dateTime("endTime")),
+		endBound === "exclusive"
+			? $.Timestamp.lt(param.dateTime("endTime"))
+			: $.Timestamp.lte(param.dateTime("endTime")),
 		CH.when(services, (v: readonly string[]) =>
 			matchOrIn($.ServiceName, v, mm?.serviceName === "contains"),
 		),
@@ -383,10 +389,10 @@ export function tracesBaseWhereConditions(
 	]
 
 	if (opts.minDurationMs != null) {
-		conditions.push($.Duration.gte(opts.minDurationMs * 1000000))
+		conditions.push($.Duration.gte(Num.multiply(opts.minDurationMs, 1000000)))
 	}
 	if (opts.maxDurationMs != null) {
-		conditions.push($.Duration.lte(opts.maxDurationMs * 1000000))
+		conditions.push($.Duration.lte(Num.multiply(opts.maxDurationMs, 1000000)))
 	}
 
 	if (opts.environments !== undefined && opts.environments.length > 0) {
@@ -494,9 +500,10 @@ export function canUseServiceOverviewMv(opts: TracesBaseWhereOpts, groupBy?: rea
 
 /**
  * Build the WHERE conditions for queries against service_overview_spans.
- * Mirrors the subset of tracesBaseWhereConditions that the MV can serve.
- * `rootOnly` is a no-op here: the MV already pre-filters to entry-point spans,
- * and `canUseServiceOverviewMv` only routes rootOnly queries to it.
+ * Mirrors the subset of tracesBaseWhereConditions that the MV can serve
+ * (including `statusCode` and `errorsOnly`). `rootOnly` is a no-op here: the MV
+ * already pre-filters to entry-point spans, and `canUseServiceOverviewMv` only
+ * routes rootOnly queries to it.
  */
 export function serviceOverviewWhereConditions(
 	$: ColumnAccessor<typeof Datasources.serviceOverviewSpans.columns>,
@@ -511,14 +518,15 @@ export function serviceOverviewWhereConditions(
 		CH.when(services, (v: readonly string[]) =>
 			matchOrIn($.ServiceName, v, mm?.serviceName === "contains"),
 		),
+		CH.when(opts.statusCode, (v: string) => $.StatusCode.eq(v)),
 		errorsOnlyCondition($.StatusCode, opts.errorsOnly),
 	]
 
 	if (opts.minDurationMs != null) {
-		conditions.push($.Duration.gte(opts.minDurationMs * 1000000))
+		conditions.push($.Duration.gte(Num.multiply(opts.minDurationMs, 1000000)))
 	}
 	if (opts.maxDurationMs != null) {
-		conditions.push($.Duration.lte(opts.maxDurationMs * 1000000))
+		conditions.push($.Duration.lte(Num.multiply(opts.maxDurationMs, 1000000)))
 	}
 
 	if (opts.environments !== undefined && opts.environments.length > 0) {
@@ -598,6 +606,7 @@ export function canUseTracesAggregatesMv(
 
 /**
  * Build WHERE conditions for queries against traces_aggregates_hourly.
+ * Mirrors the MV's dimension columns (including `statusCode` and `errorsOnly`).
  *
  * `hourBounds` is the `Hour` window as raw SQL expressions. Callers union this MV
  * with raw partial-hour edges and pass the whole-hour interior
@@ -620,6 +629,7 @@ export function tracesAggregatesWhereConditions(
 			matchOrIn($.ServiceName, v, mm?.serviceName === "contains"),
 		),
 		CH.when(spanNames, (v: readonly string[]) => matchOrIn($.SpanName, v, mm?.spanName === "contains")),
+		CH.when(opts.statusCode, (v: string) => $.StatusCode.eq(v)),
 		CH.whenTrue(!!opts.rootOnly, () => $.IsEntryPoint.eq(1)),
 		errorsOnlyCondition($.StatusCode, opts.errorsOnly),
 	]

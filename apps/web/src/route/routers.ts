@@ -6,7 +6,7 @@ import {
 	ErrorIssueId,
 } from "@maple/domain/http"
 import { SecurityAuditRunId, SecurityAuditTargetId } from "@maple/domain/security-audit"
-import { pipe, Schema, Record as Rec } from "effect"
+import { pipe, Schema, Record as Rec, Option } from "effect"
 import * as Route from "./parser"
 import { query, schemaSegment, slash } from "./parser"
 import { AppRoute } from "./app-route"
@@ -40,7 +40,10 @@ const settingsUrl = mapBiparser(
 		search: { ...rest, tab: segment, legacyTab: tab },
 	}),
 	({ search: { tab, legacyTab, ...rest } }) => ({
-		...(tab !== undefined && { segment: tab }),
+		...Option.match(Option.fromUndefinedOr(tab), {
+			onNone: () => undefined,
+			onSome: (tab) => ({ segment: tab }),
+		}),
 		search: { ...rest, tab: legacyTab },
 	}),
 )
@@ -58,6 +61,11 @@ const routers = {
 		Route.mapTo(AppRoute.Integrations),
 	),
 	Mcp: pipe(path("mcp"), Route.mapTo(AppRoute.Mcp)),
+	Deployments: pipe(
+		path("deployments"),
+		search(Search.DeploymentsSearch),
+		Route.mapTo(AppRoute.Deployments),
+	),
 	McpAuthorize: pipe(
 		path("mcp-authorize"),
 		search(Search.McpAuthorizeSearch),
@@ -158,6 +166,23 @@ const routers = {
 		slash(segment("chainId")),
 		search(Search.AlertsEscalationChainSearch),
 		Route.mapTo(AppRoute.AlertsEscalationChain),
+	),
+	AlertFlows: pipe(path("alerts", "flows"), Route.mapTo(AppRoute.AlertFlows)),
+	AlertFlowNew: pipe(
+		path("alerts", "flows", "new"),
+		search(Search.AlertFlowNewSearch),
+		Route.mapTo(AppRoute.AlertFlowNew),
+	),
+	AlertFlowRun: pipe(
+		path("alerts", "flows", "runs"),
+		slash(segment("runId")),
+		Route.mapTo(AppRoute.AlertFlowRun),
+	),
+	AlertFlow: pipe(path("alerts", "flows"), slash(segment("flowId")), Route.mapTo(AppRoute.AlertFlow)),
+	SmartAlerts: pipe(
+		path("alerts", "smart"),
+		search(Search.SmartAlertsSearch),
+		Route.mapTo(AppRoute.SmartAlerts),
 	),
 	IngestRuleNew: pipe(
 		path("settings", "ingestion", "rules", "new"),
@@ -649,6 +674,11 @@ const routers = {
 // Literal routes come before the param routes that would also match them (`/infra/hosts`).
 export const urlToAppRoute = Route.parseUrlWithFallback(
 	Route.oneOf(
+		routers.AlertFlowNew,
+		routers.AlertFlowRun,
+		routers.AlertFlow,
+		routers.AlertFlows,
+		routers.SmartAlerts,
 		routers.AlertsSection,
 		routers.AlertsCreate,
 		routers.AlertsUptimeNew,

@@ -1,12 +1,10 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr } from "effect"
+import { Number as Num, Array as Arr } from "effect"
 import { Button } from "../Button"
 import { Icon } from "../Icon"
 import { IconButton } from "../IconButton"
-import type { IconName } from "../../ui/icons.generated"
+import type { IconName } from "../icons.generated"
 
 // The filters in effect as removable chips (Effect UI).
 
@@ -29,7 +27,7 @@ const MAX_CHIP_VALUES = 3
 const summarize = <M>(chip: ActiveFilterChip<M>): string => {
 	const labelFor = (value: string) => chip.valueLabel?.(value) ?? value
 	const shown = Arr.join(Arr.map(chip.values.slice(0, MAX_CHIP_VALUES), labelFor), ", ")
-	const rest = chip.values.length - MAX_CHIP_VALUES
+	const rest = Num.subtract(chip.values.length, MAX_CHIP_VALUES)
 	return rest > 0 ? `${shown} +${rest}` : shown
 }
 

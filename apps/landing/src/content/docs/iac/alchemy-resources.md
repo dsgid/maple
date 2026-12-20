@@ -1,6 +1,6 @@
 ---
-title: "Alchemy resources"
-description: "Every Maple resource the Alchemy provider manages: props, outputs and lifecycle for dashboards, alert rules, alert destinations, uptime monitors, status pages, source map uploads, API keys and ingest keys."
+title: "Maple Alchemy provider resources"
+description: "Reference for every @maple-dev/alchemy resource: props, outputs, and lifecycle for dashboards, alert rules, destinations, monitors, and keys."
 group: "Infrastructure as Code"
 order: 2
 icon: "alchemy"
@@ -129,7 +129,7 @@ Effect.gen(function* () {
 | `consecutive_breaches_required` | `number`                  | Breaching windows before it fires                                   |
 | `consecutive_healthy_required`  | `number`                  | Healthy windows before it resolves                                  |
 | `renotify_interval_minutes`     | `number`                  |                                                                     |
-| `alert_on_no_data`              | `boolean`                 | Count a window with no data as a breach. Not on grouped rules       |
+| `alert_on_no_data`              | `boolean`                 | Count a window with no data, or a group gone quiet, as a breach     |
 | `apdex_threshold_ms`            | `number \| null`          | For `apdex` rules                                                   |
 | `query_builder_draft`           | `object`                  | Required for `builder_query` rules, passed through verbatim         |
 | `raw_query_sql`                 | `string`                  | Required for `raw_query` rules                                      |
@@ -146,7 +146,6 @@ The props type refuses the combinations the API rejects, so they fail to type-ch
 - `query_builder_draft` is allowed on `builder_query` rules only, and they require it.
 - `raw_query_sql` and `raw_query_reducer` are allowed on `raw_query` rules only. A `raw_query` rule requires the SQL and reads no named services and no `group_by`.
 - `threshold_upper` is allowed with `between` and `not_between` only, and they require it.
-- `alert_on_no_data` is not allowed on a grouped rule.
 
 Every deploy sends `service_names`, `exclude_service_names`, `group_by` and `alert_on_no_data`, so removing one from props clears it.
 
@@ -223,7 +222,7 @@ The props are the page's [config document](https://api.maple.dev/v2/docs) (`PUT 
 | `auto_incidents`                                                        | `"off" \| "draft" \| "publish"`        | Defaults to `off`                                                                                                               |
 | `visibility`                                                            | `"public" \| "password" \| "internal"` | Unset keeps the page's visibility (`public` for a new page)                                                                     |
 | `theme`                                                                 | `object`                               | `preset`, `appearance`, `accent`, `background`, `text`, `card`, `border`, `radius`, `font`. Unset fields take the default theme |
-| `components`                                                            | `object[]`                             | Required, `[]` for none. In display order: `name`, `description`, `group`, `monitor_id`, `manual_status`, `show_uptime`                                  |
+| `components`                                                            | `object[]`                             | Required, `[]` for none. In display order: `name`, `description`, `group`, `monitor_id`, `manual_status`, `show_uptime`         |
 | `password`                                                              | `string \| Redacted`                   | Needed for `visibility: "password"`. Write-only to Maple, but kept in Alchemy state: protect the state as a credential          |
 | `custom_domain`                                                         | `string`                               | Also serve the page on this hostname. Not allowed on an `internal` page                                                         |
 
@@ -259,14 +258,14 @@ Effect.gen(function* () {
 })
 ```
 
-| Prop        | Type                      | Notes                                                                                                                    |
-| ----------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `dir`       | `string`                  | Required. The plugin's maps directory, or any build output where each JS file has its map beside it                      |
-| `service`   | `string`                  | Required. The `service.name` the code reports                                                                            |
-| `release`   | `string`                  | The `service.version` the code reports. Maps without a debug id are skipped without it. Required with `matchBy: "release"` |
-| `urlPrefix` | `string`                  | The path the files are served under, prepended to each file path, such as `static/`                                     |
-| `after`     | `unknown`                 | Any value from the build, such as the Website's `hash`. Orders the upload after the build. Not uploaded                  |
-| `matchBy`   | `"debugId" \| "release"`  | `"debugId"` (default) uploads each map under its file's debug id. `"release"` matches by service, release and path       |
+| Prop        | Type                     | Notes                                                                                                                      |
+| ----------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `dir`       | `string`                 | Required. The plugin's maps directory, or any build output where each JS file has its map beside it                        |
+| `service`   | `string`                 | Required. The `service.name` the code reports                                                                              |
+| `release`   | `string`                 | The `service.version` the code reports. Maps without a debug id are skipped without it. Required with `matchBy: "release"` |
+| `urlPrefix` | `string`                 | The path the files are served under, prepended to each file path, such as `static/`                                        |
+| `after`     | `unknown`                | Any value from the build, such as the Website's `hash`. Orders the upload after the build. Not uploaded                    |
+| `matchBy`   | `"debugId" \| "release"` | `"debugId"` (default) uploads each map under its file's debug id. `"release"` matches by service, release and path         |
 
 - A deploy uploads only when the maps on disk, or `service`, `release`, `urlPrefix` or `matchBy`, changed. A deploy that skipped the build finds no maps, logs a warning and keeps the last upload's outputs.
 - Deleting the resource deletes no maps: errors from earlier releases still need them. Maple removes maps no stack has used for 90 days.
@@ -333,4 +332,22 @@ Outputs: `publicKey`, `privateKey` (both `Redacted`), `publicRotatedAt`, `privat
 
 The client retries `429` and `5xx` responses with bounded exponential backoff and honors `retry_after_seconds` from the [error envelope](/docs/reference/api#errors). The API allows 600 requests per 60 seconds per key, which a large stack stays well under.
 
-Failures surface as typed errors in Effect's error channel. An API failure is tagged with the server's own `@maple/http/…` error tag and carries the HTTP `status` and the [error body](/docs/reference/api#errors) (`type`, `code`, `message`). `Maple.MapleErrorTags` has the tags to `catchTag` on. Client-side failures are `MapleApiTransportError`, `MapleApiResponseDecodeError`, `MapleApiProtocolError` and `MapleApiRequestEncodingError`. Rule ownership conflicts are `MapleAlertRuleOwnershipError`, and invalid or reserved rule tags are `MapleAlertRuleTagsError`. Changing a deployed dashboard's `dashboardId` fails with `MapleDashboardIdentityError` (declare a separate resource instead), and a `Maple.SourceMaps` directory or manifest that cannot be read fails with `MapleSourceMapsReadError`.
+Failures surface as typed errors in Effect's error channel:
+
+| Error tag / class | When it occurs |
+| --- | --- |
+| `@maple/http/…` (`Maple.MapleErrorTags`) | Server API error; carries HTTP `status` and the [error body](/docs/reference/api#errors) (`type`, `code`, `message`) |
+| `MapleApiTransportError` | Network or transport failure reaching the Maple API |
+| `MapleApiResponseDecodeError` | Unexpected response payload shape |
+| `MapleApiProtocolError` | HTTP protocol-level error |
+| `MapleApiRequestEncodingError` | Failed to serialize request payload |
+| `MapleAlertRuleOwnershipError` | Alert rule ownership conflict |
+| `MapleAlertRuleTagsError` | Invalid or reserved alert rule tags |
+| `MapleDashboardIdentityError` | Changed a deployed dashboard's `dashboardId` (declare a separate resource instead) |
+| `MapleSourceMapsReadError` | `Maple.SourceMaps` directory or manifest could not be read |
+
+## Next steps
+
+- [Maple Alchemy provider](/docs/iac/alchemy): quick start, Cloudflare Workers setup, and local development.
+- [Maple REST API](/docs/reference/api): underlying v2 endpoints and error envelope.
+- [Maple Terraform provider](/docs/iac/terraform): manage the same resources with Terraform.

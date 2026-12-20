@@ -9,7 +9,6 @@
 // Baselines read the sealed hourly rows on the hours of day the detector's
 // windows straddle; the current observation is a rolling 60-minute window.
 
-import type { DateTime } from "effect"
 import * as CH from "@maple-dev/effect-orm/expr"
 import { param } from "@maple-dev/effect-orm/clickhouse"
 import { from, fromQuery } from "@maple-dev/effect-orm/clickhouse"
@@ -76,14 +75,6 @@ export function anomalyTraceSignalsWindowQuery() {
 const ERROR_SEVERITIES = ["error", "fatal", "critical"] as const
 const WARN_SEVERITIES = ["warn", "warning"] as const
 
-export interface AnomalyLogVolumeOutput {
-	readonly serviceName: string
-	readonly deploymentEnv: string
-	readonly hour: DateTime.Utc
-	readonly errorLogCount: number
-	readonly warnLogCount: number
-}
-
 export function anomalyLogVolumeQuery(opts: AnomalyTraceSignalsOpts) {
 	return from(Datasources.logsAggregatesHourly)
 		.select(($) => ({
@@ -102,14 +93,6 @@ export function anomalyLogVolumeQuery(opts: AnomalyTraceSignalsOpts) {
 		.groupBy("serviceName", "deploymentEnv", "hour")
 		.limit(25000)
 		.format("JSON")
-}
-
-export interface AnomalyErrorSpikeCurrentOutput {
-	readonly fingerprintHash: string
-	readonly serviceName: string
-	readonly errorLabel: string
-	readonly deploymentEnv: string
-	readonly count: number
 }
 
 export function anomalyErrorSpikeCurrentQuery(opts: { limit?: number }) {
@@ -134,17 +117,6 @@ export function anomalyErrorSpikeCurrentQuery(opts: { limit?: number }) {
 		.format("JSON")
 }
 
-// Error fingerprint spike baseline — 7d hourly stats per (fingerprint, env).
-// Runs ~once per org per hour; the caller caches the blob in KV.
-
-export interface AnomalyErrorSpikeBaselineOutput {
-	readonly fingerprintHash: string
-	readonly deploymentEnv: string
-	readonly totalCount: number
-	readonly medianNonzeroHourly: number
-	readonly maxHourly: number
-}
-
 export function anomalyErrorSpikeBaselineQuery(opts: { limit?: number }) {
 	const hourly = from(Datasources.errorEventsByTime)
 		.select(($) => ({
@@ -167,23 +139,12 @@ export function anomalyErrorSpikeBaselineQuery(opts: { limit?: number }) {
 			totalCount: CH.sum($.hourCount),
 			medianNonzeroHourly: CH.quantile(0.5)($.hourCount),
 			maxHourly: CH.max_($.hourCount),
+			firstHour: CH.min_($.h),
 		}))
 		.groupBy("fingerprintHash", "deploymentEnv")
 		.orderBy(["totalCount", "desc"])
 		.limit(opts.limit ?? 5000)
 		.format("JSON")
-}
-
-// Incident timeseries — continuous window for ONE detector series, backing the
-// observed-vs-baseline chart on the anomaly detail page. Unlike the detector
-// queries above there is no matched-hours filter: the chart wants every bucket
-// in the window for a single (service, env) or (fingerprint, env) series.
-
-export interface AnomalyTraceSignalTimeseriesOutput {
-	readonly hour: DateTime.Utc
-	readonly requestCount: number
-	readonly errorCount: number
-	readonly p95Ms: number
 }
 
 /** Hourly golden-signal buckets for one (service, env) — covers error_rate, latency_p95, throughput. */
@@ -209,11 +170,6 @@ export function anomalyTraceSignalTimeseriesQuery() {
 		.format("JSON")
 }
 
-export interface AnomalyLogVolumeTimeseriesOutput {
-	readonly hour: DateTime.Utc
-	readonly errorLogCount: number
-}
-
 /** Hourly error-log volume for one (service, env). */
 export function anomalyLogVolumeTimeseriesQuery() {
 	return from(Datasources.logsAggregatesHourly)
@@ -232,11 +188,6 @@ export function anomalyLogVolumeTimeseriesQuery() {
 		.orderBy(["hour", "asc"])
 		.limit(200)
 		.format("JSON")
-}
-
-export interface AnomalyErrorSpikeTimeseriesOutput {
-	readonly bucket: DateTime.Utc
-	readonly count: number
 }
 
 /**

@@ -1,6 +1,6 @@
-import { Context, Effect, Layer, Option, String as Str } from "effect"
+import { Number as Num, Context, Effect, Layer, Option, String as Str } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/http"
-import type { InternalScrapeTarget } from "@maple/domain/http"
+import type { InternalScrapeTarget } from "@maple/domain/http/scraper-internal"
 import { describeHttpClientError, guardPinned, readTextWithin } from "@maple/safe-fetch"
 import { HostResolver } from "@maple/safe-fetch/dns"
 import { classifyTargetStatus } from "./policy"
@@ -27,7 +27,10 @@ export interface TargetFetcherApi {
  * under load) from parking a permit for a whole 300s interval.
  */
 export const scrapeTimeoutMs = (scrapeIntervalSeconds: number): number =>
-	Math.min(60_000, Math.max(1_000, (scrapeIntervalSeconds - 1) * 1000))
+	Num.ReducerMin.combine(
+		60_000,
+		Num.ReducerMax.combine(1_000, Num.multiply(Num.decrement(scrapeIntervalSeconds), 1000)),
+	)
 
 /** Parse a `Retry-After` header value, honoring only the delta-seconds form. */
 export const parseRetryAfterSeconds = (value: string | null): number | null => {
@@ -45,7 +48,7 @@ const peerServiceOf = (targetType: InternalScrapeTarget["targetType"]): string =
 			: "scrape-target"
 
 /** Largest exposition body a scrape reads; past it the scrape fails instead of buffering on. */
-export const MAX_SCRAPE_RESPONSE_BYTES = 32 * 1024 * 1024
+export const MAX_SCRAPE_RESPONSE_BYTES = Num.multiply(Num.multiply(32, 1024), 1024)
 
 const DEFAULT_HEADERS = {
 	accept: "application/openmetrics-text;version=1.0.0,text/plain;version=0.0.4;q=0.5,*/*;q=0.1",
@@ -61,7 +64,13 @@ export class TargetFetcher extends Context.Service<TargetFetcher, TargetFetcherA
 			// otherwise reach it. `Effect.timeout` aborts the in-flight fetch.
 			const httpClient = yield* HttpClient.HttpClient
 			const hostResolver = yield* HostResolver
-			const client = guardPinned(httpClient, hostResolver)
+			// Scoped, so unread 3xx or oversized response streams are cancelled when the scrape
+			// finishes. Strict redirects drop user-supplied `authHeaders` across origins while
+			// keeping only the scraper's own headers.
+			const client = guardPinned(HttpClient.withScope(httpClient), hostResolver, {
+				strictRedirects: true,
+				ownHeaders: ["accept", "user-agent"],
+			})
 
 			// `server.address` + `url.path`, never `url.full`: PlanetScale authenticates
 			// its metrics data plane with `?sig=&exp=` query params, i.e. credentials.
@@ -108,6 +117,7 @@ export class TargetFetcher extends Context.Service<TargetFetcher, TargetFetcherA
 								),
 							),
 							Effect.timeout(scrapeTimeoutMs(target.scrapeIntervalSeconds)),
+							Effect.scoped,
 							// A URL failing SSRF validation is a config fault no cadence clears; an
 							// unreachable or stalled target backs off like an upstream 5xx.
 							Effect.catchTags({
@@ -121,7 +131,7 @@ export class TargetFetcher extends Context.Service<TargetFetcher, TargetFetcherA
 								"@maple/safe-fetch/ResponseTooLargeError": () =>
 									Effect.fail(
 										scrapeError({
-											message: `response exceeded ${MAX_SCRAPE_RESPONSE_BYTES / (1024 * 1024)} MiB`,
+											message: `response exceeded ${Num.divideUnsafe(MAX_SCRAPE_RESPONSE_BYTES, Num.multiply(1024, 1024))} MiB`,
 											reason: "scrape_failed",
 										}),
 									),
@@ -170,7 +180,7 @@ export class TargetFetcher extends Context.Service<TargetFetcher, TargetFetcherA
 										retryAfterMs:
 											response.retryAfterSeconds === null
 												? null
-												: response.retryAfterSeconds * 1000,
+												: Num.multiply(response.retryAfterSeconds, 1000),
 									}),
 								),
 					),

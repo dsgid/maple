@@ -118,7 +118,16 @@
 // level of `aiSessionDetailsQuery` reads a derived table rather than a table,
 // and inherits `org` scope from it.
 
-import { type DateTime, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+import {
+	BigInt as Big,
+	DateTime as DT,
+	Number as Num,
+	type DateTime,
+	Schema,
+	Array as Arr,
+	Record as Rec,
+	String as Str,
+} from "effect"
 import * as CH from "@maple-dev/effect-orm/expr"
 import * as T from "@maple-dev/effect-orm/clickhouse"
 import { compile } from "@maple-dev/effect-orm/sql"
@@ -129,21 +138,21 @@ import {
 	inSubquery,
 	param,
 	QueryBuilderDefect,
-	unionAll,
-	type CHUnionQuery,
+	type CHQuery,
 	type ColumnAccessor,
+	type ColumnDefs,
 } from "@maple-dev/effect-orm/clickhouse"
 import * as Datasources from "@maple/domain/tinybird/datasources"
 import { exactDateTime64, inTraces, orgIdParam, paramTraceWindow } from "@maple/query-engine/ch/tables"
 import { CHNumber } from "@maple/query-engine/ch/schema"
-import { type AiEvaluationMatch, aiEvaluationMatchSubqueries } from "@maple/query-engine/ch"
+import { type AiEvaluationMatch, aiEvaluationMatchSubqueries, likeLiteral } from "@maple/query-engine/ch"
 import {
 	AI_SESSION_SPANS_MAX_SPANS,
 	AI_SESSION_SUMMARY_MAX_TURNS,
 	type AiSessionSortDir,
 	type AiSessionSortKey,
 	type AiSessionSpanScope,
-} from "@maple/domain/http"
+} from "@maple/domain/http/ai-sessions"
 import {
 	MAPLE_AI_SESSION_ID_ATTR,
 	MAPLE_AI_STAMP_ATTRS,
@@ -159,7 +168,7 @@ import {
 	sessionReportersExpr,
 	sessionUsageSum,
 	traceUsageColumns,
-} from "./ai-span-columns"
+} from "@maple/query-engine/ch"
 
 const SESSION_ID_ATTR = MAPLE_AI_SESSION_ID_ATTR
 const VENDOR_ID_ATTR = MAPLE_AI_VENDOR_ID_ATTR
@@ -320,6 +329,11 @@ export interface AiSessionFilterOpts {
 	readonly models?: readonly string[] | undefined
 	readonly agentNames?: readonly string[] | undefined
 	readonly toolNames?: readonly string[] | undefined
+	/** `gen_ai.provider.name` (or the older `gen_ai.system`) of some agent span of the trace.
+	 *  Names an index column of migration 0086: a store below it fails the read. */
+	readonly providers?: readonly string[] | undefined
+	/** `gen_ai.operation.name` of some agent span of the trace. Migration 0086, as above. */
+	readonly operations?: readonly string[] | undefined
 	/**
 	 * A session id or trace id, or the leading characters of one — what a
 	 * reader pastes from a ticket, a log line, or the list row itself. Matched
@@ -470,7 +484,7 @@ export function idSearchPattern(search: string): string {
 		needle = Str.slice(MAPLE_AI_TRACE_SESSION_PREFIX.length)(needle)
 	}
 	while (Str.endsWith("…")(needle)) needle = Str.slice(0, -1)(needle)
-	return `${Str.replace(/[\\%_]/g, "\\$&")(needle)}%`
+	return `${likeLiteral(needle)}%`
 }
 
 /** Distinct models/agents collected per trace for the list row. */
@@ -545,6 +559,9 @@ const indexTracesOf = <Bounds extends IndexBounds, Row extends { readonly traceI
 ) => {
 	const values = (list: readonly string[] | undefined) =>
 		list !== undefined && list.length > 0 ? list : undefined
+	// A blank names no provider or operation, and would match every row from before the columns.
+	const named = (list: readonly string[] | undefined) =>
+		values(Arr.filter(list ?? [], (value) => Str.trim(value) !== ""))
 	const search = opts.search === undefined ? undefined : Str.trim(opts.search) || undefined
 	const carries = (cond: CH.Condition) => CH.countIf(cond).gt(0)
 	return from(Datasources.aiTraceIndex)
@@ -570,6 +587,8 @@ const indexTracesOf = <Bounds extends IndexBounds, Row extends { readonly traceI
 			CH.when(values(opts.models), (v) => carries(CH.inList($.Model, v))),
 			CH.when(values(opts.agentNames), (v) => carries(CH.inList($.AgentName, v))),
 			CH.when(values(opts.toolNames), (v) => carries(CH.inList($.ToolName, v))),
+			CH.when(named(opts.providers), (v) => carries(CH.inList($.Provider, v))),
+			CH.when(named(opts.operations), (v) => carries(CH.inList($.Operation, v))),
 			CH.when(search, (needle) => {
 				// Session ids embed their key mid-string (`agent:pr-<sha>-...`), so they match anywhere.
 				const pattern = idSearchPattern(needle)
@@ -1070,22 +1089,29 @@ const NANOS_PER_MS = 1_000_000n
 /** `YYYY-MM-DD hh:mm:ss[.fffffffff]`, read as UTC, to nanoseconds since the epoch. */
 const warehouseNanos = (literal: string): bigint => {
 	const [datetime, fraction = ""] = Str.split(".")(literal)
-	return (
-		BigInt(Date.parse(`${Str.replace(" ", "T")(datetime)}Z`)) * NANOS_PER_MS +
-		BigInt(Str.padEnd(9, "0")(fraction))
+	return Big.sum(
+		Big.multiply(BigInt(Date.parse(`${Str.replace(" ", "T")(datetime)}Z`)), NANOS_PER_MS),
+		BigInt(Str.padEnd(9, "0")(fraction)),
 	)
 }
 
 /** Nanoseconds since the epoch as the literal the warehouse renders — nine
  *  fractional digits, so a bound round-trips exactly. */
 const warehouseDateTime = (nanos: bigint): string => {
-	const seconds = new Date(Number(nanos / NANOS_PER_SECOND) * 1000).toISOString()
-	return `${Str.replace("T", " ")(Str.slice(0, 19)(seconds))}.${Str.padStart(9, "0")((nanos % NANOS_PER_SECOND).toString())}`
+	const seconds = DT.formatIso(
+		DT.makeUnsafe(Num.multiply(Number(Big.divideUnsafe(nanos, NANOS_PER_SECOND)), 1000)),
+	)
+	return `${Str.replace("T", " ")(Str.slice(0, 19)(seconds))}.${Str.padStart(9, "0")(Big.remainder(nanos, NANOS_PER_SECOND).toString())}`
 }
 
 const nextUtcMidnight = (nanos: bigint): bigint => {
-	const day = new Date(Number(nanos / NANOS_PER_SECOND) * 1000)
-	return BigInt(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate() + 1)) * NANOS_PER_MS
+	const day = DT.toDateUtc(
+		DT.makeUnsafe(Num.multiply(Number(Big.divideUnsafe(nanos, NANOS_PER_SECOND)), 1000)),
+	)
+	return Big.multiply(
+		BigInt(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), Num.increment(day.getUTCDate()))),
+		NANOS_PER_MS,
+	)
 }
 
 /**
@@ -1109,14 +1135,14 @@ export function aiSessionDetailsSlices(
 	fanOutStart: string,
 	fanOutEnd: string,
 ): ReadonlyArray<AiSessionDetailsSlice> {
-	const pad = BigInt(FAN_OUT_PAD_SECONDS) * NANOS_PER_SECOND
-	const end = warehouseNanos(fanOutEnd) + pad
+	const pad = Big.multiply(BigInt(FAN_OUT_PAD_SECONDS), NANOS_PER_SECOND)
+	const end = Big.sum(warehouseNanos(fanOutEnd), pad)
 	const slices: Array<AiSessionDetailsSlice> = []
-	for (let at = warehouseNanos(fanOutStart) - pad; at <= end;) {
+	for (let at = Big.subtract(warehouseNanos(fanOutStart), pad); at <= end;) {
 		const midnight = nextUtcMidnight(at)
 		slices.push({
 			spansStart: warehouseDateTime(at),
-			spansEnd: warehouseDateTime(midnight - 1n < end ? midnight - 1n : end),
+			spansEnd: warehouseDateTime(Big.decrement(midnight) < end ? Big.decrement(midnight) : end),
 		})
 		at = midnight
 	}
@@ -1146,12 +1172,17 @@ export function mergeAiSessionDetails(
 			const endTime = prior.endTime > row.endTime ? prior.endTime : row.endTime
 			merged.set(row.sessionId, {
 				sessionId: row.sessionId,
-				spanCount: prior.spanCount + row.spanCount,
-				errorSpanCount: prior.errorSpanCount + row.errorSpanCount,
+				spanCount: Num.sum(prior.spanCount, row.spanCount),
+				errorSpanCount: Num.sum(prior.errorSpanCount, row.errorSpanCount),
 				serviceNames: [...new Set([...prior.serviceNames, ...row.serviceNames])],
 				startTime,
 				endTime,
-				durationMs: Number((warehouseNanos(endTime) - warehouseNanos(startTime)) / NANOS_PER_MS),
+				durationMs: Number(
+					Big.divideUnsafe(
+						Big.subtract(warehouseNanos(endTime), warehouseNanos(startTime)),
+						NANOS_PER_MS,
+					),
+				),
 			})
 		}
 	}
@@ -1164,11 +1195,27 @@ export interface AiSessionFacetsOutput {
 	readonly facetType: string
 }
 
-export type AiSessionFacetType = "vendor" | "service" | "environment" | "model" | "agent" | "tool"
+export type AiSessionFacetType =
+	| "vendor"
+	| "service"
+	| "environment"
+	| "model"
+	| "agent"
+	| "tool"
+	| "provider"
+	| "operation"
+
+export interface AiSessionFacetsOpts {
+	/**
+	 * Count the provider and the operation too. They are index columns of migration 0086, so a
+	 * caller reads without them on a store that predates it (`isMissingAiProviderOperationColumns`).
+	 */
+	readonly providerOperation?: boolean | undefined
+}
 
 /**
  * Distinct sessions per value of each index dimension, for the list's filter
- * sidebar: vendor, service, environment, model, agent and tool.
+ * sidebar: vendor, service, environment, model, agent, tool, provider and operation.
  *
  * This is the page's index scan (`indexTraces`) and nothing else — no
  * `traces` fan-out, which is the expensive half. It can be: every
@@ -1195,67 +1242,97 @@ export type AiSessionFacetType = "vendor" | "service" | "environment" | "model" 
  * `uniqExact` rather than `uniq`: session counts are small enough that the exact
  * aggregate costs nothing, and the number has to agree with the list beside it.
  */
-export function aiSessionFacetsQuery(): CHUnionQuery<AiSessionFacetsOutput> {
-	const facet = (
-		facetType: AiSessionFacetType,
-		name: ($: ColumnAccessor<typeof Datasources.aiTraceIndex.columns>) => CH.Expr<string>,
-	) => {
-		const perTrace = from(Datasources.aiTraceIndex)
-			.select(($) => ({
-				traceId: $.TraceId,
-				// Over EVERY span of the trace, not only those carrying the value:
-				// the session id sits on the turn-owning span and the model on the
-				// chat span beneath it, so keying the trace off the value-bearing
-				// rows alone would file it as a sessionless trace of its own — and
-				// count a session once per trace that names the value. A blank
-				// option filters nothing and is not offered, hence the `If`; a trace
-				// naming nothing yields no row from the `arrayJoin` below.
-				rawSessionId: CH.max_($.SessionId),
-				names: CH.groupUniqArrayIf(MAX_NAMES_PER_TRACE)(name($), name($).neq("")),
-			}))
-			.where(($) => [
-				// Every UNION ALL branch reads a table, so every branch carries the org
-				// predicate itself — see this file's header.
-				$.OrgId.eq(orgIdParam),
-				$.Timestamp.gte(param.dateTime("startTime")),
-				$.Timestamp.lte(param.dateTime("endTime")),
-			])
-			.groupBy("traceId")
-			// The list's population, so a facet never counts a session it cannot show.
-			.having(($) => [isSessionTraceCond($)])
+export function aiSessionFacetsQuery(
+	opts: AiSessionFacetsOpts = {},
+): CHQuery<ColumnDefs, AiSessionFacetsOutput> {
+	const providerOperation = opts.providerOperation ?? true
+	const perTrace = from(Datasources.aiTraceIndex)
+		.select(($) => ({
+			traceId: $.TraceId,
+			// Over EVERY span of the trace, not only those carrying the value:
+			// the session id sits on the turn-owning span and the model on the
+			// chat span beneath it, so keying the trace off the value-bearing
+			// rows alone would file it as a sessionless trace of its own — and
+			// count a session once per trace that names the value. A blank
+			// option filters nothing and is not offered, hence the `If`; a trace
+			// naming nothing yields no row from the `arrayJoin` below.
+			rawSessionId: CH.max_($.SessionId),
+			vendors: CH.groupUniqArrayIf(MAX_NAMES_PER_TRACE)($.VendorId, $.VendorId.neq("")),
+			services: CH.groupUniqArrayIf(MAX_NAMES_PER_TRACE)($.ServiceName, $.ServiceName.neq("")),
+			environments: CH.groupUniqArrayIf(MAX_NAMES_PER_TRACE)($.DeploymentEnv, $.DeploymentEnv.neq("")),
+			models: CH.groupUniqArrayIf(MAX_NAMES_PER_TRACE)($.Model, $.Model.neq("")),
+			agents: CH.groupUniqArrayIf(MAX_NAMES_PER_TRACE)($.AgentName, $.AgentName.neq("")),
+			tools: CH.groupUniqArrayIf(MAX_NAMES_PER_TRACE)($.ToolName, $.ToolName.neq("")),
+			// Empty arrays where the store has no such columns: the shape stays one query.
+			providers: providerOperation
+				? CH.groupUniqArrayIf(MAX_NAMES_PER_TRACE)($.Provider, $.Provider.neq(""))
+				: CH.untypedExpr("emptyArrayString()"),
+			operations: providerOperation
+				? CH.groupUniqArrayIf(MAX_NAMES_PER_TRACE)($.Operation, $.Operation.neq(""))
+				: CH.untypedExpr("emptyArrayString()"),
+		}))
+		.where(($) => [
+			$.OrgId.eq(orgIdParam),
+			$.Timestamp.gte(param.dateTime("startTime")),
+			$.Timestamp.lte(param.dateTime("endTime")),
+		])
+		.groupBy("traceId")
+		// The list's population, so a facet never counts a session it cannot show.
+		.having(($) => [isSessionTraceCond($)])
 
-		return fromQuery(perTrace, "facet_traces")
-			.select(($) => ({
-				name: CH.arrayJoin($.names),
-				count: CH.uniqExact(sessionKey($.rawSessionId, $.traceId)),
-				facetType: CH.lit(facetType),
-			}))
-			.groupBy("name")
-			.orderBy(["count", "desc"])
-			.limit(50)
-	}
+	const unnested = fromQuery(perTrace, "facet_traces").select(($) => ({
+		traceId: $.traceId,
+		rawSessionId: $.rawSessionId,
+		facet: CH.untypedExpr(
+			"arrayJoin(arrayConcat(" +
+				"arrayMap(n -> tuple('vendor', toString(n)), vendors), " +
+				"arrayMap(n -> tuple('service', toString(n)), services), " +
+				"arrayMap(n -> tuple('environment', toString(n)), environments), " +
+				"arrayMap(n -> tuple('model', toString(n)), models), " +
+				"arrayMap(n -> tuple('agent', toString(n)), agents), " +
+				"arrayMap(n -> tuple('tool', toString(n)), tools), " +
+				"arrayMap(n -> tuple('provider', toString(n)), providers), " +
+				"arrayMap(n -> tuple('operation', toString(n)), operations)))",
+		),
+	}))
 
-	return unionAll(
-		facet("vendor", ($) => $.VendorId),
-		facet("service", ($) => $.ServiceName),
-		facet("environment", ($) => $.DeploymentEnv),
-		facet("model", ($) => $.Model),
-		facet("agent", ($) => $.AgentName),
-		facet("tool", ($) => $.ToolName),
-	).format("JSON")
+	const counted = fromQuery(unnested, "facet_entries")
+		.select(($) => ({
+			name: CH.rawExpr("tupleElement(facet, 2)", T.string),
+			count: CH.uniqExact(sessionKey($.rawSessionId, $.traceId)),
+			facetType: CH.rawExpr("tupleElement(facet, 1)", T.string),
+		}))
+		.groupBy("facetType", "name")
+
+	const ranked = fromQuery(counted, "facet_counts").select(($) => ({
+		name: $.name,
+		count: $.count,
+		facetType: $.facetType,
+		facetRank: CH.over(
+			CH.rawExpr("row_number()", T.uint64),
+			CH.windowSpec({
+				partitionBy: [$.facetType],
+				orderBy: [
+					[$.count, "desc"],
+					[$.name, "asc"],
+				],
+			}),
+		),
+	}))
+
+	return fromQuery(ranked, "facet_ranked")
+		.select(($) => ({
+			name: $.name,
+			count: $.count,
+			facetType: $.facetType,
+		}))
+		.where(($) => [$.facetRank.lte(50)])
+		.orderBy(["facetType", "asc"], ["count", "desc"], ["name", "asc"])
+		.format("JSON")
 }
 
 /** The session measures the list's range filters read, by the name the list row gives each. */
 export type AiSessionDistributionMeasure = "durationMs" | "cost" | "totalTokens" | "llmCalls" | "toolCalls"
-
-export interface AiSessionDistributionsOutput {
-	readonly measure: AiSessionDistributionMeasure
-	/** Sessions per non-empty bucket, keyed by the bucket's floor in the
-	 *  measure's own unit — see `DISTRIBUTION_BUCKET_FLOORS` for the spacing. */
-	readonly buckets: Record<string, number>
-	readonly p50: number
-	readonly p95: number
-}
 
 /**
  * Where each measure's bucket starts, in SQL over the column of the same name:
@@ -1345,14 +1422,6 @@ export function aiSessionDistributionsQuery() {
 		.where(() => [value.gt(0)])
 		.groupBy("measure")
 		.format("JSON")
-}
-
-export interface AiSessionWindowOutput {
-	/** Warehouse datetime literals, already padded — feed them straight back in. */
-	readonly startTime: string
-	readonly endTime: string
-	/** Zero means no such session, which the bounds cannot say on their own. */
-	readonly spanCount: number
 }
 
 /**
@@ -1770,7 +1839,7 @@ export function aiSessionSummaryQuery() {
 		])
 		.groupBy("turnKey")
 		.orderBy(["startTime", "asc"])
-		.limit(AI_SESSION_SUMMARY_MAX_TURNS + 1)
+		.limit(Num.increment(AI_SESSION_SUMMARY_MAX_TURNS))
 		.format("JSON")
 }
 
@@ -1786,7 +1855,7 @@ export function aiTraceSummaryQuery() {
 		])
 		.groupBy("turnKey")
 		.orderBy(["startTime", "asc"])
-		.limit(AI_SESSION_SUMMARY_MAX_TURNS + 1)
+		.limit(Num.increment(AI_SESSION_SUMMARY_MAX_TURNS))
 		.format("JSON")
 }
 

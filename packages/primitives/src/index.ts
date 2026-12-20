@@ -235,6 +235,10 @@ export const AlertIncidentEventId = MapleUuidId("@maple/AlertIncidentEventId", "
 export type AlertIncidentEventId = typeof AlertIncidentEventId.Type
 export const EscalationChainId = MapleUuidId("@maple/EscalationChainId", "Escalation Chain ID")
 export type EscalationChainId = typeof EscalationChainId.Type
+export const AlertFlowId = MapleUuidId("@maple/AlertFlowId", "Alert Flow ID")
+export type AlertFlowId = typeof AlertFlowId.Type
+export const AlertFlowRunId = MapleUuidId("@maple/AlertFlowRunId", "Alert Flow Run ID")
+export type AlertFlowRunId = typeof AlertFlowRunId.Type
 export const AlertEscalationRunId = MapleUuidId("@maple/AlertEscalationRunId", "Alert Escalation Run ID")
 export type AlertEscalationRunId = typeof AlertEscalationRunId.Type
 export const OnCallScheduleId = MapleUuidId("@maple/OnCallScheduleId", "On-Call Schedule ID")
@@ -498,6 +502,9 @@ export type IngestAttributeMappingId = typeof IngestAttributeMappingId.Type
 
 export const SourceMapFileId = MapleUuidId("@maple/SourceMapFileId", "Source Map File ID")
 export type SourceMapFileId = typeof SourceMapFileId.Type
+
+export const DeploymentId = MapleUuidId("@maple/DeploymentId", "Deployment ID")
+export type DeploymentId = typeof DeploymentId.Type
 
 export const IngestMappingSourceContext = Schema.Literals(["span", "resource"]).annotate({
 	identifier: "@maple/IngestMappingSourceContext",

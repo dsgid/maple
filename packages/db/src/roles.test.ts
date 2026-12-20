@@ -67,32 +67,36 @@ const ddl = [
 	"CREATE ROLE injected",
 ]
 
-describe("runtime database roles", () => {
-	it.each(reads)("read-only login can run %s", async (statement) => {
-		expect(await runAs(loginFor.read, statement)).toBe("ok")
-	})
+it("runtime database roles", async () => {
+	// allows reads under the read-only login
+	for (const statement of reads) {
+		expect(await runAs(loginFor.read, statement), statement).toBe("ok")
+	}
 
-	it.each(writes)("read-only login is refused %s", async (statement) => {
-		expect(await runAs(loginFor.read, statement)).toBe("denied")
-	})
+	// denies writes under the read-only login
+	for (const statement of writes) {
+		expect(await runAs(loginFor.read, statement), statement).toBe("denied")
+	}
 
-	it.each([...reads, ...writes])("read-write login can run %s", async (statement) => {
-		expect(await runAs(loginFor.readWrite, statement)).toBe("ok")
-	})
+	// allows reads and writes under the read-write login
+	for (const statement of [...reads, ...writes]) {
+		expect(await runAs(loginFor.readWrite, statement), statement).toBe("ok")
+	}
 
-	it.each(ddl)("read-write login is refused %s", async (statement) => {
-		expect(await runAs(loginFor.readWrite, statement)).toBe("denied")
-	})
+	// denies DDL under the read-write login
+	for (const statement of ddl) {
+		expect(await runAs(loginFor.readWrite, statement), statement).toBe("denied")
+	}
 
-	it("covers a table a later migration creates, with no extra grant", async () => {
-		await pg.exec("CREATE TABLE public.later_migration (id int)")
-		expect(await runAs(loginFor.readWrite, "INSERT INTO later_migration VALUES (1)")).toBe("ok")
-		expect(await runAs(loginFor.read, "SELECT * FROM later_migration")).toBe("ok")
-	})
+	// covers a table a later migration creates, with no extra grant
+	await pg.exec("CREATE TABLE public.later_migration (id int)")
+	expect(await runAs(loginFor.readWrite, "INSERT INTO later_migration VALUES (1)")).toBe("ok")
+	expect(await runAs(loginFor.read, "SELECT * FROM later_migration")).toBe("ok")
 
-	it.each(ddl.slice(0, 3))("the previous postgres-inheriting login could run %s", async (statement) => {
-		expect(await runAs("login_owner", statement)).toBe("ok")
-	})
+	// allows owner operations under the former login
+	for (const statement of ddl.slice(0, 3)) {
+		expect(await runAs("login_owner", statement), statement).toBe("ok")
+	}
 })
 
 // The statement shapes PostgresKeyStore (apps/ingest/src/main.rs) runs, one per query it issues.
@@ -116,7 +120,10 @@ const gatewayStatements = [
 	"UPDATE sources SET last_used_at = now() WHERE id = 'x'",
 	"UPDATE sources SET last_rejected_at = now(), last_rejection = 'x' WHERE id = 'x'",
 	"UPDATE cloudflare_logpush_connectors SET last_received_at = now(), last_error = NULL, updated_at = now() WHERE id = 'x'",
+	"UPDATE gcp_connectors SET last_received_at = now(), last_error = NULL, updated_at = now() WHERE id = 'x'",
 	"UPDATE gcp_connectors SET last_error = 'x', updated_at = now() WHERE id = 'x'",
+	"UPDATE gcp_connectors SET applied_logs_enabled = COALESCE(true, applied_logs_enabled), applied_metrics_enabled = COALESCE(false, applied_metrics_enabled), setup_reported_at = now(), last_error = CASE WHEN true THEN NULL ELSE last_error END, updated_at = now() WHERE id = 'x'",
+	"UPDATE aws_connections SET stream_last_received_at = now(), stream_last_error = NULL WHERE id = 'x'",
 	"UPDATE aws_connections SET stream_last_error = 'x' WHERE id = 'x'",
 	"INSERT INTO org_ingest_rule_stats (org_id, rule_id, bucket, signal, matched, dropped, dropped_bytes, redacted_values) VALUES ('o', 'r', now(), 'traces', 1, 0, 0, 0) ON CONFLICT (org_id, rule_id, bucket, signal) DO UPDATE SET matched = org_ingest_rule_stats.matched + EXCLUDED.matched",
 	"INSERT INTO ingest_storage_ledger (org_id, signal, day, retention_days, bytes) VALUES ('o', 'logs', now(), 30, 10) ON CONFLICT (org_id, signal, day, retention_days) DO UPDATE SET bytes = ingest_storage_ledger.bytes + EXCLUDED.bytes",
@@ -130,6 +137,12 @@ const gatewayStatements = [
 const outsideTheGateway = [
 	"SELECT count(*) FROM api_keys",
 	"UPDATE org_ingest_keys SET private_key_hash = 'x' WHERE org_id = 'x'",
+	"UPDATE sources SET key_hash = 'x' WHERE id = 'x'",
+	"UPDATE sources SET org_id = 'x' WHERE id = 'x'",
+	"UPDATE sources SET allowed_signals = NULL WHERE id = 'x'",
+	"UPDATE cloudflare_logpush_connectors SET secret_hash = 'x' WHERE id = 'x'",
+	"UPDATE gcp_connectors SET secret_hash = 'x' WHERE id = 'x'",
+	"UPDATE aws_connections SET stream_secret_hash = 'x' WHERE id = 'x'",
 	"DELETE FROM sources WHERE id = 'x'",
 	"UPDATE org_retention_policies SET retention_days = '{}' WHERE org_id = 'x'",
 	"INSERT INTO sources SELECT * FROM sources WHERE false",
@@ -140,8 +153,9 @@ const outsideTheGateway = [
 
 const PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
 
-describe("ingest gateway role", () => {
-	it("holds exactly the grants the gateway's tables list, on every table in the schema", async () => {
+it("ingest gateway role", async () => {
+	{
+		// holds exactly the grants the gateway's tables list, on every table in the schema
 		const result = await pg.query<{ grant: string }>(
 			`SELECT t.tablename || ' ' || p.privilege AS grant
 			 FROM pg_tables t CROSS JOIN unnest($1::text[]) AS p(privilege)
@@ -157,37 +171,58 @@ describe("ingest gateway role", () => {
 			Order.String,
 		)
 		expect(Arr.map(result.rows, (row) => row.grant)).toEqual(expected)
-	})
-
-	it.each(gatewayStatements)("a login granted the role can run %s", async (statement) => {
-		expect(await runAs("login_ingest", statement)).toBe("ok")
-	})
-
-	it.each(outsideTheGateway)("a login granted the role is refused %s", async (statement) => {
-		expect(await runAs("login_ingest", statement)).toBe("denied")
-	})
-
-	it("finds the login's role when the connection username carries a branch suffix", async () => {
-		await pg.exec("CREATE ROLE login_suffixed NOLOGIN")
-		await pg.exec(ingestRoleMembershipSql("login_suffixed.branch123"))
-		expect(await runAs("login_suffixed", "SELECT count(*) FROM org_ingest_keys")).toBe("ok")
-	})
-
-	it("grants as `postgres` when the admin login is only a member of it, as on the hosted branch", async () => {
-		await pg.exec("CREATE ROLE admin_member NOLOGIN IN ROLE postgres; CREATE ROLE login_hosted NOLOGIN")
-		await pg.exec("BEGIN; SET LOCAL ROLE admin_member")
-		await pg.exec(ingestRoleMembershipSql("login_hosted"))
-		await pg.exec("COMMIT")
-		expect(await runAs("login_hosted", "UPDATE sources SET last_used_at = now() WHERE id = 'x'")).toBe(
-			"ok",
+	}
+	{
+		// holds column-scoped UPDATE grants on exactly the listed health columns
+		const result = await pg.query<{ grant: string }>(
+			`SELECT c.relname || '.' || a.attname AS grant
+			 FROM pg_class c
+			 JOIN pg_namespace n ON n.oid = c.relnamespace
+			 JOIN pg_attribute a ON a.attrelid = c.oid
+			 WHERE n.nspname = 'public'
+			   AND c.relkind = 'r'
+			   AND a.attnum > 0
+			   AND NOT a.attisdropped
+			   AND NOT has_table_privilege($1, c.oid, 'UPDATE')
+			   AND has_column_privilege($1, c.oid, a.attnum, 'UPDATE')
+			 ORDER BY 1`,
+			[INGEST_GATEWAY_ROLE],
 		)
-	})
-
-	it("refuses to grant the role to a login that still reads every table", async () => {
-		await expect(pg.exec(ingestRoleMembershipSql(loginFor.readWrite))).rejects.toThrow(
-			"still inherits pg_read_all_data or pg_write_all_data",
+		const expected = Arr.sort(
+			Arr.flatMap(INGEST_GATEWAY_GRANTS, ({ table, updateColumns }) =>
+				Arr.map(updateColumns ?? [], (column) => `${table.name}.${column}`),
+			),
+			Order.String,
 		)
-	})
+		expect(Arr.map(result.rows, (row) => row.grant)).toEqual(expected)
+	}
+
+	// allows all gateway statements
+	for (const statement of gatewayStatements) {
+		expect(await runAs("login_ingest", statement), statement).toBe("ok")
+	}
+
+	// denies statements outside the gateway grants
+	for (const statement of outsideTheGateway) {
+		expect(await runAs("login_ingest", statement), statement).toBe("denied")
+	}
+
+	// finds the login's role when the connection username carries a branch suffix
+	await pg.exec("CREATE ROLE login_suffixed NOLOGIN")
+	await pg.exec(ingestRoleMembershipSql("login_suffixed.branch123"))
+	expect(await runAs("login_suffixed", "SELECT count(*) FROM org_ingest_keys")).toBe("ok")
+
+	// grants as `postgres` when the admin login is only a member of it, as on the hosted branch
+	await pg.exec("CREATE ROLE admin_member NOLOGIN IN ROLE postgres; CREATE ROLE login_hosted NOLOGIN")
+	await pg.exec("BEGIN; SET LOCAL ROLE admin_member")
+	await pg.exec(ingestRoleMembershipSql("login_hosted"))
+	await pg.exec("COMMIT")
+	expect(await runAs("login_hosted", "UPDATE sources SET last_used_at = now() WHERE id = 'x'")).toBe("ok")
+
+	// refuses to grant the role to a login that still reads every table
+	await expect(pg.exec(ingestRoleMembershipSql(loginFor.readWrite))).rejects.toThrow(
+		"still inherits pg_read_all_data or pg_write_all_data",
+	)
 })
 
 describe("cookieless visit claim", () => {
@@ -213,9 +248,8 @@ describe("cookieless visit claim", () => {
 			"UPDATE cookieless_visits SET last_seen_at = now() - interval '33 minutes' WHERE visitor_id = 'visitor_a'",
 		)
 		expect(await claimAsGateway("visitor_a")).toBe(true)
-	})
 
-	it("keeps the salt the first task stored for a day", async () => {
+		// keeps the salt the first task stored for a day
 		const store = async (candidate: string) => {
 			await pg.exec("SET ROLE login_ingest")
 			const result = await pg.query<{ salt: string }>(

@@ -1,10 +1,8 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import { Array as Arr, Option } from "effect"
-import { defineNativePage } from "../../native/island"
-import { connectPageSpec } from "../../native/pages/sources/connect"
-import { connectIslandFixturePage } from "../../native/pages/sources/connect/connect-fixtures"
-import { CONNECT_STATES, type ConnectCase } from "../../native/pages/sources/connect/connect-states"
+import { defineNativePage } from "../../island"
+import { connectPageSpec } from "../../pages/sources/connect"
+import { connectIslandFixturePage } from "../../pages/sources/connect/connect-fixtures"
+import { CONNECT_STATES, type ConnectCase } from "../../pages/sources/connect/connect-states"
 import { AppRoute } from "../../route"
 import { nativeShellLab } from "../native-shell-lab"
 
@@ -38,8 +36,14 @@ export const lab = nativeShellLab("Sources", {
 			// The lab's URL is its own: the page opens on the item's step whatever it says.
 			props: (_route, envelope) => ({
 				search: {
-					...(c.platform !== undefined && { platform: c.platform }),
-					...(c.integration !== undefined && { integration: c.integration }),
+					...Option.match(Option.fromUndefinedOr(c.platform), {
+						onNone: () => undefined,
+						onSome: (platform) => ({ platform }),
+					}),
+					...Option.match(Option.fromUndefinedOr(c.integration), {
+						onNone: () => undefined,
+						onSome: (integration) => ({ integration }),
+					}),
 				},
 				...envelope,
 				// The grants come from the session, as with Clerk.

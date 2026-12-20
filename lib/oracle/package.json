@@ -1,0 +1,26 @@
+{
+	"name": "@maple/oracle",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./commands": "./src/Commands.ts",
+		"./gen": "./src/Gen.ts",
+		"./simulation": "./src/Simulation.ts"
+	},
+	"scripts": {
+		"test": "vitest run",
+		"typecheck": "tsrs --noEmit"
+	},
+	"dependencies": {
+		"@anomaly/tear": "0.4.0",
+		"@effect/vitest": "catalog:effect",
+		"effect": "catalog:effect"
+	},
+	"devDependencies": {
+		"@types/node": "catalog:tooling",
+		"typescript": "catalog:tooling",
+		"vitest": "catalog:"
+	}
+}

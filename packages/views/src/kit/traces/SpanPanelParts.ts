@@ -1,18 +1,28 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { JSON_TOKEN_COLOR, parseErrorBody, splitErrorText, tokenizeJson } from "@maple/ui/lib/error-body"
+import {
+	hasRedaction,
+	REDACTED_KEYS_ATTRIBUTE,
+	removedKeysOf,
+	wholeRedaction,
+} from "@maple/domain/attribute-redaction"
 import { formatErrorPrompt } from "@maple/ui/lib/error-prompt"
 import { splitGenAiAttributes, type GenAiGroup } from "@maple/ui/lib/gen-ai"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, Option, Record as Rec, String as Str } from "effect"
+import { Number as Num, Array as Arr, Option, Record as Rec, String as Str } from "effect"
 import { capForDisplay, prettyJson, tryParseJson } from "../../lib/display-text"
 import { describeSpanEvent, formatEventOffset } from "../../traces/span-events"
 import type { AttributeScope } from "../../traces/span-panel/message"
 import type { CopyState, CopyStatus } from "../../traces/span-panel/model"
-import type { SpanEventData } from "../../traces/trace-source"
-import type { IconName } from "../../ui/icon.helpers"
+import type {
+	LinkingSpanData,
+	SpanEventData,
+	SpanLinkData,
+	SpanLinkedFrom,
+	SpanScopeData,
+} from "../../traces/trace-source"
+import type { IconName } from "../icon.helpers"
 import { AttributeFilterAction } from "../attributes/AttributeRow"
 import { CollapsibleTrigger, CollapsibleView } from "../Collapsible"
 import { CopyButtonView } from "../CopyButton"
@@ -22,13 +32,16 @@ import { Icon } from "../Icon"
 import { KeyValue, KeyValueList } from "../KeyValue"
 import { TruncationNote } from "../logs/LogMessage"
 import { Pressable } from "../Pressable"
+import { ServiceLabel } from "../ServiceLabel"
+import { RedactedChip, RedactedText, RemovedChip } from "../RedactedValue"
 import { HStack } from "../Stack"
 import { styleText } from "../style-text"
 import { TextLinkButton } from "../TextLink"
+import { Timestamp } from "../Timestamp"
 import { Typography } from "../Typography"
 import { DividedList } from "../Rule"
 
-// The span panel's copyable values, attributes, events and error block (Effect UI), as
+// The span panel's copyable values, attributes, events, links, scope and error block (Effect UI), as
 // `../../traces/span-panel/{copy,attributes,events,error-section}`. They read the copy statuses
 // and open disclosures from `SpanPanelViewState` and send through `SpanPanelViewEvents`, so the
 // span panel and any other holder of that state (the agent session's span popover) draw them.
@@ -229,24 +242,32 @@ const AttributeRowView = <M>(
 		row.displayValue !== undefined && row.displayValue !== row.value
 			? Option.none()
 			: tryParseJson(row.value)
+	// A hidden value is a chip, never text to filter by; a URL keeps its visible parts.
+	const hidden = wholeRedaction(row.value)
 	const valueNode = Option.match(parsed, {
 		onSome: () => JsonValue(h, state, events, `json:${id}`, row.value),
 		onNone: () =>
-			row.attrKey === "vcs.ref.head.revision"
-				? CommitShaValue(h, events, `sha:${id}`, row.value)
-				: SelectableValue(
-						h,
-						state,
-						events,
-						{
-							id: `sel:${id}`,
-							value: row.value,
-							label: row.attrKey,
-							textClassName:
-								row.value.length > 400 ? "block max-h-48 overflow-y-auto" : undefined,
-						},
-						[shown === "" ? Typography(h, { tone: "muted" }).children('""') : shown],
-					),
+			Option.isSome(hidden)
+				? RedactedChip(h, hidden.value.kind)
+				: row.attrKey === "vcs.ref.head.revision" && !hasRedaction(row.value)
+					? CommitShaValue(h, events, `sha:${id}`, row.value)
+					: SelectableValue(
+							h,
+							state,
+							events,
+							{
+								id: `sel:${id}`,
+								value: row.value,
+								label: row.attrKey,
+								textClassName:
+									row.value.length > 400 ? "block max-h-48 overflow-y-auto" : undefined,
+							},
+							shown === ""
+								? [Typography(h, { tone: "muted" }).children('""')]
+								: hasRedaction(shown)
+									? RedactedText(h, shown)
+									: [shown],
+						),
 	})
 	return h.div
 		.class(
@@ -277,6 +298,7 @@ const AttributeRowView = <M>(
 			}).children(
 				valueNode,
 				Option.isNone(parsed) &&
+					Option.isNone(hidden) &&
 					row.isFilterable &&
 					HStack(h, {
 						gap: "1",
@@ -308,6 +330,18 @@ const AttributeRowView = <M>(
 const TableTitle = <M>(h: Html.H<M>, title: string) =>
 	Heading(h, { level: 4, variant: "label" }).children(title)
 
+/** An attribute only its key reached Maple with (`maple.redacted.keys`). */
+const RemovedAttributeRow = <M>(h: Html.H<M>, attrKey: string) =>
+	h.div.class("grid grid-cols-[minmax(7rem,38%)_1fr] items-start gap-x-3 px-2 py-1").children(
+		Typography(h, {
+			size: "2xs",
+			tone: "muted",
+			mono: true,
+			className: "leading-relaxed break-words",
+		}).children(attrKey),
+		h.div.class("min-w-0 text-2xs leading-relaxed").children(RemovedChip(h)),
+	)
+
 /** The attributes table without search or namespace grouping (the span panel uses neither). */
 const AttributesTable = <M>(
 	h: Html.H<M>,
@@ -317,21 +351,21 @@ const AttributesTable = <M>(
 	entries: Entries,
 	title: string,
 	isFilterable: boolean,
+	removed: ReadonlyArray<string> = [],
 ) =>
-	entries.length === 0
+	entries.length === 0 && removed.length === 0
 		? Typography(h, { size: "xs", tone: "muted", as: "div", className: "py-2" }).children(
 				`No ${Str.toLowerCase(title)} available`,
 			)
-		: h.div
-				.class("space-y-1.5")
-				.children(
-					TableTitle(h, title),
-					DividedList(h, { as: "div", className: "overflow-hidden" }).children(
-						Arr.map(entries, ([attrKey, value]) =>
-							AttributeRowView(h, state, events, { scope, attrKey, value, isFilterable }),
-						),
+		: h.div.class("space-y-1.5").children(
+				TableTitle(h, title),
+				DividedList(h, { as: "div", className: "overflow-hidden" }).children(
+					Arr.map(entries, ([attrKey, value]) =>
+						AttributeRowView(h, state, events, { scope, attrKey, value, isFilterable }),
 					),
-				)
+					Arr.map(removed, (attrKey) => RemovedAttributeRow(h, attrKey)),
+				),
+			)
 
 /** The `gen_ai.*` fields under plain-language labels. */
 const GenAiSection = <M>(
@@ -383,15 +417,24 @@ export const AttributesSection = <M>(
 ) => {
 	const isFilterable = options.isFilterable ?? true
 	const { groups, rest } = splitGenAiAttributes({ ...attributes })
-	const entries = Rec.toEntries(rest)
+	// `maple.redacted.keys` is drawn as the rows it names, each key not sent with a value.
+	const removed = removedKeysOf(attributes)
+	const entries = Arr.filter(
+		Rec.toEntries(rest),
+		([key]) => key !== REDACTED_KEYS_ATTRIBUTE && !removed.includes(key),
+	)
 	const standard = Arr.filter(entries, ([key]) => !Str.startsWith("maple_")(key))
 	const internal = Arr.filter(entries, ([key]) => Str.startsWith("maple_")(key))
+	// Removed keys go where their key would have: Maple's own `maple_*` keys under Maple internal.
+	const removedStandard = Arr.filter(removed, (key) => !Str.startsWith("maple_")(key))
+	const removedInternal = Arr.filter(removed, (key) => Str.startsWith("maple_")(key))
+	const internalCount = Num.sum(internal.length, removedInternal.length)
 	const internalId = `internal:${scope}`
 	return h.div.class("space-y-2").children(
 		GenAiSection(h, state, events, scope, groups, isFilterable),
-		(standard.length > 0 || groups.length === 0) &&
-			AttributesTable(h, state, events, scope, standard, title, isFilterable),
-		internal.length > 0 &&
+		(standard.length > 0 || removedStandard.length > 0 || groups.length === 0) &&
+			AttributesTable(h, state, events, scope, standard, title, isFilterable, removedStandard),
+		internalCount > 0 &&
 			CollapsibleView(
 				h,
 				{
@@ -407,11 +450,22 @@ export const AttributesSection = <M>(
 							className: "transition-transform group-data-[panel-open]:rotate-90",
 						}),
 						"Maple internal (",
-						String(internal.length),
+						String(internalCount),
 						")",
 					],
 				},
-				[AttributesTable(h, state, events, scope, internal, "Maple internal", isFilterable)],
+				[
+					AttributesTable(
+						h,
+						state,
+						events,
+						scope,
+						internal,
+						"Maple internal",
+						isFilterable,
+						removedInternal,
+					),
+				],
 			),
 	)
 }
@@ -423,23 +477,31 @@ const EventAttributes = <M>(
 	eventId: string,
 	attributes: Readonly<Record<string, string>>,
 ) => {
-	const entries = Rec.toEntries(attributes)
+	const removed = removedKeysOf(attributes)
+	const entries = Arr.filter(
+		Rec.toEntries(attributes),
+		([key]) => key !== REDACTED_KEYS_ATTRIBUTE && !removed.includes(key),
+	)
 	return (
-		entries.length > 0 &&
+		(entries.length > 0 || removed.length > 0) &&
 		KeyValueList(h, { className: "gap-0.5 text-2xs" }).children(
 			Arr.map(entries, ([key, value]) => {
 				const id = `${eventId}:attr:${key}`
-				return KeyValue(
-					h,
-					{
-						label: key,
-						mono: true,
-						wrap: true,
-						copy: { status: statusOf(state, id), onCopy: events.clickedCopy(id, value) },
-					},
-					[value],
-				)
+				const hidden = wholeRedaction(value)
+				return Option.isSome(hidden)
+					? KeyValue(h, { label: key, mono: true }, [RedactedChip(h, hidden.value.kind)])
+					: KeyValue(
+							h,
+							{
+								label: key,
+								mono: true,
+								wrap: true,
+								copy: { status: statusOf(state, id), onCopy: events.clickedCopy(id, value) },
+							},
+							hasRedaction(value) ? RedactedText(h, value) : [value],
+						)
 			}),
+			Arr.map(removed, (key) => KeyValue(h, { label: key, mono: true }, [RemovedChip(h)])),
 		)
 	)
 }
@@ -480,7 +542,7 @@ const StackTrace = <M>(
 				.class(
 					"mt-1 max-h-80 overflow-auto rounded-sm bg-surface-sunken p-2 font-mono text-3xs leading-relaxed",
 				)
-				.children(stacktrace),
+				.children(hasRedaction(stacktrace) ? RedactedText(h, stacktrace) : [stacktrace]),
 	)
 }
 
@@ -525,7 +587,11 @@ const EventRow = <M>(
 		described.message !== undefined &&
 			h.p
 				.class("font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]")
-				.children(described.message),
+				.children(
+					hasRedaction(described.message)
+						? RedactedText(h, described.message)
+						: [described.message],
+				),
 		described.stacktrace !== undefined && StackTrace(h, state, events, eventId, described.stacktrace),
 		EventAttributes(h, state, events, eventId, described.attributes),
 	)
@@ -547,6 +613,197 @@ export const SpanEventsSection = <M>(
 				Arr.map(spanEvents, (event, index) => EventRow(h, state, events, event, index)),
 			),
 		)
+
+const copyOf = <M>(state: SpanPanelViewState, events: SpanPanelViewEvents<M>, id: string, value: string) => ({
+	status: statusOf(state, id),
+	onCopy: events.clickedCopy(id, value),
+})
+
+const LinkRow = <M>(
+	h: Html.H<M>,
+	state: SpanPanelViewState,
+	events: SpanPanelViewEvents<M>,
+	link: SpanLinkData,
+	index: number,
+	onOpen: (link: SpanLinkData) => M,
+) => {
+	const linkId = `link:${index}`
+	return h.li.class("space-y-1 p-2").children(
+		KeyValueList(h, { className: "gap-0.5 text-2xs" }).children(
+			KeyValue(h, { label: "Trace ID", mono: true }, [
+				TextLinkButton(h, {
+					tone: "foreground",
+					isMono: true,
+					className: "underline decoration-dotted",
+				})
+					.attrs({
+						title: "Open this trace at the linked span",
+						"aria-label": `Open linked span ${link.spanId} in trace ${link.traceId}`,
+					})
+					.on("click", onOpen(link))
+					.children(link.traceId),
+			]),
+			KeyValue(
+				h,
+				{
+					label: "Span ID",
+					mono: true,
+					copy: copyOf(state, events, `${linkId}:span`, link.spanId),
+				},
+				[link.spanId],
+			),
+			link.traceState !== "" &&
+				KeyValue(
+					h,
+					{
+						label: "Trace state",
+						mono: true,
+						wrap: true,
+						copy: copyOf(state, events, `${linkId}:state`, link.traceState),
+					},
+					[link.traceState],
+				),
+		),
+		EventAttributes(h, state, events, linkId, link.attributes),
+	)
+}
+
+/**
+ * The spans this span links to (a message's producer, a batch's members), each with the link's
+ * own attributes; a row's trace id opens that trace at the linked span. Nothing without links.
+ */
+export const SpanLinksSection = <M>(
+	h: Html.H<M>,
+	state: SpanPanelViewState,
+	events: SpanPanelViewEvents<M>,
+	links: ReadonlyArray<SpanLinkData>,
+	onOpen: (link: SpanLinkData) => M,
+) =>
+	links.length > 0 &&
+	h.div
+		.class("space-y-1")
+		.children(
+			Heading(h, { level: 4, variant: "label" }).children("Links (", String(links.length), ")"),
+			DividedList(h, { as: "ul" }).children(
+				Arr.map(links, (link, index) => LinkRow(h, state, events, link, index, onOpen)),
+			),
+		)
+
+const LinkingSpanRow = <M>(
+	h: Html.H<M>,
+	state: SpanPanelViewState,
+	events: SpanPanelViewEvents<M>,
+	link: LinkingSpanData,
+	index: number,
+	timeZone: string,
+	onOpen: (link: LinkingSpanData) => M,
+) =>
+	h.li.class("space-y-1 p-2").children(
+		KeyValueList(h, { className: "gap-0.5 text-2xs" }).children(
+			KeyValue(h, { label: "Span" }, [link.spanName]),
+			KeyValue(h, { label: "Service" }, [
+				ServiceLabel(h, { serviceName: link.serviceName, dot: "sm", size: "2xs" }),
+			]),
+			KeyValue(h, { label: "Trace ID", mono: true }, [
+				TextLinkButton(h, {
+					tone: "foreground",
+					isMono: true,
+					className: "underline decoration-dotted",
+				})
+					.attrs({
+						title: "Open this trace at the linking span",
+						"aria-label": `Open linking span ${link.spanId} in trace ${link.traceId}`,
+					})
+					.on("click", onOpen(link))
+					.children(link.traceId),
+			]),
+			KeyValue(
+				h,
+				{
+					label: "Span ID",
+					mono: true,
+					copy: copyOf(state, events, `linked-from:${index}:span`, link.spanId),
+				},
+				[link.spanId],
+			),
+			KeyValue(h, { label: "Started" }, [
+				Timestamp(h, { value: link.startTime, timeZone, withMilliseconds: true }),
+			]),
+		),
+	)
+
+/**
+ * The spans whose links name this span (a message's consumers, the batch a request joined),
+ * newest first; a row's trace id opens that trace at the linking span. Nothing without any, and
+ * nothing while the lookup runs or after it failed: the span's own detail does not wait on it.
+ */
+export const SpanLinkedFromSection = <M>(
+	h: Html.H<M>,
+	state: SpanPanelViewState,
+	events: SpanPanelViewEvents<M>,
+	linkedFrom: SpanLinkedFrom | undefined,
+	timeZone: string,
+	onOpen: (link: LinkingSpanData) => M,
+) =>
+	linkedFrom !== undefined &&
+	linkedFrom.spans.length > 0 &&
+	h.div
+		.class("space-y-1")
+		.children(
+			Heading(h, { level: 4, variant: "label" }).children(
+				"Linked from (",
+				String(linkedFrom.spans.length),
+				linkedFrom.truncated ? "+" : "",
+				")",
+			),
+			DividedList(h, { as: "ul" }).children(
+				Arr.map(linkedFrom.spans, (link, index) =>
+					LinkingSpanRow(h, state, events, link, index, timeZone, onOpen),
+				),
+			),
+		)
+
+const SCOPE_ID = "scope"
+
+/** The instrumentation library that made the span; nothing when the SDK named none. */
+export const SpanScopeSection = <M>(
+	h: Html.H<M>,
+	state: SpanPanelViewState,
+	events: SpanPanelViewEvents<M>,
+	scope: SpanScopeData | undefined,
+) => {
+	if (scope === undefined) return false
+	const fields = Arr.filter(
+		[
+			{ label: "Name", id: "name", value: scope.name },
+			{ label: "Version", id: "version", value: scope.version },
+			{ label: "Schema URL", id: "schema-url", value: scope.schemaUrl },
+		],
+		(field) => field.value !== "",
+	)
+	if (fields.length === 0 && Rec.isEmptyReadonlyRecord(scope.attributes)) return false
+	return h.div.class("space-y-1").children(
+		Heading(h, { level: 4, variant: "label" }).children("Instrumentation scope"),
+		h.div.class("rounded-md border p-2 space-y-1").children(
+			fields.length > 0 &&
+				KeyValueList(h, { className: "gap-0.5 text-2xs" }).children(
+					Arr.map(fields, (field) =>
+						KeyValue(
+							h,
+							{
+								label: field.label,
+								mono: true,
+								wrap: true,
+								copy: copyOf(state, events, `${SCOPE_ID}:${field.id}`, field.value),
+							},
+							[field.value],
+						),
+					),
+				),
+			EventAttributes(h, state, events, SCOPE_ID, scope.attributes),
+		),
+	)
+}
 
 const COLLAPSED_LINES = 3
 const LINE_HEIGHT = 1.625
@@ -639,7 +896,9 @@ export const SpanErrorSection = <M>(
 									"overflow-hidden [mask-image:linear-gradient(to_bottom,black_calc(100%-1.25em),transparent)]",
 							),
 							style: isClamped
-								? styleText({ "max-height": `${COLLAPSED_LINES * LINE_HEIGHT}em` })
+								? styleText({
+										"max-height": `${Num.multiply(COLLAPSED_LINES, LINE_HEIGHT)}em`,
+									})
 								: undefined,
 						})
 						.children(

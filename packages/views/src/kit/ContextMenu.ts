@@ -1,14 +1,11 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Command, Component, Mount, UiSchema } from "@effect/ui"
-import { Html, HtmlCommand } from "@effect/ui/html"
-import { Array as Arr, Duration, Effect, Option, Schema, Stream } from "effect"
-import { Point, subPopupId } from "../ui/context-menu.helpers"
-import { popupId } from "../ui/overlay/popup-state.helpers"
-import { anchoredPopup } from "../ui/overlay/anchored"
-import { Align, positionDefaults, Side } from "../ui/overlay/position"
-import { liftToTopLayer } from "../ui/overlay/top-layer"
-import { isRovingKey, nextIndex } from "../ui/overlay/roving"
+import { Command, Component, Mount, UiSchema } from "effect/ui"
+import { Html, HtmlCommand } from "effect/ui/html"
+import { Number as Num, Array as Arr, Duration, Effect, Option, Schema, Stream } from "effect"
+import { popupId } from "./overlay/popup-state.helpers"
+import { anchoredPopup } from "./overlay/anchored"
+import { Align, positionDefaults, Side } from "./overlay/position"
+import { liftToTopLayer } from "./overlay/top-layer"
+import { isRovingKey, nextIndex } from "./overlay/roving"
 import { typeaheadMatch } from "./Menu"
 import {
 	closing,
@@ -22,15 +19,25 @@ import {
 	waitForEnter,
 	waitForExit,
 } from "./presence"
-
 // Base UI `ContextMenu` (Effect UI), the behaviour of `../ui/context-menu`: a headless component
 // whose parts add handlers, refs and mounts to the markup `ContextMenuView` draws. A right-click
 // on the trigger opens a menu at the pointer; arrows, Home/End and typeahead move the highlight,
 // Enter, Space or a click picks an item; Escape and a press outside close it.
-
-export { itemId, Point, subItemId, subPopupId } from "../ui/context-menu.helpers"
-
 /** An entry the highlight can land on, with its text for typeahead (`undefined`: none). */
+
+/**
+ * Base UI `ContextMenu` (`@maple/ui/context-menu`): a right-click on the trigger opens a menu at
+ * the pointer (fixed, side right, align start, offset 4); arrows move the highlight, Enter or a
+ * click picks an item, Escape and a press outside close it. `context-menu-view.ts` renders it.
+ */
+
+export const Point = Schema.Struct({ x: Schema.Number, y: Schema.Number })
+export type Point = typeof Point.Type
+
+export const itemId = (id: string, index: number): string => `${id}-item-${index}`
+export const subItemId = (id: string, index: number): string => `${id}-sub-item-${index}`
+export const subPopupId = (id: string): string => `${id}-sub-popup`
+
 export const ContextMenuKeyEntry = Schema.Struct({
 	isEnabled: Schema.Boolean,
 	label: Schema.optionalKey(Schema.String),
@@ -182,7 +189,7 @@ const pressMenuKey = (
 	return Option.match(match.index, {
 		onNone: () => step({ ...model, typeahead: "" }),
 		onSome: (index) => {
-			const generation = model.typeaheadGeneration + 1
+			const generation = Num.increment(model.typeaheadGeneration)
 			const next = highlight(
 				{ ...model, typeahead: match.buffer, typeaheadGeneration: generation },
 				index,

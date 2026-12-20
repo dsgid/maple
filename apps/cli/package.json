@@ -1,6 +1,6 @@
 {
 	"name": "@maple/cli",
-	"version": "0.6.3",
+	"version": "0.7.1",
 	"private": true,
 	"bin": {
 		"maple": "./src/bin.ts"
@@ -20,6 +20,7 @@
 		"@maple/domain": "workspace:*",
 		"@maple/eventing-core": "workspace:*",
 		"@maple/local-server": "workspace:*",
+		"@maple/primitives": "workspace:*",
 		"@maple/promql": "workspace:*",
 		"@maple/query-engine": "workspace:*",
 		"@maple/sourcemaps": "workspace:*",
@@ -27,10 +28,10 @@
 	},
 	"devDependencies": {
 		"@effect/vitest": "catalog:effect",
+		"@maple/oracle": "workspace:*",
 		"@maple/query-engine-integrations": "workspace:*",
 		"@types/bun": "^1.4.5",
 		"@types/node": "catalog:tooling",
-		"fast-check": "^4.11.0",
 		"typescript": "catalog:tooling",
 		"vitest": "catalog:"
 	}

@@ -1,4 +1,4 @@
-import { Array as Arr, Effect, Option, Record as Rec, String as Str } from "effect"
+import { Number as Num, Array as Arr, Effect, Option, Record as Rec, String as Str } from "effect"
 import type { HttpClient } from "effect/http"
 import type { ClickHouseDataSourceConfig, DataSourceDriverError } from "@maple/domain/data-sources"
 import { DEFAULT_LIMITS } from "../../limits"
@@ -54,7 +54,7 @@ export const parseGrants = (lines: ReadonlyArray<string>): GrantFindings => {
 export const grantWarnings = (findings: GrantFindings): ReadonlyArray<string> => {
 	if (findings.writes.length > 0) {
 		const shown = Arr.join(Arr.take(findings.writes, 3), ", ")
-		const more = findings.writes.length > 3 ? ` and ${findings.writes.length - 3} more` : ""
+		const more = findings.writes.length > 3 ? ` and ${Num.subtract(findings.writes.length, 3)} more` : ""
 		return [`This user can write (${shown}${more}). Maple only reads, but a read-only user is safer.`]
 	}
 	if (findings.roles.length > 0) {
@@ -69,7 +69,7 @@ export const READ_ONLY_PROFILE =
 	"This user's profile is read-only, so ClickHouse refuses Maple's per-query time and memory limits. Maple still caps rows, bytes and time on its side; set max_execution_time and max_memory_usage on the profile so long queries also stop on the server."
 
 export const PLAIN_HTTP =
-	"This URL uses http, so the password travels unencrypted. Use https (usually port 8443)."
+	"This URL uses http, so query text and results travel unencrypted. Use https (usually port 8443)."
 
 const UNKNOWN_GRANTS =
 	"Maple could not read this user's grants to check whether it can write. Maple only reads, but a read-only user is safer."

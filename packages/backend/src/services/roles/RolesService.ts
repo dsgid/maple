@@ -21,6 +21,7 @@ import {
 } from "@maple/domain/http"
 import * as Policy from "@maple/domain/policy"
 import {
+	Number as Num,
 	Array as Arr,
 	Clock,
 	Context,
@@ -78,6 +79,11 @@ export interface MemberRoleChange {
 	readonly member: MemberRoleResponse
 }
 
+export interface SettledMembership {
+	readonly permissions: ReadonlyArray<Policy.Permission>
+	readonly namespaces?: ReadonlyArray<string> | undefined
+}
+
 export interface RolesServiceApi {
 	readonly list: (tenant: RolesTenant) => Effect.Effect<RoleListResponse, RolesUnavailableError>
 	/** Every member with what their membership grants, for any member to name and pick people. */
@@ -120,7 +126,7 @@ export interface RolesServiceApi {
 		orgId: OrgId,
 		userId: UserId,
 		held: Policy.MembershipRoleMetadata,
-	) => Effect.Effect<ReadonlyArray<Policy.Permission>, RolesUnavailableError>
+	) => Effect.Effect<SettledMembership, RolesUnavailableError>
 }
 
 /** How many times a write to the definitions is tried while other writes keep landing first. */
@@ -390,7 +396,7 @@ const make = Effect.gen(function* () {
 			const { next, result } = yield* edit(roles)
 			const latest = yield* clerk.customRoles(orgId)
 			if (latest.version !== version) return yield* concurrentEdit
-			yield* clerk.writeCustomRoles(orgId, { version: version + 1, roles: next })
+			yield* clerk.writeCustomRoles(orgId, { version: Num.increment(version), roles: next })
 			const stored = yield* clerk.customRoles(orgId)
 			const differing = disagreeing(next, stored.roles)
 			if (Arr.some(disagreeing(roles, next), (roleId) => Arr.contains(differing, roleId))) {
@@ -400,7 +406,7 @@ const make = Effect.gen(function* () {
 				return yield* concurrentEdit
 			}
 			return result
-		}).pipe(Effect.retry({ times: MAX_EDIT_ATTEMPTS - 1, while: isConcurrentEdit }))
+		}).pipe(Effect.retry({ times: Num.decrement(MAX_EDIT_ATTEMPTS), while: isConcurrentEdit }))
 
 	// Twelve base-36 digits: [a-z0-9].
 	const newRoleId = Effect.map(
@@ -414,8 +420,15 @@ const make = Effect.gen(function* () {
 			),
 	)
 
-	const demote = (orgId: OrgId, userId: UserId, grants: Policy.Grants) =>
-		revocation.demoteMembership(orgId, userId, grants).pipe(Effect.mapError(revocationUnavailable))
+	const demote = (
+		orgId: OrgId,
+		userId: UserId,
+		grants: Policy.Grants,
+		namespaces?: ReadonlyArray<string>,
+	) =>
+		revocation
+			.demoteMembership(orgId, userId, grants, namespaces)
+			.pipe(Effect.mapError(revocationUnavailable))
 
 	/**
 	 * Move one member. The membership metadata is written before Clerk's role becomes `org:custom`,
@@ -431,7 +444,7 @@ const make = Effect.gen(function* () {
 				yield* clerk.setMembershipCustomRole(orgId, userId, target.metadata)
 				yield* clerk.setMembershipRole(orgId, userId, target.clerkKey)
 			}
-			yield* demote(orgId, userId, target.grants)
+			yield* demote(orgId, userId, target.grants, target.metadata?.namespaces)
 		})
 
 	/**
@@ -466,6 +479,8 @@ const make = Effect.gen(function* () {
 					"maple.role.holders_rewritten": stale.length,
 					"maple.role.holders_redemoted": rewritten.length,
 				})
+				const demoteHolder = (holder: RoleMembership) =>
+					demote(orgId, holder.userId, target.grants, target.metadata.namespaces)
 				// One holder Clerk refuses must not leave the rest on the old codes: each is retried on
 				// its own, every one is tried, and only then does a failure fail the pass.
 				const results = yield* Effect.forEach(
@@ -473,9 +488,9 @@ const make = Effect.gen(function* () {
 						...Arr.map(stale, (holder) =>
 							clerk
 								.setMembershipCustomRole(orgId, holder.userId, target.metadata)
-								.pipe(Effect.andThen(demote(orgId, holder.userId, target.grants))),
+								.pipe(Effect.andThen(demoteHolder(holder))),
 						),
-						...Arr.map(rewritten, (holder) => demote(orgId, holder.userId, target.grants)),
+						...Arr.map(rewritten, demoteHolder),
 					],
 					(settle) => Effect.result(settle.pipe(Effect.retry(HOLDER_RETRY))),
 					{ concurrency: 4 },
@@ -525,14 +540,14 @@ const make = Effect.gen(function* () {
 	) {
 		const passes = yield* Ref.make(0)
 		const settledPass = Effect.gen(function* () {
-			yield* Ref.update(passes, (count) => count + 1)
+			yield* Ref.update(passes, (count) => Num.increment(count))
 			const result = yield* reconcilePass(orgId, roleId, orphansTo, redoDemotions === true)
 			const { roles } = yield* clerk.customRoles(orgId)
 			const now = Arr.findFirst(roles, (candidate) => candidate.id === roleId)
 			return sameStoredRole(now, result.role) ? result : yield* concurrentEdit
 		})
 		const result = yield* settledPass.pipe(
-			Effect.retry({ times: MAX_RECONCILE_PASSES - 1, while: isConcurrentEdit }),
+			Effect.retry({ times: Num.decrement(MAX_RECONCILE_PASSES), while: isConcurrentEdit }),
 			Effect.tapError((error) =>
 				isConcurrentEdit(error)
 					? Effect.logWarning("Role holders did not settle while the role kept changing").pipe(
@@ -707,7 +722,7 @@ const make = Effect.gen(function* () {
 		)
 		// Members put on the role while it was removed follow the others, to nothing if none was named.
 		const late = yield* reconcileHolders(tenant.orgId, roleId, reassignTo)
-		const moved = holders.length + late.holders
+		const moved = Num.sum(holders.length, late.holders)
 		// The target may have changed, or gone, while its new members arrived.
 		if (reassignTo?._tag === "Custom" && moved > 0) {
 			const settled = yield* reconcileHolders(tenant.orgId, reassignTo.id, undefined)
@@ -775,13 +790,16 @@ const make = Effect.gen(function* () {
 		if (Option.isNone(role)) {
 			yield* Effect.annotateCurrentSpan({ "maple.role.settled": "cleared" })
 			yield* clerk.setMembershipCustomRole(orgId, userId, null)
-			return []
+			return { permissions: [] } satisfies SettledMembership
 		}
 		if (!carries(held, role.value)) {
 			yield* Effect.annotateCurrentSpan({ "maple.role.settled": "rewritten" })
 			yield* clerk.setMembershipCustomRole(orgId, userId, customTarget(role.value).metadata)
 		}
-		return Policy.decodeCustomPermissions(role.value.permissions)
+		return {
+			permissions: Policy.decodeCustomPermissions(role.value.permissions),
+			...(role.value.namespaces === undefined ? undefined : { namespaces: role.value.namespaces }),
+		} satisfies SettledMembership
 	})
 
 	const settleMembership: RolesServiceApi["settleMembership"] = (orgId, userId, held) =>

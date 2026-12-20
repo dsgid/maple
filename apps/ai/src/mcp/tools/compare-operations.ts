@@ -12,7 +12,7 @@ import {
 import { countOf, formatDurationFromMs, formatNumber, formatPercent, truncate } from "../lib/format"
 import * as P from "../lib/params"
 import { doc } from "../lib/tool-doc"
-import { Effect, Schema, Array as Arr, String as Str } from "effect"
+import { Number as Num, Effect, Schema, Array as Arr, String as Str } from "effect"
 import { CompareOperationsOutput } from "@maple/domain/mcp-outputs"
 import { compareOperations } from "@maple/query-engine/observability"
 
@@ -35,7 +35,7 @@ export function registerCompareOperationsTool(server: McpToolRegistrar) {
 		parameters: Schema.Struct({
 			service: P.text("The service (exact `service.name`)"),
 			since_deploy: P.optionalFlag(
-				"Compare the hour after the service's newest deploy (up to now) with the same length before it. The deploy is the newest version's first span; after a rollback to an older version, pass around_time instead. Overrides the period bounds",
+				"Compare the hour after the service's newest deploy (up to now) with the same length before it. Use around_time for rollbacks, mixed revision and version-only histories, or first observations at the trace retention boundary. Omit other period bounds",
 			),
 			around_time: P.optionalTimestamp(
 				"Compare the 30 minutes before this time with the 30 minutes after it; overrides the four period bounds",
@@ -112,7 +112,7 @@ export function registerCompareOperationsTool(server: McpToolRegistrar) {
 					"Deploy",
 					output.deploy === undefined
 						? undefined
-						: `${Str.slice(0, 7)(output.deploy.commitSha)} in ${output.deploy.environment}, first seen ${output.deploy.firstSeen}`,
+						: `${output.deploy.serviceVersion ?? Str.slice(0, 7)(output.deploy.commitSha)} in ${output.deploy.environment}, first seen ${output.deploy.firstSeen}`,
 				],
 				["Before", w(output.before)],
 				["After", w(output.after)],
@@ -176,7 +176,7 @@ export function registerCompareOperationsTool(server: McpToolRegistrar) {
 									environment: output.environment,
 									span_name: lead.operation,
 									...(Arr.contains(lead.flags, "slower")
-										? { min_duration_ms: Math.round(lead.after.p95Ms) }
+										? { min_duration_ms: Num.round(lead.after.p95Ms, 0) }
 										: undefined),
 									...(Arr.contains(lead.flags, "errors_up")
 										? { has_error: true }

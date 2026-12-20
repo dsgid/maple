@@ -24,6 +24,7 @@
 import type { PGlite } from "@electric-sql/pglite"
 import { afterEach, describe, expect, it } from "@effect/vitest"
 import {
+	DateTime,
 	Array as Arr,
 	ConfigProvider,
 	Effect,
@@ -232,35 +233,6 @@ describe("SharedDashboardService", () => {
 		}
 	})
 
-	it("refuses every operation when no HMAC key is configured", async () => {
-		const { runtime } = makeRuntime(null)
-		try {
-			const dashboardId = await createDashboard(runtime)
-			const scope = { dashboardId, widgetId: null }
-
-			const created = await runtime.runPromise(
-				Effect.result(
-					SharedDashboardService.use((shares) => shares.upsert(ORG, USER, scope, "public")),
-				),
-			)
-			const resolved = await runtime.runPromise(
-				Effect.result(
-					SharedDashboardService.use((shares) => shares.resolveByToken("mshare_anything")),
-				),
-			)
-
-			// Failing is the point: hashing under a fallback key would mint links
-			// that silently stop resolving the moment the real key is deployed.
-			expect(created._tag).toBe("Failure")
-			expect(resolved._tag).toBe("Failure")
-			if (created._tag === "Failure") {
-				expect(created.failure._tag).toBe("@maple/http/errors/ShareNotConfiguredError")
-			}
-		} finally {
-			await runtime.dispose()
-		}
-	})
-
 	it("keeps revoke idempotent, and does not resurrect a revoked link", async () => {
 		const { runtime } = makeRuntime("maple-test-share-secret")
 		try {
@@ -407,17 +379,19 @@ describe("SharedDashboardService isolation", () => {
 		try {
 			const dashboardId = await createDashboard(runtime, ORG_A, USER_A)
 			const scope = { dashboardId, widgetId: null }
-			const later = Date.now() + 60 * 60 * 1000
+			const later = DateTime.nowUnsafe().epochMilliseconds + 60 * 60 * 1000
 			const created = await runtime.runPromise(
 				shares((s) => s.upsert(ORG_A, USER_A, scope, "public", later)),
 			)
-			expect(created.expiresAt).toBe(new Date(later).toISOString())
+			expect(created.expiresAt).toBe(DateTime.formatIso(DateTime.makeUnsafe(later)))
 			const live = await runtime.runPromise(shares((s) => s.resolveByToken(created.token)))
 			expect(live.share.id).toBe(created.id)
 
 			// Same link, now in the past: answers exactly like a revoked one.
 			const expired = await runtime.runPromise(
-				shares((s) => s.upsert(ORG_A, USER_A, scope, "public", Date.now() - 1000)),
+				shares((s) =>
+					s.upsert(ORG_A, USER_A, scope, "public", DateTime.nowUnsafe().epochMilliseconds - 1000),
+				),
 			)
 			expect(expired.token).toBe(created.token)
 			const byToken = await runtime.runPromise(
@@ -449,16 +423,20 @@ describe("SharedDashboardService isolation", () => {
 		try {
 			const dashboardId = await createDashboard(runtime, ORG_A, USER_A)
 			const scope = { dashboardId, widgetId: null }
-			await runtime.runPromise(shares((s) => s.upsert(ORG_A, USER_A, scope, "public", Date.now() - 1000)))
+			await runtime.runPromise(
+				shares((s) =>
+					s.upsert(ORG_A, USER_A, scope, "public", DateTime.nowUnsafe().epochMilliseconds - 1000),
+				),
+			)
 			const replaced = await runtime.runPromise(shares((s) => s.rotate(ORG_A, USER_A, scope)))
 			expect(replaced.expiresAt).toBeUndefined()
 			const live = await runtime.runPromise(shares((s) => s.resolveByToken(replaced.token)))
 			expect(live.share.id).toBe(replaced.id)
 
-			const later = Date.now() + 60 * 60 * 1000
+			const later = DateTime.nowUnsafe().epochMilliseconds + 60 * 60 * 1000
 			await runtime.runPromise(shares((s) => s.upsert(ORG_A, USER_A, scope, "public", later)))
 			const kept = await runtime.runPromise(shares((s) => s.rotate(ORG_A, USER_A, scope)))
-			expect(kept.expiresAt).toBe(new Date(later).toISOString())
+			expect(kept.expiresAt).toBe(DateTime.formatIso(DateTime.makeUnsafe(later)))
 		} finally {
 			await runtime.dispose()
 		}

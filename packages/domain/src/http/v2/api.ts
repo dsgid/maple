@@ -4,6 +4,7 @@ import { V2AlertDestinationsApiGroup } from "./alert-destinations"
 import { V2AnomaliesApiGroup } from "./anomalies"
 import { V2AlertIncidentsApiGroup } from "./alert-incidents"
 import { V2EscalationChainsApiGroup } from "./escalation-chains"
+import { V2AlertFlowRunsApiGroup, V2AlertFlowsApiGroup } from "./alert-flows"
 import { V2OnCallOverviewApiGroup, V2WidgetOnCallApiGroup } from "./oncall-overview"
 import { V2OnCallSchedulesApiGroup } from "./oncall-schedules"
 import { V2AlertSilencesApiGroup } from "./alert-silences"
@@ -12,6 +13,7 @@ import { V2AlertRulesApiGroup } from "./alert-rules"
 import { V2ApiKeysApiGroup } from "./api-keys"
 import { V2AttributeMappingsApiGroup } from "./attribute-mappings"
 import { V2SourceMapsApiGroup } from "./source-maps"
+import { V2DeploymentsApiGroup } from "./deployments"
 import { V2AuditLogApiGroup } from "./audit-log"
 import { V2DashboardsApiGroup } from "./dashboards"
 import { V2DataSourcesApiGroup } from "./data-sources"
@@ -26,6 +28,7 @@ import { V2PlanetScaleIntegrationsApiGroup } from "./integrations-planetscale"
 import { V2ErrorIssuesApiGroup } from "./error-issues"
 import { V2InvestigationsApiGroup } from "./investigations"
 import { V2AgentFeedbackApiGroup } from "./agent-feedback"
+import { V2SmartAlertsApiGroup } from "./smart-alerts"
 import { V2MobileDevicesApiGroup } from "./mobile-devices"
 import { V2McpConnectionsApiGroup } from "./mcp-connections"
 import { V2OnboardingChecklistApiGroup } from "./onboarding-checklist"
@@ -108,6 +111,8 @@ const v2Groups = HttpApi.make("MapleApiV2")
 	.add(V2AlertDestinationsApiGroup)
 	.add(V2AlertIncidentsApiGroup)
 	.add(V2EscalationChainsApiGroup)
+	.add(V2AlertFlowsApiGroup)
+	.add(V2AlertFlowRunsApiGroup)
 	.add(V2OnCallSchedulesApiGroup)
 	.add(V2OnCallOverviewApiGroup)
 	.add(V2AlertSilencesApiGroup)
@@ -121,6 +126,7 @@ const v2Groups = HttpApi.make("MapleApiV2")
 	.add(V2ErrorIssuesApiGroup)
 	.add(V2AttributeMappingsApiGroup)
 	.add(V2SourceMapsApiGroup)
+	.add(V2DeploymentsApiGroup)
 	.add(V2DataSourcesApiGroup)
 	.add(V2IngestRulesApiGroup)
 	.add(V2AuditLogApiGroup)
@@ -142,6 +148,7 @@ const v2Groups = HttpApi.make("MapleApiV2")
 	.add(V2MobileDevicesApiGroup)
 	.add(V2McpConnectionsApiGroup)
 	.add(V2AgentFeedbackApiGroup)
+	.add(V2SmartAlertsApiGroup)
 	.add(V2SessionReplaysApiGroup)
 	.add(V2UsersApiGroup)
 	.add(V2TracesApiGroup)

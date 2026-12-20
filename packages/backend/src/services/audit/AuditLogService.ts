@@ -6,6 +6,7 @@ import type { ActorId, ApiKeyId, OrgId, UserId } from "@maple/primitives"
 import { AuditLogEntryId as AuditLogEntryIdSchema } from "@maple/primitives"
 import * as CH from "@maple/query-engine/ch"
 import {
+	Number as Num,
 	Clock,
 	Context,
 	DateTime,
@@ -26,6 +27,7 @@ import { WarehouseQueryService } from "@maple/backend/services/warehouse/Warehou
 import { AuditTrailService } from "@maple/backend/services/audit-trail/AuditTrailService"
 import { mapleAuditTrailEvents } from "@maple/backend/services/audit-trail/providers/maple"
 import { type AuditAction, auditResourceFields, type AuditResourceIdOption } from "./audit-actions"
+import { type AuditActorRef, auditAttribution, impersonationMetadata } from "./audit-attribution"
 import {
 	AuditLogEvent,
 	type AuditLogEntry,
@@ -81,14 +83,7 @@ const reportDropped = (event: AuditLogEvent, error: AuditQueueSendError) =>
 const toPersistenceError = (error: { readonly _tag: string; readonly message?: string }) =>
 	new AuditLogPersistenceError({ message: error.message ?? error._tag, cause: error })
 
-/** The credential-holder behind an audited action, as known at the call site. */
-export interface AuditActorRef {
-	readonly type: AuditActorType
-	readonly userId?: UserId
-	readonly apiKeyId?: ApiKeyId
-	readonly actorId?: ActorId
-	readonly label?: string
-}
+export type { AuditActorRef }
 
 export type AuditLogRecordInput<A extends AuditAction = AuditAction> = {
 	readonly orgId: OrgId
@@ -124,6 +119,8 @@ export interface AuditLogListFilters {
 	readonly requestId?: string
 	readonly sinceMs?: number
 	readonly untilMs?: number
+	/** Keyset cursor: only entries that sort after this `(occurredAtMs, id)`, newest first. */
+	readonly before?: { readonly occurredAtMs: number; readonly id: string }
 	/** Leave out actions ending in any of these, before the limit; see {@link AUDIT_ACCESS_ACTION_SUFFIXES}. */
 	readonly excludeActionSuffixes?: ReadonlyArray<string>
 	/**
@@ -232,6 +229,8 @@ const actionSuffixOpts = (filters: AuditLogListFilters) => {
 const listQueryInputs = (orgId: OrgId, filters: AuditLogListFilters) => {
 	const since = filters.sinceMs === undefined ? undefined : DateTime.makeUnsafe(filters.sinceMs)
 	const until = filters.untilMs === undefined ? undefined : DateTime.makeUnsafe(filters.untilMs)
+	const beforeOccurredAt =
+		filters.before === undefined ? undefined : DateTime.makeUnsafe(filters.before.occurredAtMs)
 	const opts: CH.AuditLogEntriesOpts = {
 		actorType: filters.actorType !== undefined,
 		userId: filters.userId !== undefined,
@@ -246,6 +245,7 @@ const listQueryInputs = (orgId: OrgId, filters: AuditLogListFilters) => {
 		requestId: filters.requestId !== undefined,
 		since: since !== undefined,
 		until: until !== undefined,
+		before: filters.before !== undefined,
 		...actionSuffixOpts(filters),
 		limit: filters.limit,
 		offset: filters.offset,
@@ -265,6 +265,9 @@ const listQueryInputs = (orgId: OrgId, filters: AuditLogListFilters) => {
 		...(filters.requestId !== undefined ? { requestId: filters.requestId } : undefined),
 		...(since !== undefined ? { since } : undefined),
 		...(until !== undefined ? { until } : undefined),
+		...(beforeOccurredAt !== undefined && filters.before !== undefined
+			? { beforeOccurredAt, beforeId: filters.before.id }
+			: undefined),
 	}
 	return { opts, values }
 }
@@ -432,6 +435,10 @@ export function makeMemoryAuditLog(): AuditLogServiceApi {
 					(filters.requestId === undefined || entry.requestId === filters.requestId) &&
 					(filters.sinceMs === undefined || entry.occurredAt.getTime() >= filters.sinceMs) &&
 					(filters.untilMs === undefined || entry.occurredAt.getTime() <= filters.untilMs) &&
+					(filters.before === undefined ||
+						entry.occurredAt.getTime() < filters.before.occurredAtMs ||
+						(entry.occurredAt.getTime() === filters.before.occurredAtMs &&
+							entry.id < filters.before.id)) &&
 					!Arr.some(filters.excludeActionSuffixes ?? [], (suffix) =>
 						Str.endsWith(suffix)(entry.action),
 					) &&
@@ -441,11 +448,11 @@ export function makeMemoryAuditLog(): AuditLogServiceApi {
 					(filters.actionKind !== "access" || isAuditAccessAction(entry.action)),
 			)
 				.sort((a, b) => {
-					const byTime = b.occurredAt.getTime() - a.occurredAt.getTime()
+					const byTime = Num.subtract(b.occurredAt.getTime(), a.occurredAt.getTime())
 					if (byTime !== 0) return byTime
 					return b.id < a.id ? -1 : b.id > a.id ? 1 : 0
 				})
-				.slice(filters.offset, filters.offset + filters.limit),
+				.slice(filters.offset, Num.sum(filters.offset, filters.limit)),
 		)
 	return { record, list }
 }
@@ -491,19 +498,21 @@ export const recordHttpAudit = <A extends AuditAction>(
 		const tenant = yield* CurrentTenant.Context
 		const info = yield* CurrentAuditActor
 		const context = yield* currentRequestForensics
+		const attribution = auditAttribution(tenant, info)
+		const impersonation = impersonationMetadata(tenant.impersonation)
+		const metadata =
+			impersonation === undefined && opts?.metadata === undefined
+				? undefined
+				: { ...opts?.metadata, ...impersonation }
 		// No reference means the request bypassed every auth middleware (internal
 		// tokens, tests). Attribute to the tenant's user rather than inventing a
 		// credential, but do not claim a surface the request may not have used.
 		yield* audit.record({
 			orgId: tenant.orgId,
-			actor: {
-				type: info?.type ?? "user",
-				userId: tenant.userId,
-				...(info?.apiKeyId !== undefined ? { apiKeyId: info.apiKeyId } : undefined),
-			},
-			source: info?.source ?? "dashboard",
+			...attribution,
 			action,
 			...context,
 			...opts,
+			...(metadata !== undefined ? { metadata } : undefined),
 		})
 	})

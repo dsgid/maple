@@ -5,7 +5,7 @@ import { type PackageRef, packageKey } from "@maple/domain/package-advisories"
 import { Effect, Layer, Option, Array as Arr, String as Str } from "effect"
 import { HttpClient, type HttpClientRequest, HttpClientResponse } from "effect/http"
 import fixture from "./__fixtures__/osv.json"
-import { fingerprintOf, MAX_VULNERABILITIES, PackageAdvisoryCatalog } from "./PackageAdvisoryCatalog"
+import { MAX_VULNERABILITIES, PackageAdvisoryCatalog } from "./PackageAdvisoryCatalog"
 
 interface Query {
 	readonly package: { readonly ecosystem: string; readonly name: string }
@@ -94,58 +94,67 @@ const keyOf = (name: string) => {
 }
 
 describe("PackageAdvisoryCatalog", () => {
-	it.effect("answers every package in one batch, reads each vulnerability once and caches it", () => {
-		const fake: FakeOsv = { requests: [] }
-		return Effect.gen(function* () {
-			const catalog = yield* PackageAdvisoryCatalog
-			const { byPackage: first } = yield* catalog.advisories([...refs, ...refs])
-			assert.deepStrictEqual(
-				Arr.map(first.get(keyOf("minimist")) ?? [], (advisory) => [
-					advisory.id,
-					advisory.severity,
-					advisory.fixedIn,
-				]),
-				[["GHSA-xvch-5gv4-984h", "critical", "1.2.6"]],
-			)
-			assert.strictEqual(first.get(keyOf("lodash"))?.length, 6)
-			assert.isFalse(first.has(keyOf("left-pad")))
+	it.effect("answers every package in one batch, reads each vulnerability once and caches it", () =>
+		Effect.gen(function* () {
+			{
+				const fake: FakeOsv = { requests: [] }
+				yield* Effect.gen(function* () {
+					const catalog = yield* PackageAdvisoryCatalog
+					const { byPackage: first } = yield* catalog.advisories([...refs, ...refs])
+					assert.deepStrictEqual(
+						Arr.map(first.get(keyOf("minimist")) ?? [], (advisory) => [
+							advisory.id,
+							advisory.severity,
+							advisory.fixedIn,
+						]),
+						[["GHSA-xvch-5gv4-984h", "critical", "1.2.6"]],
+					)
+					assert.strictEqual(first.get(keyOf("lodash"))?.length, 6)
+					assert.isFalse(first.has(keyOf("left-pad")))
 
-			const batches = Arr.filter(fake.requests, (request) => Str.startsWith("querybatch")(request))
-			const reads = Arr.filter(fake.requests, (request) => Str.startsWith("vuln:")(request))
-			assert.deepStrictEqual(batches, [`querybatch:${refs.length}`])
-			assert.strictEqual(reads.length, new Set(reads).size)
-			assert.strictEqual(reads.length, fixture.vulns.length)
+					const batches = Arr.filter(fake.requests, (request) =>
+						Str.startsWith("querybatch")(request),
+					)
+					const reads = Arr.filter(fake.requests, (request) => Str.startsWith("vuln:")(request))
+					assert.deepStrictEqual(batches, [`querybatch:${refs.length}`])
+					assert.strictEqual(reads.length, new Set(reads).size)
+					assert.strictEqual(reads.length, fixture.vulns.length)
 
-			fake.requests.length = 0
-			const { byPackage: second } = yield* catalog.advisories(refs)
-			assert.deepStrictEqual(fake.requests, [`querybatch:${refs.length}`])
-			assert.deepStrictEqual([...second.keys()], [...first.keys()])
-		}).pipe(Effect.provide(catalogWith(fake)))
-	})
-
-	it.effect("follows a query's next page", () => {
-		const fake: FakeOsv = {
-			requests: [],
-			answer: (query) =>
-				query.package.name !== "lodash"
-					? {}
-					: query.page_token === undefined
-						? { vulns: [{ id: "GHSA-p6mc-m468-83gw", modified: "1" }], next_page_token: "page-2" }
-						: { vulns: [{ id: "GHSA-29mw-wpgm-hmr9", modified: "1" }] },
-		}
-		return Effect.gen(function* () {
-			const catalog = yield* PackageAdvisoryCatalog
-			const { byPackage: advisories } = yield* catalog.advisories(refs)
-			assert.deepStrictEqual(
-				Arr.map(advisories.get(keyOf("lodash")) ?? [], (advisory) => advisory.id).sort(),
-				["GHSA-29mw-wpgm-hmr9", "GHSA-p6mc-m468-83gw"],
-			)
-			assert.deepStrictEqual(
-				Arr.filter(fake.requests, (request) => Str.startsWith("querybatch")(request)),
-				[`querybatch:${refs.length}`, "querybatch:1"],
-			)
-		}).pipe(Effect.provide(catalogWith(fake)))
-	})
+					fake.requests.length = 0
+					const { byPackage: second } = yield* catalog.advisories(refs)
+					assert.deepStrictEqual(fake.requests, [`querybatch:${refs.length}`])
+					assert.deepStrictEqual([...second.keys()], [...first.keys()])
+				}).pipe(Effect.provide(catalogWith(fake)))
+			}
+			{
+				// follows a query's next page
+				const fake: FakeOsv = {
+					requests: [],
+					answer: (query) =>
+						query.package.name !== "lodash"
+							? {}
+							: query.page_token === undefined
+								? {
+										vulns: [{ id: "GHSA-p6mc-m468-83gw", modified: "1" }],
+										next_page_token: "page-2",
+									}
+								: { vulns: [{ id: "GHSA-29mw-wpgm-hmr9", modified: "1" }] },
+				}
+				yield* Effect.gen(function* () {
+					const catalog = yield* PackageAdvisoryCatalog
+					const { byPackage: advisories } = yield* catalog.advisories(refs)
+					assert.deepStrictEqual(
+						Arr.map(advisories.get(keyOf("lodash")) ?? [], (advisory) => advisory.id).sort(),
+						["GHSA-29mw-wpgm-hmr9", "GHSA-p6mc-m468-83gw"],
+					)
+					assert.deepStrictEqual(
+						Arr.filter(fake.requests, (request) => Str.startsWith("querybatch")(request)),
+						[`querybatch:${refs.length}`, "querybatch:1"],
+					)
+				}).pipe(Effect.provide(catalogWith(fake)))
+			}
+		}),
+	)
 
 	it.live("fails as a whole when OSV is down, after retrying", () => {
 		const fake: FakeOsv = { requests: [], failBatch: true }
@@ -175,38 +184,5 @@ describe("PackageAdvisoryCatalog", () => {
 				MAX_VULNERABILITIES,
 			)
 		}).pipe(Effect.provide(catalogWith(fake)))
-	})
-})
-
-describe("fingerprintOf", () => {
-	const lodash: PackageRef = { ecosystem: "npm", name: "lodash", version: "4.17.15" }
-	const leftPad: PackageRef = { ecosystem: "npm", name: "left-pad", version: "1.3.0" }
-	const vuln = (id: string, modified = "2026-01-01T00:00:00Z") => ({ id, modified })
-	const of = (
-		packages: ReadonlyArray<PackageRef>,
-		found: ReadonlyArray<readonly [PackageRef, ReadonlyArray<{ id: string; modified: string }>]>,
-		version = 2,
-	) =>
-		fingerprintOf(
-			{ packages, found: new Map(Arr.map(found, ([ref, v]) => [packageKey(ref), v])) },
-			version,
-		)
-
-	it("is the same for the same answer in any order", () => {
-		assert.strictEqual(
-			of([lodash, leftPad], [[lodash, [vuln("A"), vuln("B")]]]),
-			of([leftPad, lodash], [[lodash, [vuln("B"), vuln("A")]]]),
-		)
-	})
-
-	it("changes with a new advisory, a new modification time, a new package or a parser version", () => {
-		const base = of([lodash], [[lodash, [vuln("A")]]])
-		const variants = [
-			of([lodash], [[lodash, [vuln("A"), vuln("B")]]]),
-			of([lodash], [[lodash, [vuln("A", "2026-02-01T00:00:00Z")]]]),
-			of([lodash, leftPad], [[lodash, [vuln("A")]]]),
-			of([lodash], [[lodash, [vuln("A")]]], 3),
-		]
-		assert.strictEqual(new Set([base, ...variants]).size, 5)
 	})
 })

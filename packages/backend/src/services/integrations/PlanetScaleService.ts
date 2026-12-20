@@ -23,6 +23,7 @@ import {
 } from "@maple/db/tables"
 import * as PlanetScale from "@distilled.cloud/planetscale"
 import {
+	Number as Num,
 	DateTime,
 	Cause,
 	Clock,
@@ -55,7 +56,7 @@ import {
 	PLANETSCALE_DEPLOY_REQUESTS_DATASET,
 	pollStateResult,
 } from "./planetscale/poll-state"
-import { insertPlanetScaleEvent } from "./planetscale/webhook-events"
+import { PlanetScaleWebhookEvents } from "./planetscale/webhook-events"
 import { isolatePollFailure, pollFleet } from "./poll-fleet"
 import { timestampMs } from "@maple/backend/platform/time"
 import { type PollOutcome } from "@maple/backend/services/integrations/integration-sources"
@@ -156,6 +157,10 @@ export interface PlanetScaleListEventsOptions {
 
 export interface PlanetScaleServiceApi {
 	readonly pollAllOrgs: Effect.Effect<PlanetScalePollSummary, IntegrationsPersistenceError>
+	/** Single-org inventory & webhook poll for the Effect Cluster `IntegrationPollerEntity`. */
+	readonly pollOrgById: (
+		orgId: OrgId,
+	) => Effect.Effect<{ readonly active: boolean }, IntegrationsPersistenceError>
 	/** The org's (non-deleted) database inventory, for the API surface. */
 	readonly listDatabases: (
 		orgId: OrgId,
@@ -334,7 +339,7 @@ const parseEventCursor = (
 	const separator = Option.getOrElse(Str.indexOf(":")(cursor), () => -1)
 	if (separator <= 0) return null
 	const occurredAtMs = Number(Str.slice(0, separator)(cursor))
-	const id = Str.slice(separator + 1)(cursor)
+	const id = Str.slice(Num.increment(separator))(cursor)
 	if (!Number.isFinite(occurredAtMs) || id === "") return null
 	return { occurredAtMs, id }
 }
@@ -424,14 +429,7 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 					),
 				)
 
-			/**
-			 * `insertPlanetScaleEvent` is shared with the webhook consumer, which
-			 * runs in a layer that provides `Database` directly. Here the service
-			 * already holds a resolved instance, so re-provide it rather than let the
-			 * requirement leak into every caller's signature.
-			 */
-			const appendTimelineEvent = (input: Parameters<typeof insertPlanetScaleEvent>[0]) =>
-				insertPlanetScaleEvent(input).pipe(Effect.provideService(Database, database))
+			const { append: appendTimelineEvent } = yield* PlanetScaleWebhookEvents.make
 
 			const recordInventoryResult = Effect.fn("PlanetScaleService.recordInventoryResult")(function* (
 				lease: PollStateLease,
@@ -492,7 +490,12 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 				if (!inventoryComplete) {
 					yield* Effect.logWarning(
 						"PlanetScale database listing truncated at the pagination ceiling",
-					).pipe(Effect.annotateLogs({ orgId: connection.orgId, maxItems: MAX_PAGES * PAGE_SIZE }))
+					).pipe(
+						Effect.annotateLogs({
+							orgId: connection.orgId,
+							maxItems: Num.multiply(MAX_PAGES, PAGE_SIZE),
+						}),
+					)
 				}
 
 				const withBranches = yield* Effect.forEach(
@@ -628,7 +631,10 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 				const now = lease.now
 				// First backfill reaches 30 days; afterwards only what changed since
 				// the watermark, so a steady-state tick pages once and stops.
-				const floor = Math.max(state.watermarkAt ?? 0, now - DEPLOY_REQUESTS_FLOOR_MS)
+				const floor = Num.ReducerMax.combine(
+					state.watermarkAt ?? 0,
+					Num.subtract(now, DEPLOY_REQUESTS_FLOOR_MS),
+				)
 
 				const organization = connection.psOrganization
 				const listing = yield* callApi(
@@ -647,7 +653,7 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 				)(listing.items)
 
 				const newestUpdate = Arr.reduce(requests, state.watermarkAt ?? 0, (newest, request) =>
-					Math.max(newest, parseTimestamp(request.updated_at) ?? 0),
+					Num.ReducerMax.combine(newest, parseTimestamp(request.updated_at) ?? 0),
 				)
 				const pending = Arr.flatMap(requests, (request) => {
 					const updatedAt = parseTimestamp(request.updated_at) ?? 0
@@ -658,7 +664,7 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 					return Arr.map(
 						Arr.filter(
 							deployRequestTimelineRows(request),
-							(row) => row.occurredAtMs >= now - DEPLOY_REQUESTS_FLOOR_MS,
+							(row) => row.occurredAtMs >= Num.subtract(now, DEPLOY_REQUESTS_FLOOR_MS),
 						),
 						(row) => ({ request, row, externalId, label }),
 					)
@@ -732,8 +738,8 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 				// Round-robin by staleness so every database is reached eventually
 				// rather than the first 25 alphabetically being reached always.
 				const staleness = yield* pollStateByDatabaseId(connection.orgId, DEPLOY_REQUESTS_DATASET)
-				const ordered = [...rows].sort(
-					(a, b) => (staleness.get(a.databaseId) ?? 0) - (staleness.get(b.databaseId) ?? 0),
+				const ordered = [...rows].sort((a, b) =>
+					Num.subtract(staleness.get(a.databaseId) ?? 0, staleness.get(b.databaseId) ?? 0),
 				)
 				const batch = ordered.slice(0, DEPLOY_REQUESTS_MAX_DATABASES_PER_TICK)
 				if (ordered.length > batch.length) {
@@ -761,7 +767,7 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 						),
 					{ concurrency: DEPLOY_REQUESTS_CONCURRENCY },
 				)
-				return Arr.reduce(counts, 0, (sum, count) => sum + count)
+				return Arr.reduce(counts, 0, (sum, count) => Num.sum(sum, count))
 			})
 
 			const pollOrg = Effect.fn("PlanetScaleService.pollOrg")(function* (
@@ -940,7 +946,7 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 					refreshed: countOutcome("refreshed"),
 					skipped: countOutcome("skipped"),
 					failures: countOutcome("failed"),
-					deployEvents: Arr.reduce(results, 0, (sum, result) => sum + result.deployEvents),
+					deployEvents: Arr.reduce(results, 0, (sum, result) => Num.sum(sum, result.deployEvents)),
 				}
 			}).pipe(Effect.withSpan("PlanetScaleService.pollAllOrgs"))
 
@@ -986,7 +992,10 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 						"main"
 				}
 
-				const limit = Math.min(Math.max(Math.floor(options.limit ?? 10), 1), 25)
+				const limit = Num.ReducerMin.combine(
+					Num.ReducerMax.combine(Math.floor(options.limit ?? 10), 1),
+					25,
+				)
 				const unavailable = (unavailableReason: string) =>
 					Effect.succeed(
 						new PlanetScaleQueryInsightsResponse({ branch, rows: [], unavailableReason }),
@@ -1106,19 +1115,40 @@ export class PlanetScaleService extends Context.Service<PlanetScaleService, Plan
 							])
 							.orderBy(["occurredAt", "desc"], ["id", "desc"])
 							// One extra row is how we know a next page exists without a count.
-							.limit(options.limit + 1),
+							.limit(Num.increment(options.limit)),
 					),
 				)
 
 				const events = rows.slice(0, options.limit)
-				const last = events[events.length - 1]
+				const last = events[Num.decrement(events.length)]
 				const nextCursor =
 					rows.length > options.limit && last !== undefined ? `${last.occurredAt}:${last.id}` : null
 				return { events, nextCursor }
 			})
 
+			const pollOrgById = Effect.fn("PlanetScaleService.pollOrgById")(function* (orgId: OrgId) {
+				const [connection] = yield* dbExecute((db) =>
+					db.run(
+						PG.from(PlanetscaleConnections)
+							.select()
+							.where(($) => [$.orgId.eq(orgId)])
+							.limit(1),
+					),
+				)
+				if (connection === undefined) return { active: false }
+				const grant = yield* psOAuth.grantStatus(connection.orgId)
+				if (grant.revokedAt !== null) {
+					yield* reportInventoryPoll(connection, DISCONNECTED)
+					yield* syncWebhooks(connection)
+					return { active: false }
+				}
+				yield* pollOrg(connection).pipe(Effect.tap(() => syncWebhooks(connection)))
+				return { active: true }
+			})
+
 			return {
 				pollAllOrgs,
+				pollOrgById,
 				listDatabases,
 				listEvents,
 				queryInsights,

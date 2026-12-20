@@ -16,7 +16,9 @@ vi.mock("./effect-utils", async () => {
 })
 
 import { isWarehouseApiError } from "./effect-utils"
-import { earliestStartTime, getTracesFacets, listTraces } from "./traces"
+import { getResourceAttributeKeys, getResourceAttributeValues, getTracesFacets, listTraces } from "./traces"
+
+const WINDOW = { startTime: "2026-02-01 00:00:00", endTime: "2026-02-01 01:00:00" }
 
 describe("tinybird traces attribute filter params", () => {
 	beforeEach(() => {
@@ -73,22 +75,6 @@ describe("tinybird traces attribute filter params", () => {
 		}).pipe(mockedWarehouse),
 	)
 
-	it.effect("fetches duration stats alongside the facets", () =>
-		Effect.gen(function* () {
-			yield* getTracesFacets({
-				data: {
-					startTime: "2026-02-01 00:00:00",
-					endTime: "2026-02-01 01:00:00",
-				},
-			})
-
-			expect(Arr.map(executeQueryEngineMock.mock.calls, ([operation]) => operation).sort()).toEqual([
-				"queryEngine.getTracesDurationStats",
-				"queryEngine.getTracesFacets",
-			])
-		}).pipe(mockedWarehouse),
-	)
-
 	it.effect("runs the facets and duration stats queries concurrently", () =>
 		Effect.gen(function* () {
 			const statsStarted = yield* Deferred.make<void>()
@@ -115,107 +101,53 @@ describe("tinybird traces attribute filter params", () => {
 		}).pipe(mockedWarehouse),
 	)
 
-	it.effect("builds a curated rootSpan summary for overview rows", () =>
+	it.effect("leaves the trace index options out of the per-span list, which has no trace to count", () =>
 		Effect.gen(function* () {
-			executeQueryEngineMock.mockReturnValueOnce(
-				Effect.succeed({
-					result: {
-						kind: "list",
-						source: "traces",
-						// Grouped (one-row-per-trace) shape — the default list mode.
-						data: [
-							{
-								traceId: "trace-1",
-								startTime: "2026-02-01 00:00:00",
-								endTime: "2026-02-01 00:00:02",
-								durationMs: 2000,
-								spanCount: 12,
-								services: ["gateway", "checkout", "payments"],
-								rootSpanName: "GET",
-								rootSpanKind: "Server",
-								rootSpanStatusCode: "Ok",
-								rootSpanAttributes: {
-									"http.method": "GET",
-									"http.route": "/checkout",
-									"http.status_code": "200",
-								},
-								hasError: false,
-							},
-						],
-					},
-				}),
-			)
-
-			const response = yield* listTraces({
-				data: {
-					startTime: "2026-02-01 00:00:00",
-					endTime: "2026-02-01 01:00:00",
-				},
+			yield* listTraces({
+				data: { ...WINDOW, rootOnly: false, minSpanCount: 20, root: "missing", sortBy: "spanCount" },
 			})
 
-			expect(response.data[0]).toMatchObject({
-				services: ["gateway", "checkout", "payments"],
-				spanCount: 12,
-				rootSpanName: "GET",
-				rootSpan: {
-					name: "GET",
-					kind: "Server",
-					statusCode: "Ok",
-					attributes: {
-						"http.method": "GET",
-						"http.route": "/checkout",
-						"http.status_code": "200",
-					},
-					http: {
-						method: "GET",
-						route: "/checkout",
-						statusCode: 200,
-						isError: false,
-					},
-				},
-			})
+			const [, request] = executeQueryEngineMock.mock.calls[0] ?? []
+			expect(request.query.groupByTrace).toBe(false)
+			expect(request.query.sortBy).toBeUndefined()
+			expect(request.query).not.toHaveProperty("minSpanCount")
+			expect(request.query).not.toHaveProperty("root")
 		}).pipe(mockedWarehouse),
 	)
 
-	it.effect("decodes per-span rows, accepting a numeric duration string and a numeric error flag", () =>
+	it.effect("marks a trace with no stored root, and keeps its single orphan span out of the noise", () =>
 		Effect.gen(function* () {
-			executeQueryEngineMock.mockReturnValueOnce(
-				Effect.succeed({
-					result: {
-						kind: "list",
-						source: "traces",
-						data: [
-							{
-								traceId: "trace-2",
-								timestamp: "2026-02-01T00:00:00.000Z",
-								spanId: "span-2",
-								parentSpanId: "span-1",
-								serviceName: "checkout",
-								spanName: "GET /cart",
-								durationMs: "12.5",
-								statusCode: "Error",
-								spanKind: "Server",
-								hasError: 1,
-								services: ["checkout", "", "checkout"],
-								spanAttributes: { "http.method": "GET", "db.system": "postgres" },
-							},
-						],
-					},
-				}),
-			)
-
-			const response = yield* listTraces({
-				data: { startTime: "2026-02-01 00:00:00", endTime: "2026-02-01 01:00:00", rootOnly: false },
+			const orphan = {
+				traceId: "trace-orphan",
+				startTime: "2026-02-01T00:00:00.000Z",
+				endTime: "2026-02-01T00:00:00.050Z",
+				durationMs: 50,
+				spanCount: 1,
+				services: ["worker"],
+				rootSpanName: "poll",
+				rootSpanKind: "Client",
+				rootSpanStatusCode: "Ok",
+				rootSpanAttributes: {},
+				hasError: false,
+				rootless: true,
+			}
+			const rooted = { ...orphan, traceId: "trace-rooted", rootSpanKind: "Server", rootless: false }
+			const page = Effect.succeed({
+				result: { kind: "list", source: "traces", data: [orphan, rooted] },
 			})
+			executeQueryEngineMock.mockReturnValueOnce(page).mockReturnValueOnce(page)
 
-			expect(response.data[0]).toMatchObject({
-				spanId: "span-2",
-				isRootSpan: false,
-				durationMs: 12.5,
-				services: ["checkout"],
-				hasError: true,
-				rootSpan: { name: "GET /cart", attributes: { "http.method": "GET" } },
-			})
+			const missing = yield* listTraces({ data: { ...WINDOW, root: "missing" } })
+			expect(Arr.map(missing.data, (trace) => [trace.traceId, trace.rootless])).toEqual([
+				["trace-orphan", true],
+				["trace-rooted", false],
+			])
+			expect(missing.meta.hiddenCount).toBe(0)
+
+			// The default list still hides a lone client span, and a row with no marker reads as rooted.
+			const stored = yield* listTraces({ data: WINDOW })
+			expect(Arr.map(stored.data, (trace) => trace.traceId)).toEqual(["trace-rooted"])
+			expect(stored.meta.hiddenCount).toBe(1)
 		}).pipe(mockedWarehouse),
 	)
 
@@ -251,25 +183,54 @@ describe("tinybird traces attribute filter params", () => {
 	)
 })
 
-describe("earliestStartTime", () => {
-	it("is the earliest span's start as written, and nothing for no spans", () => {
-		expect(
-			earliestStartTime([
-				{ startTime: "2026-10-01 00:00:02.000" },
-				{ startTime: "2026-10-01 00:00:00.500" },
-				{ startTime: "2026-10-01 00:00:01.000" },
-			]),
-		).toBe("2026-10-01 00:00:00.500")
-		expect(earliestStartTime([])).toBeUndefined()
+describe("resource attribute reads", () => {
+	const window = { startTime: "2026-02-01 00:00:00", endTime: "2026-02-01 01:00:00" }
+	const expectQuery = (operation: string, query: Record<string, unknown>) =>
+		expect(executeQueryEngineMock).toHaveBeenCalledWith(
+			operation,
+			expect.objectContaining({ query: expect.objectContaining(query) }),
+		)
+
+	beforeEach(() => {
+		executeQueryEngineMock.mockReset()
+		executeQueryEngineMock.mockReturnValue(
+			Effect.succeed({ result: { kind: "attributeKeys", source: "traces", data: [] } }),
+		)
 	})
 
-	it("keeps the first of two equal starts and passes over one it cannot read", () => {
-		expect(
-			earliestStartTime([
-				{ startTime: "2026-10-01T00:00:01Z" },
-				{ startTime: "not a time" },
-				{ startTime: "2026-10-01T00:00:01.000Z" },
-			]),
-		).toBe("2026-10-01T00:00:01Z")
-	})
+	it.effect("reads the keys of the signal a caller names, and of traces when it names none", () =>
+		Effect.gen(function* () {
+			yield* getResourceAttributeKeys({ data: { ...window, source: "logs" } })
+			expectQuery("queryEngine.getResourceAttributeKeys", {
+				kind: "attributeKeys",
+				source: "logs",
+				scope: "resource",
+			})
+			executeQueryEngineMock.mockClear()
+			yield* getResourceAttributeKeys({ data: window })
+			expectQuery("queryEngine.getResourceAttributeKeys", {
+				source: "traces",
+				scope: "resource",
+			})
+		}).pipe(mockedWarehouse),
+	)
+
+	it.effect("reads a per-instance key's values from traces: the other signals' rollups hold none", () =>
+		Effect.gen(function* () {
+			yield* getResourceAttributeValues({
+				data: { ...window, attributeKey: "k8s.pod.name", source: "logs" },
+			})
+			expectQuery("queryEngine.getResourceAttributeValues", {
+				kind: "attributeValues",
+				source: "traces",
+				scope: "resource",
+				attributeKey: "k8s.pod.name",
+			})
+			executeQueryEngineMock.mockClear()
+			yield* getResourceAttributeValues({
+				data: { ...window, attributeKey: "k8s.pod.uid", source: "metrics" },
+			})
+			expectQuery("queryEngine.getResourceAttributeValues", { source: "traces" })
+		}).pipe(mockedWarehouse),
+	)
 })

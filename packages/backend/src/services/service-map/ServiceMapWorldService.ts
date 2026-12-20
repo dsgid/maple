@@ -18,6 +18,8 @@ import {
 import type { OrgId, UserId } from "@maple/primitives"
 import type { MapleDb } from "@maple/db/client"
 import {
+	Number as Num,
+	DateTime,
 	Array as Arr,
 	Clock,
 	Context,
@@ -43,10 +45,13 @@ const WORLD_LOCK_ID = "lock:world"
 const RESERVED_PREFIX = "lock:"
 
 /** Live entities and the tombstones of removed ones, together. */
-const WORLD_ROWS_MAX = WORLD_ENTITIES_MAX * 2
+const WORLD_ROWS_MAX = Num.multiply(WORLD_ENTITIES_MAX, 2)
 /** How long a removed id keeps its tombstone (and so its revision) before it may be reclaimed. */
 const TOMBSTONE_KEEP_DAYS = 30
-const TOMBSTONE_KEEP_MS = TOMBSTONE_KEEP_DAYS * 24 * 60 * 60 * 1000
+const TOMBSTONE_KEEP_MS = Num.multiply(
+	Num.multiply(Num.multiply(Num.multiply(TOMBSTONE_KEEP_DAYS, 24), 60), 60),
+	1000,
+)
 
 const decodeEntityId = Schema.decodeUnknownOption(WorldEntityId)
 const decodeEntity = Schema.decodeUnknownOption(WorldEntity)
@@ -83,7 +88,7 @@ const toRecord = (row: StoredRow): Option.Option<WorldEntityRecord> =>
 					id,
 					entity,
 					revision: row.revision,
-					updatedAt: decodeIso(new Date(row.updatedAt).toISOString()),
+					updatedAt: decodeIso(DateTime.formatIso(DateTime.makeUnsafe(row.updatedAt))),
 					updatedBy: row.updatedBy,
 				}),
 		),
@@ -139,8 +144,15 @@ export interface ServiceMapWorldServiceApi {
 
 type PutOp = Extract<WorldOp, { readonly _tag: "Put" }>
 
-/** One upsert for every put: revision 1 on insert, the stored revision + 1 on conflict. */
-const upsertPuts = (db: MapleDb, orgId: OrgId, userId: UserId, puts: ReadonlyArray<PutOp>, now: number) =>
+/** Fresh rows start above reclaimed revisions. Existing rows keep their own counter. */
+const upsertPuts = (
+	db: MapleDb,
+	orgId: OrgId,
+	userId: UserId,
+	puts: ReadonlyArray<PutOp>,
+	now: number,
+	initialRevision: number,
+) =>
 	Effect.gen(function* () {
 		const sorted = Arr.sort(
 			puts,
@@ -154,7 +166,7 @@ const upsertPuts = (db: MapleDb, orgId: OrgId, userId: UserId, puts: ReadonlyArr
 						entityId: op.id,
 						kind: op.entity._tag,
 						data,
-						revision: 1,
+						revision: initialRevision,
 						createdAt: now,
 						updatedAt: now,
 						updatedBy: userId,
@@ -190,7 +202,7 @@ const upsertPuts = (db: MapleDb, orgId: OrgId, userId: UserId, puts: ReadonlyArr
 							id: op.id,
 							entity: op.entity,
 							revision: row.revision,
-							updatedAt: decodeIso(new Date(row.updatedAt).toISOString()),
+							updatedAt: decodeIso(DateTime.formatIso(DateTime.makeUnsafe(row.updatedAt))),
 							updatedBy: row.updatedBy,
 						}),
 				),
@@ -208,7 +220,7 @@ const applyInTransaction = (
 	Effect.gen(function* () {
 		// Every batch first takes the org's lock row, so batches apply one at a time per org: a
 		// create racing another create of the same id, and the entity cap, are then exact.
-		yield* db.run(
+		const [lock] = yield* db.run(
 			PG.insertInto(ServiceMapWorldEntities)
 				.values([
 					{
@@ -226,8 +238,11 @@ const applyInTransaction = (
 				.onConflictDoUpdate({
 					target: ["orgId", "entityId"],
 					set: (_$, excluded) => ({ updatedAt: excluded.updatedAt }),
-				}),
+				})
+				.returning("revision"),
 		)
+		if (lock === undefined)
+			return yield* new WorldPersistenceError({ message: "World lock was not returned after upsert" })
 		// Locked in id order so two batches touching the same rows cannot deadlock.
 		const lockedRows = yield* db.run(
 			selectStored()
@@ -248,9 +263,10 @@ const applyInTransaction = (
 		const removeIds = Arr.filterMap(ops, (op) =>
 			op._tag === "Remove" ? Result.succeed(op.id) : Result.failVoid,
 		)
-		const growth =
-			Arr.filter(puts, (op) => liveRevision(locked, op.id) === null).length -
-			Arr.filter(removeIds, (id) => liveRevision(locked, id) !== null).length
+		const growth = Num.subtract(
+			Arr.filter(puts, (op) => liveRevision(locked, op.id) === null).length,
+			Arr.filter(removeIds, (id) => liveRevision(locked, id) !== null).length,
+		)
 		// Rows are live entities plus tombstones; both are capped, so placing and removing new
 		// ids in a loop cannot grow the table without bound.
 		const newRows = Arr.filter(puts, (op) => !locked.has(op.id)).length
@@ -261,14 +277,14 @@ const applyInTransaction = (
 					.where(($) => [$.orgId.eq(orgId), $.entityId.neq(WORLD_LOCK_ID)]),
 			)
 			const live = Number(counted?.live ?? 0)
-			if (live + growth > WORLD_ENTITIES_MAX) {
+			if (Num.sum(live, growth) > WORLD_ENTITIES_MAX) {
 				return yield* new WorldInvalidOpsError({
 					message: `A world holds at most ${WORLD_ENTITIES_MAX} entities.`,
 				})
 			}
 			// Tombstones only guard revisions against stale tabs: past the keep window they are
 			// reclaimed, so a full table makes room instead of refusing new entities forever.
-			const full = Number(counted?.rows ?? 0) + newRows > WORLD_ROWS_MAX
+			const full = Num.sum(Number(counted?.rows ?? 0), newRows) > WORLD_ROWS_MAX
 			const reclaimed = full
 				? yield* db.run(
 						PG.deleteFrom(ServiceMapWorldEntities)
@@ -279,15 +295,30 @@ const applyInTransaction = (
 									$.entityId,
 									Arr.map(ops, (op) => op.id),
 								),
-								$.deletedAt.lt(now - TOMBSTONE_KEEP_MS),
+								$.deletedAt.lt(Num.subtract(now, TOMBSTONE_KEEP_MS)),
 							])
-							.returning("entityId"),
+							.returning("revision"),
 					)
 				: []
-			if (Number(counted?.rows ?? 0) - reclaimed.length + newRows > WORLD_ROWS_MAX) {
+			if (
+				Num.sum(Num.subtract(Number(counted?.rows ?? 0), reclaimed.length), newRows) > WORLD_ROWS_MAX
+			) {
 				return yield* new WorldInvalidOpsError({
 					message: `Too many entities were removed in the last ${TOMBSTONE_KEEP_DAYS} days; try again later.`,
 				})
+			}
+			// Keep the revision floor on the org lock, which survives reclamation.
+			// This batch's ids were excluded from cleanup, so the new floor is
+			// needed only by subsequent batches.
+			const floor = Arr.reduce(reclaimed, lock.revision, (highest, row) =>
+				Num.ReducerMax.combine(highest, Num.increment(row.revision)),
+			)
+			if (floor > lock.revision) {
+				yield* db.run(
+					PG.update(ServiceMapWorldEntities)
+						.set({ revision: floor })
+						.where(($) => [$.orgId.eq(orgId), $.entityId.eq(WORLD_LOCK_ID)]),
+				)
 			}
 		}
 
@@ -310,7 +341,7 @@ const applyInTransaction = (
 							])
 							.returning("entityId"),
 					)
-		const put = puts.length === 0 ? [] : yield* upsertPuts(db, orgId, userId, puts, now)
+		const put = puts.length === 0 ? [] : yield* upsertPuts(db, orgId, userId, puts, now, lock.revision)
 		return new ApplyWorldOpsResponse({
 			put,
 			removed: Arr.filterMap(removed, (row) =>
@@ -338,7 +369,7 @@ export class ServiceMapWorldService extends Context.Service<
 			const entities = Arr.getSomes(Arr.map(rows, toRecord))
 			yield* Effect.annotateCurrentSpan({
 				"maple.service_map.world.entity_count": entities.length,
-				"maple.service_map.world.skipped_count": rows.length - entities.length,
+				"maple.service_map.world.skipped_count": Num.subtract(rows.length, entities.length),
 			})
 			return new WorldDocument({ schemaVersion: WORLD_SCHEMA_VERSION, entities })
 		})

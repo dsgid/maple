@@ -1,5 +1,4 @@
-// @effect-diagnostics experimentalApiUsage:off
-import { BrowserHost, Html } from "@effect/ui/html"
+import { BrowserHost, Html } from "effect/ui/html"
 import { Array as Arr, Effect, Fiber, Layer, Schema, String as Str } from "effect"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { spanIdOf, spanNode, traceOf } from "../../fixtures/trace-fixture"
@@ -100,11 +99,14 @@ describe("trace timeline in the browser", () => {
 		Arr.forEach(Arr.range(0, 99), () => press(element, "ArrowDown"))
 		const focusedRow = () => document.querySelector<HTMLElement>(".ring-primary\\/60")
 		await vi.waitFor(() => expect(focusedRow()?.dataset.rowId).toBe(spanIdOf(nameOf(98))))
-		const scroller = body()
-		const row = focusedRow()
-		if (scroller === null || row === null) throw new Error("no row")
-		const top = Number(/translateY\((\d+)px\)/.exec(row.style.transform)?.[1] ?? 0)
-		expect(top).toBeGreaterThanOrEqual(scroller.scrollTop)
-		expect(top + row.offsetHeight).toBeLessThanOrEqual(scroller.scrollTop + scroller.clientHeight)
+		// The scroll runs as a command after the focus ring renders, so wait for it to land.
+		await vi.waitFor(() => {
+			const scroller = body()
+			const row = focusedRow()
+			if (scroller === null || row === null) throw new Error("no row")
+			const top = Number(/translateY\((\d+)px\)/.exec(row.style.transform)?.[1] ?? 0)
+			expect(top).toBeGreaterThanOrEqual(scroller.scrollTop)
+			expect(top + row.offsetHeight).toBeLessThanOrEqual(scroller.scrollTop + scroller.clientHeight)
+		})
 	})
 })

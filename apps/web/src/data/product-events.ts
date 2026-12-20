@@ -15,7 +15,17 @@
 
 export type ProductEvent =
 	| "onboarding_step_completed"
-	/** The coding-agent setup prompt was shown; `surface` is `connect_step` or `connect_panel`. */
+	/** A step was left undone on purpose ("I'll do this later" on connect); `sent_test_trace` and `setup_tab` say what was tried. */
+	| "onboarding_step_deferred"
+	/** A setup tab was opened on the connect step; `tab` is `install`, `instrument` or `agent`. */
+	| "onboarding_setup_tab_picked"
+	/** A setup snippet was copied on the connect step; `snippet` is `install` or `instrument`. */
+	| "onboarding_snippet_copied"
+	/** The connect step's test trace reached ingest. */
+	| "onboarding_test_trace_sent"
+	/** The phone note's link to this setup was copied, to carry on from a computer. */
+	| "onboarding_setup_link_copied"
+	/** The coding-agent setup prompt was shown; `surface` says where (the connect step, an empty state, ...). */
 	| "onboarding_agent_prompt_shown"
 	/** The agent prompt was copied; `has_handoff_code` is false for a `control` org or when the mint failed. */
 	| "onboarding_agent_prompt_copied"
@@ -41,6 +51,18 @@ export type ProductEvent =
 	| "alert_rule_created"
 	| "api_key_created"
 	| "dashboard_created"
+	/** The Code review Settings tab loaded its repositories; `connected`, `repos_shown`, `repos_enabled`, `repos_with_prs`, and `empty_reason` (`not_connected` or `no_repositories`) when none show. */
+	| "code_review_settings_viewed"
+	/** The opportunity to review repositories that open pull requests unreviewed was shown; `surface`, `repos`, `pull_requests`. */
+	| "code_review_opportunity_shown"
+	/** Code review was switched on or off for repositories; `enabled`, `count`, `source` (`settings`, `opportunity`, `connect_flow`), `outcome` (`saved` or `failed`). */
+	| "code_review_repos_toggled"
+	/** An engineer's Overview settled, once per visit: `cards` in order, `arranged`, `setup_offered`, `addable`, `suggestions`, `infra_checked`. */
+	| "overview_viewed"
+	/** An Overview card changed: `action` (`add`, `remove`, `earlier`, `later`, `drag`, `resize`, `view`, `undo`, `reset`), `card`, and `position`, `size` or `view`. */
+	| "overview_layout_changed"
+	/** An Overview suggestion was used: `action` (`previewed`, `dismissed`, `restored`, `turned_on`, `turned_off`) and `idea` when one. */
+	| "overview_suggestion_used"
 	/** A member asked for a Slack Connect invite to the org's shared channel with the Maple team. */
 	| "support_channel_invite_sent"
 	/**

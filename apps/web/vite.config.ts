@@ -1,3 +1,4 @@
+import { uiRuntimeChecks } from "../../scripts/ui-runtime-plugin.mjs"
 import path from "node:path"
 import tailwindcss from "@tailwindcss/vite"
 import { Schema, Record as Rec, String as Str } from "effect"
@@ -27,6 +28,7 @@ const overrideKeys = [
 	"VITE_CLERK_PUBLISHABLE_KEY",
 	"VITE_CLERK_SIGN_IN_URL",
 	"VITE_CLERK_SIGN_UP_URL",
+	"VITE_CLERK_SATELLITE_DOMAIN",
 	"VITE_MAPLE_INGEST_KEY",
 	"VITE_COMMIT_SHA",
 	"VITE_MAPLE_ENVIRONMENT",
@@ -40,10 +42,10 @@ const overrideKeys = [
  * Fetch clerk-js while the app bundle downloads instead of after it runs, and open the
  * credentialed connection `clerk.load()` calls the Frontend API on.
  */
-const clerkEarlyLoad = (publishableKey: string): Plugin => ({
+const clerkEarlyLoad = (publishableKey: string, satelliteDomain: string | undefined): Plugin => ({
 	name: "maple-clerk-early-load",
 	transformIndexHtml: () => {
-		const href = clerkJsUrl(publishableKey)
+		const href = clerkJsUrl(publishableKey, satelliteDomain)
 		return [
 			{
 				tag: "link",
@@ -136,6 +138,7 @@ export default defineConfig(({ mode }) => {
 		resolve: { tsconfigPaths: true },
 		define,
 		plugins: [
+			uiRuntimeChecks(),
 			tailwindcss(),
 			// `/version.json`, which open tabs poll to offer a reload after a deploy (shell/version.ts).
 			versionManifest(process.env.VITE_COMMIT_SHA?.trim() || ""),
@@ -144,7 +147,13 @@ export default defineConfig(({ mode }) => {
 			// deploy to upload (`alchemy.run.ts`). Build only.
 			mapleSourceMaps({ mapsDir: path.resolve(import.meta.dirname, "..", "..", WEB_SOURCE_MAPS_DIR) }),
 			...(Str.toLowerCase(process.env.VITE_MAPLE_AUTH_MODE?.trim()) === "clerk" && clerkKey
-				? [clerkEarlyLoad(clerkKey)]
+				? [
+						clerkEarlyLoad(
+							clerkKey,
+							process.env.VITE_CLERK_SATELLITE_DOMAIN?.trim() ||
+								env.VITE_CLERK_SATELLITE_DOMAIN?.trim(),
+						),
+					]
 				: []),
 		],
 		build: {

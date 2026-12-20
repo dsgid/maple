@@ -1,9 +1,7 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Command, Component, Mount, UiSchema } from "@effect/ui"
+import { Command, Component, Mount, UiSchema } from "effect/ui"
 import { writeClipboard } from "@maple/ui/lib/clipboard"
 import { Virtualizer } from "@tanstack/virtual-core"
-import { Array as Arr, Effect, Schema, type Stream, String as Str } from "effect"
+import { Number as Num, Array as Arr, Effect, Schema, type Stream, String as Str } from "effect"
 import { bindFindable, FindableMatch } from "../../lib/findable.helpers"
 import {
 	batchedOnChange,
@@ -14,15 +12,15 @@ import {
 	sameRows,
 	virtualizerStream,
 } from "../../lib/virtualizer.helpers"
-import { VirtualRow } from "../../ui/logs/stream-layout"
-import { COUNT_ATTRIBUTE, LAYOUT_ATTRIBUTE, STREAM_ATTRIBUTE } from "../../ui/logs/virtualize.helpers"
+import { VirtualRow } from "./stream-layout"
+import { COUNT_ATTRIBUTE, LAYOUT_ATTRIBUTE, STREAM_ATTRIBUTE } from "./virtualize.helpers"
 
 // The logs stream's virtualizer (Effect UI), as `../../ui/logs/virtualize`: @tanstack/virtual-core
 // with an adaptive row estimate and measuring of every mounted row. The scroller carries its inputs
 // as attributes (row count, wrap, density), so the Mount sees every change the view makes without
 // being re-mounted, and the window reaches the Model only when it changes.
 
-export { COUNT_ATTRIBUTE, LAYOUT_ATTRIBUTE, STREAM_ATTRIBUTE } from "../../ui/logs/virtualize.helpers"
+export { COUNT_ATTRIBUTE, LAYOUT_ATTRIBUTE, STREAM_ATTRIBUTE } from "./virtualize.helpers"
 
 const SCROLL_EVENT = "maple:log-stream-scroll"
 
@@ -77,7 +75,8 @@ const virtualize = (scroller: HTMLElement): Stream.Stream<VirtualizeEvent> =>
 			isMeasuring: false,
 		}
 		const estimateSize = () => {
-			if (state.sizeByIndex.size >= 8) return Math.round(state.sizeSum / state.sizeByIndex.size)
+			if (state.sizeByIndex.size >= 8)
+				return Num.round(Num.divideUnsafe(state.sizeSum, state.sizeByIndex.size), 0)
 			if (state.layout.wrap) return state.layout.comfortable ? 88 : 72
 			return state.layout.comfortable ? ROW_HEIGHT_COMFORTABLE : ROW_HEIGHT
 		}
@@ -116,7 +115,7 @@ const virtualize = (scroller: HTMLElement): Stream.Stream<VirtualizeEvent> =>
 			if (height <= 0) return
 			const previous = state.sizeByIndex.get(index)
 			if (previous === height) return
-			state.sizeSum += height - (previous ?? 0)
+			state.sizeSum = Num.sum(state.sizeSum, Num.subtract(height, previous ?? 0))
 			state.sizeByIndex.set(index, height)
 		}
 

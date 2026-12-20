@@ -1,11 +1,9 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr } from "effect"
-import { EYEBROW_HINT, type EyebrowBaseOptions } from "../ui/eyebrow.helpers"
-import { eyebrowSizeStyles, eyebrowToneStyles, eyebrowVariants } from "../ui/eyebrow.styles"
+import { Array as Arr, Option } from "effect"
+import { EYEBROW_HINT, type EyebrowBaseOptions } from "./eyebrow.helpers"
+import { eyebrowSizeStyles, eyebrowToneStyles, eyebrowVariants } from "./eyebrow.styles"
 import { Icon } from "./Icon"
 
 // `Eyebrow` (Effect UI): the small label that titles a group, as `../ui/eyebrow` draws it.
@@ -56,7 +54,9 @@ export const Eyebrow = <M>(
 		.attrs({
 			class: cn(
 				eyebrowVariants({ variant: options.variant }),
-				options.tone === undefined ? undefined : eyebrowToneStyles[options.tone],
+				Option.getOrUndefined(
+					Option.map(Option.fromUndefinedOr(options.tone), (tone) => eyebrowToneStyles[tone]),
+				),
 				eyebrowSizeStyles[options.size ?? "default"],
 				options.icon !== undefined && (isInline ? "inline-flex" : "flex"),
 				options.icon !== undefined && "items-center gap-1.5",

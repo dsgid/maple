@@ -1,15 +1,23 @@
-import { describe, expect, it } from "@effect/vitest"
+import { expect, it } from "@effect/vitest"
 import { Effect, String as Str } from "effect"
-import { authorizeTickRequest, dispatchTick, SELF_BINDING, TICK_PATH } from "./tick-dispatch"
 import * as Arr from "effect/Array"
+import {
+	ALERTING_HOP_SECRET,
+	authorizeTickRequest,
+	dispatchTick,
+	SELF_BINDING,
+	TICK_PATH,
+} from "./tick-dispatch"
 
-const TOKEN = "secret-token"
-const ENV = { INTERNAL_SERVICE_TOKEN: TOKEN }
+const TOKEN = "hop-secret-token"
+const INTERNAL_TOKEN = "shared-internal-token"
+const ENV = { [ALERTING_HOP_SECRET]: TOKEN, INTERNAL_SERVICE_TOKEN: INTERNAL_TOKEN }
 
 const tickRequest = (init: {
 	cron?: string
 	lane?: string
 	authorization?: string
+	cfConnectingIp?: string
 	method?: string
 	path?: string
 }) => {
@@ -18,7 +26,10 @@ const tickRequest = (init: {
 	if (init.lane !== undefined) url.searchParams.set("lane", init.lane)
 	return new Request(url, {
 		method: init.method ?? "POST",
-		headers: init.authorization === undefined ? {} : { authorization: init.authorization },
+		headers: {
+			...(init.authorization === undefined ? undefined : { authorization: init.authorization }),
+			...(init.cfConnectingIp === undefined ? undefined : { "cf-connecting-ip": init.cfConnectingIp }),
+		},
 	})
 }
 
@@ -49,59 +60,78 @@ const refusedStatus = (request: Request, env: Record<string, unknown>) =>
 		}),
 	)
 
-describe("authorizeTickRequest", () => {
-	it.effect("accepts a known cron and lane with the internal bearer", () =>
-		Effect.gen(function* () {
-			const tick = yield* authorizeTickRequest(
-				tickRequest({
-					cron: "0 * * * *",
-					lane: "service_map_rollup",
-					authorization: `Bearer ${TOKEN}`,
-				}),
-				ENV,
-			)
-			expect(tick).toEqual({
+it.effect("authorizeTickRequest", () =>
+	Effect.gen(function* () {
+		// accepts a known cron and lane with the per-Worker hop bearer
+		const tick = yield* authorizeTickRequest(
+			tickRequest({
 				cron: "0 * * * *",
 				lane: "service_map_rollup",
-			})
-		}),
-	)
+				authorization: `Bearer ${TOKEN}`,
+			}),
+			ENV,
+		)
+		expect(tick).toEqual({
+			cron: "0 * * * *",
+			lane: "service_map_rollup",
+		})
 
-	it.effect("refuses a wrong token, a missing token config, and an unknown cron or lane", () =>
-		Effect.gen(function* () {
-			const authorized = `Bearer ${TOKEN}`
-			expect(
-				yield* refusedStatus(
-					tickRequest({ cron: "* * * * *", lane: "alert", authorization: "Bearer nope" }),
-					ENV,
-				),
-			).toBe(401)
-			expect(
-				yield* refusedStatus(
-					tickRequest({ cron: "* * * * *", lane: "alert", authorization: authorized }),
-					{},
-				),
-			).toBe(401)
-			expect(
-				yield* refusedStatus(
-					tickRequest({ cron: "*/7 * * * *", lane: "alert", authorization: authorized }),
-					ENV,
-				),
-			).toBe(400)
-			expect(
-				yield* refusedStatus(tickRequest({ cron: "* * * * *", authorization: authorized }), ENV),
-			).toBe(400)
-			expect(
-				yield* refusedStatus(
-					tickRequest({ cron: "0 * * * *", lane: "alert", authorization: authorized }),
-					ENV,
-				),
-			).toBe(400)
-			expect(yield* refusedStatus(tickRequest({ method: "GET" }), ENV)).toBe(404)
-			expect(yield* refusedStatus(tickRequest({ path: "/" }), ENV)).toBe(404)
-		}),
-	)
-})
+		// refuses requests from the internet carrying cf-connecting-ip with 404, even with the bearer
+		expect(
+			yield* refusedStatus(
+				tickRequest({
+					cron: "* * * * *",
+					lane: "alert",
+					authorization: `Bearer ${TOKEN}`,
+					cfConnectingIp: "203.0.113.7",
+				}),
+				ENV,
+			),
+		).toBe(404)
+
+		// refuses the shared internal token, wrong token, missing secret config, and unknown cron or lane
+		const authorized = `Bearer ${TOKEN}`
+		expect(
+			yield* refusedStatus(
+				tickRequest({
+					cron: "* * * * *",
+					lane: "alert",
+					authorization: `Bearer ${INTERNAL_TOKEN}`,
+				}),
+				ENV,
+			),
+		).toBe(401)
+		expect(
+			yield* refusedStatus(
+				tickRequest({ cron: "* * * * *", lane: "alert", authorization: "Bearer nope" }),
+				ENV,
+			),
+		).toBe(401)
+		expect(
+			yield* refusedStatus(
+				tickRequest({ cron: "* * * * *", lane: "alert", authorization: authorized }),
+				{},
+			),
+		).toBe(401)
+		expect(
+			yield* refusedStatus(
+				tickRequest({ cron: "*/7 * * * *", lane: "alert", authorization: authorized }),
+				ENV,
+			),
+		).toBe(400)
+		expect(yield* refusedStatus(tickRequest({ cron: "* * * * *", authorization: authorized }), ENV)).toBe(
+			400,
+		)
+		expect(
+			yield* refusedStatus(
+				tickRequest({ cron: "0 * * * *", lane: "alert", authorization: authorized }),
+				ENV,
+			),
+		).toBe(400)
+		expect(yield* refusedStatus(tickRequest({ method: "GET" }), ENV)).toBe(404)
+		expect(yield* refusedStatus(tickRequest({ path: "/" }), ENV)).toBe(404)
+	}),
+)
 
 /** The real failure of a dispatch; an unavailable dispatch fails the test. */
 const dispatchFailure = (env: Record<string, unknown>) =>
@@ -110,19 +140,18 @@ const dispatchFailure = (env: Record<string, unknown>) =>
 		Effect.flip,
 	)
 
-describe("dispatchTick", () => {
-	it.effect("posts the cron and lane to the self binding with the internal bearer", () =>
-		Effect.gen(function* () {
+it.effect("dispatchTick", () =>
+	Effect.gen(function* () {
+		{
+			// posts the cron and lane to the self binding with the per-Worker hop bearer
 			const { binding, seen } = fakeBinding(204)
 			yield* dispatchTick("*/5 * * * *", "anomaly", { ...ENV, [SELF_BINDING]: binding })
 			expect(seen).toHaveLength(1)
 			const tick = yield* authorizeTickRequest(Arr.getUnsafe(seen, 0), ENV)
 			expect(tick).toMatchObject({ cron: "*/5 * * * *", lane: "anomaly" })
-		}),
-	)
-
-	it.effect("is unavailable without a binding or a token, or when the handler refuses", () =>
-		Effect.gen(function* () {
+		}
+		{
+			// is unavailable without a binding or a hop secret, or when the handler refuses
 			const unavailableReason = (env: Record<string, unknown>) =>
 				dispatchTick("* * * * *", "alert", env).pipe(
 					Effect.catchTag("@maple/alerting/errors/TickDispatchError", Effect.die),
@@ -139,28 +168,22 @@ describe("dispatchTick", () => {
 			expect(yield* unavailableReason({ ...ENV, [SELF_BINDING]: fakeBinding(404).binding })).toBe(
 				"refused-404",
 			)
-		}),
-	)
-
-	it.effect("does not follow a redirect, so the bearer stays on the hop", () =>
-		Effect.gen(function* () {
+		}
+		{
+			// does not follow a redirect, so the bearer stays on the hop
 			const { binding, seen } = fakeBinding(302)
 			const error = yield* dispatchFailure({ ...ENV, [SELF_BINDING]: binding })
 			expect(seen[0]?.redirect).toBe("manual")
 			expect(error.status).toBe(302)
-		}),
-	)
-
-	it.effect("fails on a handler error, so the caller does not rerun a partial tick", () =>
-		Effect.gen(function* () {
+		}
+		{
+			// fails on a handler error, so the caller does not rerun a partial tick
 			const error = yield* dispatchFailure({ ...ENV, [SELF_BINDING]: fakeBinding(500).binding })
 			expect(error._tag).toBe("@maple/alerting/errors/TickDispatchError")
 			expect(error.status).toBe(500)
-		}),
-	)
-
-	it.effect("names what killed the placed invocation, from the answer it left", () =>
-		Effect.gen(function* () {
+		}
+		{
+			// names what killed the placed invocation, from the answer it left
 			const binding = fakeBinding(500, {
 				body: `  Worker exceeded resource limits ${Str.repeat(1_000_000)("x")}`,
 				headers: { "cf-ray": "8f00aa11bb22cc33-IAD" },
@@ -170,17 +193,15 @@ describe("dispatchTick", () => {
 			expect(Str.startsWith("Worker exceeded resource limits")(error.body ?? "")).toBe(true)
 			expect(error.body?.length).toBe(300)
 			expect(error.message).toBe("Placed tick answered 500")
-		}),
-	)
-
-	it.effect("keeps what the fetch threw when the hop never answered", () =>
-		Effect.gen(function* () {
+		}
+		{
+			// keeps what the fetch threw when the hop never answered
 			const binding = {
 				fetch: () => Promise.reject(new Error("Worker exceeded CPU time limit.")),
 			}
 			const error = yield* dispatchFailure({ ...ENV, [SELF_BINDING]: binding })
 			expect(error.message).toBe("Placed tick request failed")
 			expect(error.failure).toBe("Worker exceeded CPU time limit.")
-		}),
-	)
-})
+		}
+	}),
+)

@@ -1,18 +1,16 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * Local's frame around the open page: the sidebar (a sheet below `md`), the mobile header, and in
  * the content column either the page (with the stale-data notice over it) or a connection screen.
  */
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { AppTooltip } from "@maple/views/kit/AppTooltip"
 import { FillRegion } from "@maple/views/kit/ScrollRegion"
 import { SidebarInset, SidebarTrigger, SidebarWrapper } from "@maple/views/kit/Sidebar"
 import { HStack } from "@maple/views/kit/Stack"
 import { Option } from "effect"
 import { isRangeKey } from "../../lib/time"
-import type { TimeFormat } from "../../page/kit/local-time"
+import type { TimeFormat } from "../../lib/local-time"
 import { type Location, queryOf } from "../../route"
 import { connectionOf } from "../../server/derive"
 import { describeNotice, UNKNOWN_SHOWN } from "../status"

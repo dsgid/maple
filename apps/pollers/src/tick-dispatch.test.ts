@@ -1,0 +1,155 @@
+import { expect, it } from "@effect/vitest"
+import { Effect, String as Str } from "effect"
+import * as Arr from "effect/Array"
+import {
+	authorizePollerTickRequest,
+	dispatchPollerTick,
+	POLLERS_HOP_SECRET,
+	SELF_BINDING,
+	TICK_PATH,
+} from "./tick-dispatch"
+
+const TOKEN = "pollers-hop-secret"
+const ENV = { [POLLERS_HOP_SECRET]: TOKEN, INTERNAL_SERVICE_TOKEN: "shared-internal-token" }
+
+const tickRequest = (init: {
+	cron?: string
+	lane?: string
+	timeoutMs?: string
+	authorization?: string
+	cfConnectingIp?: string
+	method?: string
+	path?: string
+}) => {
+	const url = new URL(`https://maple-pollers.internal${init.path ?? TICK_PATH}`)
+	if (init.cron !== undefined) url.searchParams.set("cron", init.cron)
+	if (init.lane !== undefined) url.searchParams.set("lane", init.lane)
+	if (init.timeoutMs !== undefined) url.searchParams.set("timeoutMs", init.timeoutMs)
+	return new Request(url, {
+		method: init.method ?? "POST",
+		headers: {
+			...(init.authorization === undefined ? undefined : { authorization: init.authorization }),
+			...(init.cfConnectingIp === undefined ? undefined : { "cf-connecting-ip": init.cfConnectingIp }),
+		},
+	})
+}
+
+const fakeBinding = (status: number, answer: { body?: string; headers?: HeadersInit } = {}) => {
+	const seen: Array<Request> = []
+	const binding = {
+		fetch: (input: RequestInfo, init?: RequestInit) => {
+			seen.push(new Request(input, init))
+			return Promise.resolve(
+				new Response(answer.body ?? null, {
+					status,
+					...(answer.headers === undefined ? undefined : { headers: answer.headers }),
+				}),
+			)
+		},
+	}
+	return { binding, seen }
+}
+
+it.effect("authorizePollerTickRequest", () =>
+	Effect.gen(function* () {
+		// accepts a known cron and lane with the per-Worker hop bearer
+		const tick = yield* authorizePollerTickRequest(
+			tickRequest({
+				cron: "*/15 * * * *",
+				lane: "digest",
+				authorization: `Bearer ${TOKEN}`,
+			}),
+			ENV,
+		)
+		expect(tick).toEqual({ cron: "*/15 * * * *", lane: "digest" })
+
+		// refuses internet requests carrying cf-connecting-ip with 404, even with the bearer
+		const error = yield* authorizePollerTickRequest(
+			tickRequest({
+				cron: "*/15 * * * *",
+				lane: "digest",
+				authorization: `Bearer ${TOKEN}`,
+				cfConnectingIp: "203.0.113.7",
+			}),
+			ENV,
+		).pipe(Effect.flip)
+		expect(error.status).toBe(404)
+
+		// refuses wrong tokens and unknown cron/lane
+		const statusOf = (request: Request, env: Record<string, unknown> = ENV) =>
+			authorizePollerTickRequest(request, env).pipe(
+				Effect.flip,
+				Effect.map((error) => error.status),
+			)
+		expect(
+			yield* statusOf(
+				tickRequest({
+					cron: "*/15 * * * *",
+					lane: "digest",
+					authorization: "Bearer shared-internal-token",
+				}),
+			),
+		).toBe(401)
+		expect(
+			yield* statusOf(
+				tickRequest({ cron: "*/5 * * * *", lane: "vercel", authorization: `Bearer ${TOKEN}` }),
+			),
+		).toBe(400)
+		expect(
+			yield* statusOf(
+				tickRequest({
+					cron: "*/15 * * * *",
+					lane: "digest",
+					timeoutMs: "-5",
+					authorization: `Bearer ${TOKEN}`,
+				}),
+			),
+		).toBe(400)
+
+		// clamps forwarded timeoutMs to the cron's wall-clock ceiling
+		const clamped = yield* authorizePollerTickRequest(
+			tickRequest({
+				cron: "*/15 * * * *",
+				lane: "session_checks",
+				timeoutMs: "999999",
+				authorization: `Bearer ${TOKEN}`,
+			}),
+			ENV,
+		)
+		expect(clamped).toEqual({ cron: "*/15 * * * *", lane: "session_checks", timeoutMs: 600_000 })
+	}),
+)
+
+it.effect("dispatchPollerTick", () =>
+	Effect.gen(function* () {
+		{
+			// posts the cron, lane, and remaining timeoutMs to the self binding with the hop secret
+			const { binding, seen } = fakeBinding(204)
+			yield* dispatchPollerTick(
+				"0 * * * *",
+				"cluster_reconcile",
+				{ ...ENV, [SELF_BINDING]: binding },
+				45_000,
+			)
+			expect(seen).toHaveLength(1)
+			const tick = yield* authorizePollerTickRequest(Arr.getUnsafe(seen, 0), ENV)
+			expect(tick).toEqual({ cron: "0 * * * *", lane: "cluster_reconcile", timeoutMs: 45_000 })
+		}
+		{
+			// reports ray and bounded body on handler error
+			const { binding } = fakeBinding(500, {
+				body: `  Worker exceeded resource limits ${Str.repeat(100_000)("x")}`,
+				headers: { "cf-ray": "9a00bb11cc22dd33-IAD" },
+			})
+			const error = yield* dispatchPollerTick("*/15 * * * *", "digest", {
+				...ENV,
+				[SELF_BINDING]: binding,
+			}).pipe(
+				Effect.catchTag("@maple/pollers/errors/PollerTickDispatchUnavailable", Effect.die),
+				Effect.flip,
+			)
+			expect(error.ray).toBe("9a00bb11cc22dd33-IAD")
+			expect(error.body?.length).toBe(300)
+		}
+	}),
+)

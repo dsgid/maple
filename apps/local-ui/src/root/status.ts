@@ -4,8 +4,8 @@
  */
 import { formatRelativeFrom } from "@maple/ui/lib/time-format"
 import type { Tone } from "@maple/ui/lib/tone"
-import { Option } from "effect"
-import type { TimeFormat } from "../page/kit/local-time"
+import { Number as Num, Option } from "effect"
+import type { TimeFormat } from "../lib/local-time"
 import { MISSES_BEFORE_DOWN, type ServerState } from "../server/state"
 
 /** Newer than this reads as live: wider than the default metric export interval (60 s). */
@@ -53,7 +53,7 @@ export const describeStatus = (maybeState: Option.Option<ServerState>, port: str
 			label: "Busy",
 			title: "Maple Local is running a slow query and will answer when it finishes",
 		}
-	if (last !== null && data.checkedAtMs - last < FRESH_MS)
+	if (last !== null && Num.subtract(data.checkedAtMs, last) < FRESH_MS)
 		return { tone: "live", label: "Receiving", title: `Last telemetry arrived ${lastLabel}` }
 	if (lastLabel !== null)
 		return {

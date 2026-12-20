@@ -7,9 +7,12 @@ import { AlertsService } from "@maple/backend/services/alerts/AlertsService"
 import { AlertDestinationsService } from "@maple/backend/services/alerts/AlertDestinationsService"
 import { AlertReadModelsService } from "@maple/backend/services/alerts/AlertReadModelsService"
 import { AlertIncidentAckService } from "@maple/backend/services/alerts/AlertIncidentAckService"
+import { AlertIncidentResolver } from "@maple/backend/services/alerts/AlertIncidentResolver"
 import { AlertIncidentPagesService } from "@maple/backend/services/alerts/AlertIncidentPagesService"
 import { AlertRulesService } from "@maple/backend/services/alerts/AlertRulesService"
 import { EscalationChainsService } from "@maple/backend/services/alerts/EscalationChainsService"
+import { AlertFlowsService } from "@maple/backend/services/alerts/AlertFlowsService"
+import { AlertFlowBacktestService } from "@maple/backend/services/alerts/AlertFlowBacktestService"
 import { AlertMaintenanceWindowsService } from "@maple/backend/services/alerts/AlertMaintenanceWindowsService"
 import { OnCallSchedulesService } from "@maple/backend/services/alerts/OnCallSchedulesService"
 import { AlertSilencesService } from "@maple/backend/services/alerts/AlertSilencesService"
@@ -19,6 +22,7 @@ import { ErrorIssueReadModelsService } from "@maple/backend/services/errors/Erro
 import { UsersReadService } from "@maple/backend/services/users/UsersReadService"
 import { AiEvaluationReadService } from "@maple/backend/services/ai-evaluations/AiEvaluationReadService"
 import { AiSessionReadService } from "@maple/backend/services/ai-sessions/AiSessionReadService"
+import { McpReadService } from "@maple/backend/services/mcp/McpReadService"
 import { ErrorGroupingService } from "@maple/backend/services/errors/ErrorGroupingService"
 import { ErrorIssueMergeService } from "@maple/backend/services/errors/ErrorIssueMergeService"
 import { ErrorIssueWorkflowService } from "@maple/backend/services/errors/ErrorIssueWorkflowService"
@@ -32,6 +36,7 @@ import { IngestSetupService } from "@maple/backend/services/onboarding/IngestSet
 import { OnboardingAgentRunService } from "@maple/backend/services/onboarding/OnboardingAgentRunService"
 import { RailwayMetricsService } from "@maple/backend/services/integrations/RailwayMetricsService"
 import { ScrapeTargetsService } from "@maple/backend/services/integrations/ScrapeTargetsService"
+import { ScrapeTargetRuntimeService } from "@maple/backend/services/integrations/ScrapeTargetRuntimeService"
 import { SearchConsoleService } from "@maple/backend/services/integrations/SearchConsoleService"
 import { UptimeMonitorsService } from "@maple/backend/services/uptime/UptimeMonitorsService"
 import { SlosService } from "@maple/backend/services/slos/SlosService"
@@ -46,9 +51,10 @@ import { AgentFeedbackService } from "@maple/backend/services/feedback/AgentFeed
 import { QueryEngineService } from "@maple/backend/services/warehouse/QueryEngineService"
 import { PromqlQueryService } from "@maple/backend/services/promql/PromqlQueryService"
 import { RetentionService } from "@maple/backend/services/retention/RetentionService"
-import { SecurityAuditStore } from "@maple/backend/services/security-audit/SecurityAuditStore"
+import { SecurityAuditRunReader } from "@maple/backend/services/security-audit/SecurityAuditRunReader"
 import { DependencyScanReader } from "@maple/backend/services/dependency-scan/DependencyScanService"
 import { SecurityFindingsService } from "@maple/backend/services/security/SecurityFindingsService"
+import { DeploymentsService } from "@maple/backend/services/deployments/DeploymentsService"
 import { RepoSandboxService } from "@maple/backend/services/sandbox/RepoSandboxService"
 import { VcsSourceService } from "@maple/backend/services/integrations/vcs/VcsSourceService"
 import { VercelIntegrationService } from "@maple/backend/services/integrations/VercelIntegrationService"
@@ -67,15 +73,19 @@ export const McpRuntimeServicesLive = Layer.mergeAll(
 	AlertDestinationsService.layer,
 	AlertReadModelsService.layer,
 	AlertIncidentAckService.layer,
+	AlertIncidentResolver.layer,
 	AlertIncidentPagesService.layer,
 	AlertRulesService.layer,
 	EscalationChainsService.layer,
+	AlertFlowsService.layer,
+	AlertFlowBacktestService.layer,
 	AlertMaintenanceWindowsService.layer,
 	OnCallSchedulesService.layer,
 	AlertSilencesService.layer,
 	AlertsService.layer,
 	AuditLogService.layer,
 	DashboardPersistenceService.layer,
+	DeploymentsService.layer,
 	ErrorActorsService.layer,
 	ErrorIssueReadModelsService.layer,
 	ErrorIssueWorkflowService.layer,
@@ -97,8 +107,9 @@ export const McpRuntimeServicesLive = Layer.mergeAll(
 	// The same layer `WarehouseQueryService.layer` provides itself, so both share one horizon cache.
 	RetentionService.layer,
 	ScrapeTargetsService.layer,
+	ScrapeTargetRuntimeService.layer,
 	SearchConsoleService.layer,
-	SecurityAuditStore.layer,
+	SecurityAuditRunReader.layer,
 	// The ai Worker has no `VcsSyncQueueProducer`: dependencies read through the reader alone.
 	SecurityFindingsService.layer.pipe(Layer.provide(DependencyScanReader.layer)),
 	SetupAuditService.layer,
@@ -110,6 +121,7 @@ export const McpRuntimeServicesLive = Layer.mergeAll(
 	UsersReadService.layer,
 	AiSessionReadService.layer,
 	AiEvaluationReadService.layer,
+	McpReadService.layer,
 	IngestRuleService.layer,
 	VcsCommitService.layer,
 	VcsSourceService.layer,

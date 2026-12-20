@@ -1,13 +1,11 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { parseBucketMs } from "@maple/ui/lib/format"
 import { Array as Arr, Record as Rec, String as Str } from "effect"
 import * as AsyncData from "@maple/views/data/async-data"
 import type { FixedMetricRow } from "@maple/views/charts/chart-spec"
-import { CHART_TOKENS, ServiceMetricsGrid } from "../../native/kit/ServiceMetricsGrid"
-import { commitMarkers } from "../../page/kit/service-metrics/markers"
-import type { CommitData, Release } from "../../page/kit/service-metrics/points"
+import { CHART_TOKENS, ServiceMetricsGrid } from "../../kit/ServiceMetricsGrid"
+import { commitMarkers } from "../../kit/service-metrics/markers"
+import type { CommitData, Release } from "../../kit/service-metrics/points"
 import { BenchMessage, type BenchModel, type BenchState, defineChartBench } from "./chart-bench"
 
 // `/lab/bench/service-detail`, `/lab/bench/service-detail-markers` and

@@ -35,12 +35,14 @@ import {
 	ErrorIncidentReason,
 	ErrorIncidentStatus,
 	ErrorIssueEventType,
+	ErrorNotificationEnvironmentRoute,
 	IssueEscalationReason,
 	IssueEscalationSource,
 	IssueEscalationStatus,
 	IssueKind,
 	IssueSeverity,
 	IssueSeveritySource,
+	MAX_ERROR_NOTIFICATION_ENV_ROUTES,
 	WorkflowState,
 } from "../error-issues"
 import { EndpointAccess, handlerChecks, requires } from "./endpoint-access"
@@ -52,10 +54,14 @@ export {
 	ErrorIncidentReason,
 	ErrorIncidentStatus,
 	ErrorIssueEventType,
+	ErrorNotificationEnvironmentRoute,
 	IssueFingerprintSource,
 	IssueKind,
 	IssueSeverity,
 	IssueSeveritySource,
+	MAX_ERROR_NOTIFICATION_ENV_NAME_CHARS,
+	MAX_ERROR_NOTIFICATION_ENV_ROUTES,
+	MAX_ERROR_NOTIFICATION_ENVS_PER_ROUTE,
 	WorkflowState,
 } from "../error-issues"
 
@@ -298,8 +304,9 @@ export class ErrorIssueTimeseriesPoint extends Schema.Class<ErrorIssueTimeseries
 }) {}
 
 export class ErrorIssueSampleTrace extends Schema.Class<ErrorIssueSampleTrace>("ErrorIssueSampleTrace")({
-	traceId: TraceId,
-	spanId: SpanId,
+	// `None` when the occurrence has no trace, or was not recorded on a span (an exception on a log).
+	traceId: Schema.OptionFromNullOr(TraceId),
+	spanId: Schema.OptionFromNullOr(SpanId),
 	serviceName: Schema.String,
 	timestamp: IsoDateTimeString,
 	exceptionMessage: Schema.String,
@@ -566,6 +573,7 @@ export class ErrorNotificationPolicyDocument extends Schema.Class<ErrorNotificat
 )({
 	enabled: Schema.Boolean,
 	destinationIds: Schema.Array(AlertDestinationId),
+	environmentRoutes: Schema.Array(ErrorNotificationEnvironmentRoute),
 	notifyOnFirstSeen: Schema.Boolean,
 	notifyOnRegression: Schema.Boolean,
 	notifyOnResolve: Schema.Boolean,
@@ -583,6 +591,11 @@ export class ErrorNotificationPolicyUpsertRequest extends Schema.Class<ErrorNoti
 )({
 	enabled: Schema.optionalKey(Schema.Boolean),
 	destinationIds: Schema.optionalKey(Schema.Array(AlertDestinationId)),
+	environmentRoutes: Schema.optionalKey(
+		Schema.Array(ErrorNotificationEnvironmentRoute).check(
+			Schema.isMaxLength(MAX_ERROR_NOTIFICATION_ENV_ROUTES),
+		),
+	),
 	notifyOnFirstSeen: Schema.optionalKey(Schema.Boolean),
 	notifyOnRegression: Schema.optionalKey(Schema.Boolean),
 	notifyOnResolve: Schema.optionalKey(Schema.Boolean),
@@ -1020,6 +1033,19 @@ export class ErrorsApiGroup extends HttpApiGroup.make("errors")
 			success: ErrorIssueAffectedUsersResponse,
 			error: [ErrorPersistenceError, ErrorIssueNotFoundError, ...warehouseReadHttpErrors],
 		}).annotate(AuditedRead, "telemetry.read"),
+	)
+	.add(
+		HttpApiEndpoint.get("getNotificationPolicy", "/notification-policy", {
+			success: ErrorNotificationPolicyDocument,
+			error: ErrorPersistenceError,
+		}),
+	)
+	.add(
+		HttpApiEndpoint.put("upsertNotificationPolicy", "/notification-policy", {
+			payload: ErrorNotificationPolicyUpsertRequest,
+			success: ErrorNotificationPolicyDocument,
+			error: [ErrorForbiddenError, ErrorPersistenceError, ErrorNotificationUnknownDestinationError],
+		}).annotate(EndpointAccess, handlerChecks("error_policy:manage")),
 	)
 	.add(
 		HttpApiEndpoint.get("getEscalationPolicy", "/escalation-policy", {

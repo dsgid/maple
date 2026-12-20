@@ -1,11 +1,9 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { UiSchema } from "@effect/ui"
-import { BrowserHost, Html } from "@effect/ui/html"
+import { UiSchema } from "effect/ui"
+import { BrowserHost, Html } from "effect/ui/html"
 import { Array as Arr, Effect, Fiber, Layer, Schema } from "effect"
 import { afterEach, describe, expect, test, vi } from "vitest"
-import { portalToBody } from "../ui/overlay/portal"
-import { pinAboveOverlays } from "../ui/overlay/top-layer"
+import { portalToBody } from "./overlay/portal"
+import { pinAboveOverlays } from "./overlay/top-layer"
 import { Dialog } from "./Dialog"
 import { DialogPortal, DialogTitle } from "./DialogView"
 

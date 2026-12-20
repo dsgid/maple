@@ -1,19 +1,21 @@
+export * from "@maple/query-client/promql"
 export * from "./discovery"
-export * from "./display"
-export * from "./hints"
 export * from "./labels"
-export * from "./names"
 export * from "./source"
 export {
+	EXEMPLAR_EXPORT_LAG_MS,
 	type PromqlCatalogRow,
 	type PromqlPushdownRow,
 	promqlPushdownRowSchema,
 	promqlCatalogRowSchema,
+	type PromqlExemplarsRow,
+	promqlExemplarsRowSchema,
 	type PromqlMetadataRow,
 	promqlMetadataRowSchema,
 	promqlAttributeValuesQuery,
 	promqlIdentityValuesQuery,
 	promqlMetadataQuery,
+	promqlMetricResourceValuesQuery,
 	type PromqlSelectorRow,
 	promqlSelectorRowSchema,
 	type PromqlSeriesLabelsRow,
