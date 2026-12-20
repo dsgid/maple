@@ -1,8 +1,9 @@
 ---
-title: "Metrics"
+title: "Explore and chart OpenTelemetry metrics"
 description: "Browse every OpenTelemetry metric Maple has received, then chart one with an aggregation, a filter, and a breakdown by attribute."
 group: "Explore"
 order: 3
+navLabel: "Metrics"
 ---
 
 The **Metrics** page lists every metric Maple received in the selected time range, with its type, emitting service and data point count. Open a metric to chart it: choose an aggregation, filter by attribute, break it down by a dimension, and add the chart to a dashboard or turn it into an alert.
@@ -18,7 +19,7 @@ Metrics arrive over OTLP from an OpenTelemetry SDK or collector, or from a [Prom
 | Histogram             | **Histogram** | Request duration with explicit buckets.         |
 | Exponential histogram | **Exp Hist**  | Request duration with exponential buckets.      |
 
-OTLP Summary metrics are not stored. The Prometheus scraper converts summaries into sums and a quantile gauge before ingest.
+An OTLP Summary metric has no type of its own. It is stored as two sums, `<name>_count` and `<name>_sum`, and a gauge named `<name>` with one series per `quantile` attribute. A `quantile` attribute the point already carries is kept on those gauge points as `exported_quantile` (and an `exported_quantile` of its own as `exported_exported_quantile`). The Prometheus scraper stores summaries the same way. [Maple Local](/docs/local-mode) drops OTLP Summary points: convert them to sums and gauges before you send them there.
 
 The **Service** column and the service filter read the `service.name` resource attribute. Data point attributes become the dimensions you can filter and group by.
 
@@ -63,7 +64,7 @@ On a histogram or gauge, the line chart also draws a dot for the highest exempla
 
 A histogram or exponential histogram has a **Line** and **Distribution** toggle above the chart. **Distribution** replaces the line with a heatmap of the histogram's buckets:
 
-- Time runs across, and value buckets run up, labelled by their upper bound (for example `≤ 250ms`).
+- Time runs across, and value buckets run up, labeled by their upper bound (for example `≤ 250ms`).
 - Each cell's color is how many observations fell in that bucket in that time slot, on a log scale, so a few outliers stay visible next to the bulk of the traffic.
 
 Click a cell to list the exemplars recorded in it in the **Exemplars** panel. Click **Show all**, or the cell again, to go back to every exemplar.
@@ -93,7 +94,7 @@ The [MCP server](/docs/reference/mcp) exposes the same data:
 
 - **"No metrics found".** No metric matched the search, type or time range. Clear the search and widen the range.
 - **"No data for this metric in the selected range".** The metric exists but had no data points in this window. Widen the range, or check that the emitting service is still running.
-- **A summary metric is missing.** OTLP summaries are dropped at ingest. Export histograms instead.
+- **A summary metric is missing.** A summary is stored as `<name>_count`, `<name>_sum` and a gauge named `<name>` with a `quantile` attribute. Search for those names. Export histograms instead if you need percentiles across services. [Maple Local](/docs/local-mode) drops OTLP Summary points, so there the names find nothing.
 - **"Not enough datapoints for a preview".** The metric has too few data points in range to draw a sparkline. Open the metric to see its values.
 - **Rates look wrong.** `rate` and `increase` apply to monotonic cumulative sums. For a gauge, use `avg` or `max`.
 

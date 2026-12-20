@@ -1,4 +1,3 @@
-import { Array as Arr, String as Str } from "effect"
 /**
  * The catalogue of dev-only lab surfaces under `/lab`.
  *
@@ -6,10 +5,6 @@ import { Array as Arr, String as Str } from "effect"
  * family over fixture data (widgets, provenance nodes, trace views), **benches**
  * are synthetic perf harnesses. Each has a lazy module in `entries/`, so none of
  * them reaches the startup bundle.
- *
- * `registry.test.ts` asserts this list and `entries/` agree, so adding an entry
- * module without a line here fails the test rather than silently missing from
- * the `/lab` index page.
  */
 export const LAB_ROOT = "/lab"
 
@@ -366,6 +361,22 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		session: "none",
 	},
 	{
+		path: "/lab/alert-flows",
+		title: "Alert flows",
+		description:
+			"The alert flow list (Effect UI) inside the real shell, populated, empty with its templates, loading and failed; the canvas editor with the mockup's flow, a new flow and a broken graph; a run's steps, with its flow unreadable or deleted, and a run that is gone (`?item=`, `?data=worst`).",
+		kind: "lab",
+		session: "none",
+	},
+	{
+		path: "/lab/smart-alerts",
+		title: "Smart Alerts",
+		description:
+			"The Smart Alerts page (Effect UI) inside the real shell over fixture reads: populated with more to load, loading, waiting for a first report, warming up, scoring with nothing stored, filtered to one kind, a filter with no rows, stalled and a failed read (`?item=`); `data=worst` leads with a long service and reason.",
+		kind: "lab",
+		session: "none",
+	},
+	{
 		path: "/lab/escalation-editor",
 		title: "Escalation chain editor",
 		description:
@@ -441,7 +452,7 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		path: "/lab/code-review-analytics",
 		title: "Code Review analytics",
 		description:
-			"The Review & CI Analytics tab (Effect UI) inside the real shell over fixture reviews: loaded, filtered by repository and author, a custom range, empty, filtered empty, loading, failing, and the GitHub status failing (`?item=`).",
+			"The Review & CI Analytics tab (Effect UI) inside the real shell over fixture reviews: loaded, filtered by repository and author, a custom range, empty, filtered empty, loading, failing, the GitHub status failing, and the empty and opportunity states (`?item=`).",
 		kind: "lab",
 		session: "none",
 	},
@@ -482,6 +493,14 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		title: "Cloud cost budget form",
 		description:
 			"The budget editor (Effect UI) inside the real shell over fixture budgets: new, prefilled from a slice of spend, editing, invalid, one currency, waiting for and failing to read the options, saving, a refused save, a member without the right, and the edit's loading, failed and missing reads (`?item=`).",
+		kind: "lab",
+		session: "none",
+	},
+	{
+		path: "/lab/dashboard-overlays",
+		title: "Dashboard overlays",
+		description:
+			"What a board's timeseries tiles draw over their plots, over fixture series: deploy markers on tiles scoped to one service (none on a tile across services), and exemplar dots on a metric tile that asked for them (`?item=`). A dot's trace link goes nowhere.",
 		kind: "lab",
 		session: "none",
 	},
@@ -639,9 +658,8 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 	},
 	{
 		path: "/lab/loaders",
-		title: "Chat loaders",
-		description:
-			"Every dot-matrix loader in the chat's pool, inline at both sizes it is used at, against real text.",
+		title: "Chat loader",
+		description: "The chat’s 3×3 dot animation in tool rows and inline with text.",
 		kind: "lab",
 		session: "none",
 	},
@@ -869,6 +887,14 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		session: "none",
 	},
 	{
+		path: "/lab/code-review-opportunity",
+		title: "Code review opportunity",
+		description:
+			"The Review & CI Settings tab (Effect UI) inside the real shell with repositories that open pull requests unreviewed: the card, with no card on file, saving, failed, as a member, and without one (`?item=`).",
+		kind: "lab",
+		session: "none",
+	},
+	{
 		path: "/lab/code-review-rules",
 		title: "Code review rules",
 		description:
@@ -896,7 +922,7 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		path: "/lab/service-runtimes",
 		title: "Service runtimes",
 		description:
-			"The service page (Effect UI) for fleet-api, a Google Cloud Run service with no Kubernetes workloads, over one hour, with a deploy that raised errors; one state at a time (`?item=overview|operations|dependencies|deploy`): `deploy` opens that deploy's drawer.",
+			"The service page (Effect UI) for fleet-api, a Google Cloud Run service with no Kubernetes workloads, over one hour, with a deploy that raised errors; one state at a time (`?item=overview|operations|dependencies|dependencies-kinds|dependencies-empty|deploy|runtime-setup`): `deploy` opens that deploy's drawer, `dependencies-kinds` lists one dependency of every kind, `dependencies-empty` none, `runtime-setup` is the Runtime card before the Go runtime instrumentation sends anything.",
 		kind: "lab",
 		session: "none",
 	},
@@ -912,7 +938,7 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		path: "/lab/services",
 		title: "Services",
 		description:
-			"The `/services` list (Effect UI) over fixture services: namespaces, deploys mid-rollout and with errors since, sampling, an unnamed service, alert and anomaly health; `&data=worst` is long names in many environments; one state at a time (`?item=list|releases|by-environment|unhealthy|health-gap|pinned|empty|never-received|loading|failed`). Its rows take the list keys.",
+			"The `/services` list (Effect UI) over fixture services: namespaces, deploys mid-rollout and with errors since, sampling, an unnamed service, alert and anomaly health; `&data=worst` is long names in many environments; one state at a time (`?item=list|releases|by-environment|sorted|unhealthy|health-gap|pinned|empty|never-received|loading|failed`). Its rows take the list keys.",
 		kind: "lab",
 		session: "none",
 	},
@@ -929,6 +955,14 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		title: "Metric exemplars",
 		description:
 			"The metric page (Effect UI) for a latency histogram over one hour with a slow dependency at 0:38, with its PromQL names and example query: exemplar dots on the p95 line and the Exemplars table (`?item=line`), the bucket heatmap whose cells narrow the table (`?item=distribution`), no exemplars (`?item=empty`), both reads failing (`?item=failed`).",
+		kind: "lab",
+		session: "none",
+	},
+	{
+		path: "/lab/metric-units",
+		title: "Metric units",
+		description:
+			"The metric page (Effect UI) for units beyond seconds and bytes, each with its instrumentation scopes and resource keys: a `{message}` counter whose top values rank by rate (`?item=counter`), a `MiBy` gauge grouped by a resource attribute (`?item=memory`), a `By/s` gauge beside its previous period (`?item=compare`).",
 		kind: "lab",
 		session: "none",
 	},
@@ -1021,6 +1055,14 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		session: "none",
 	},
 	{
+		path: "/lab/settings-native-data-platform",
+		title: "Settings (Effect UI), Data platform",
+		description:
+			"The Effect UI /settings page on its Data platform tab inside the real shell (`?item=`): connected ClickHouse with schema diff and collector config, and not yet connected.",
+		kind: "lab",
+		session: "none",
+	},
+	{
 		path: "/lab/settings-native-domains",
 		title: "Settings (Effect UI), Domains",
 		description:
@@ -1097,6 +1139,14 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		title: "Security cloud",
 		description:
 			"Security > Cloud (Effect UI) inside the real shell, over the answers its parity baselines are drawn from: AWS, Google Cloud and both, every setup and service state, all clear, a failed read and a finding of each cloud (`?item=`).",
+		kind: "lab",
+		session: "none",
+	},
+	{
+		path: "/lab/deployments",
+		title: "Deployments",
+		description:
+			"Deployments (Effect UI) inside the real shell, over a synthetic shop stack: a deploy that changed wiring, a failed one, the first one, a release-only record, none yet, a member's refusal and a failed read (`?item=`).",
 		kind: "lab",
 		session: "none",
 	},
@@ -1301,6 +1351,14 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		session: "none",
 	},
 	{
+		path: "/lab/dashboard-widget-units",
+		title: "Dashboard widget units",
+		description:
+			"The widget editor on a chart saved with no unit, over the OTel HTTP duration histogram (seconds): `?item=declared` reads the unit the metric reports, `?item=undeclared` falls back to the name.",
+		kind: "lab",
+		session: "none",
+	},
+	{
 		path: "/lab/promql-widget",
 		title: "PromQL widget",
 		description:
@@ -1377,17 +1435,3 @@ export const LAB_ENTRIES: ReadonlyArray<LabEntry> = [
 		session: "none",
 	},
 ]
-
-/** Anything under the `/lab` tree, index included. */
-export function isLabPath(pathname: string): boolean {
-	return pathname === LAB_ROOT || Str.startsWith(`${LAB_ROOT}/`)(pathname)
-}
-
-/**
- * Lab surfaces that render without a session: the index plus every entry
- * marked `session: "none"`. Used by the auth and plan gates.
- */
-export function isSessionlessLabPath(pathname: string): boolean {
-	if (pathname === LAB_ROOT || pathname === `${LAB_ROOT}/`) return true
-	return Arr.some(LAB_ENTRIES, (entry) => entry.session === "none" && entry.path === pathname)
-}

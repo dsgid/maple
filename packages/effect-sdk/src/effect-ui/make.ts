@@ -1,17 +1,18 @@
 // Effect UI is a public preview: every API is experimental by design here.
 // @effect-diagnostics experimentalApiUsage:off
-import { MessageLog, Renderer } from "@effect/ui"
 import { scrubUrl } from "@maple/browser-session"
-import { Duration, Effect, Layer, Tracer } from "effect"
+import { Array as Arr, Duration, Effect, Layer, String as Str, Tracer } from "effect"
+import { MessageLog, Renderer } from "effect/ui"
+import { withIntegration } from "../client/flushable-integration.js"
 import {
 	type FlushableTelemetry,
 	type MapleClientFlushableConfig,
 	make as makeFlushable,
 } from "../client/flushable.js"
-import { withIntegration } from "../client/flushable-integration.js"
+import { bootTiming, documentStartNanos } from "../client/navigation-timing.js"
 import { type CommandArgsPolicy, makeArgsScrubber } from "../foldkit/args.js"
 import type { CaptureExceptionOptions } from "../shared/flushable-tracer.js"
-import { documentStartNanos, nowNanos } from "../foldkit/tracer.js"
+import { nowNanos } from "../shared/time.js"
 import { makeNavigations, type Navigations } from "./navigation.js"
 import { makeEffectUiTracing } from "./tracing.js"
 
@@ -60,24 +61,6 @@ export interface MapleEffectUi extends FlushableTelemetry {
 	readonly navigated: (pathname: string) => void
 }
 
-// Not `instanceof`: test DOMs and older engines have no `PerformanceNavigationTiming` global.
-const isNavigationTiming = (entry: PerformanceEntry | undefined): entry is PerformanceNavigationTiming =>
-	entry?.entryType === "navigation"
-
-/** Where the page load's time went before the app started, in ms since navigation start. */
-const bootTiming = (): Record<string, number> => {
-	if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") return {}
-	const entry = performance.getEntriesByType("navigation")[0]
-	const document =
-		isNavigationTiming(entry) && entry.responseEnd > 0
-			? {
-					"maple.pageload.response_start_ms": Math.round(entry.responseStart),
-					"maple.pageload.response_end_ms": Math.round(entry.responseEnd),
-				}
-			: undefined
-	return { ...document, "maple.pageload.init_ms": Math.round(performance.now()) }
-}
-
 const DEFAULT_SLOW = { Update: 16, View: 50, Flush: 50 } satisfies Record<SlowPhase, number>
 
 /**
@@ -99,6 +82,7 @@ export const observe = (options: MapleEffectUiObserveOptions): Layer.Layer<never
 		keepCommands: new Set(options.keepCommands ?? []),
 		scrubArgs: makeArgsScrubber(options.commandArgs),
 		captureException: options.captureException,
+		onMessage: options.navigations?.event,
 	})
 	const thresholds = options.slowPhases === false ? undefined : { ...DEFAULT_SLOW, ...options.slowPhases }
 	const slow =
@@ -142,9 +126,21 @@ export const observe = (options: MapleEffectUiObserveOptions): Layer.Layer<never
  * Effect.runFork(Layer.launch(BrowserHost.mount(App, {}, root).pipe(Layer.provide(maple.layer))))
  * ```
  */
+/**
+ * Whether a pending child's name may go on a capped navigation. A `dropSpan` predicate needs the
+ * finished span, so with one set no names are copied.
+ */
+const exportableName = (config: MapleEffectUiConfig): ((name: string) => boolean) => {
+	// Snapshot the rules at startup, as the exporter does (Array.from always copies).
+	const hasPredicate = config.dropSpan !== undefined
+	const prefixes = Array.from(config.dropSpanNames ?? [])
+	return (name) => !hasPredicate && !Arr.some(prefixes, (prefix) => Str.startsWith(prefix)(name))
+}
+
 export const make = (config: MapleEffectUiConfig): MapleEffectUi => {
 	const routeName = config.routeName
-	const navigations = routeName === undefined ? undefined : makeNavigations()
+	const navigations =
+		routeName === undefined ? undefined : makeNavigations({ isNameExportable: exportableName(config) })
 	const telemetry = makeFlushable(
 		withIntegration(
 			{ ...config },
@@ -169,8 +165,17 @@ export const make = (config: MapleEffectUiConfig): MapleEffectUi => {
 			void telemetry.flush()
 		},
 	})
+	// A hidden page paints no frame: the open navigation stops waiting on children that wait for one.
+	const onVisibilityChange = navigations?.visibilityChanged
+	if (onVisibilityChange !== undefined && typeof document !== "undefined")
+		document.addEventListener("visibilitychange", onVisibilityChange)
 	return {
 		...telemetry,
+		dispose: () => {
+			if (onVisibilityChange !== undefined && typeof document !== "undefined")
+				document.removeEventListener("visibilitychange", onVisibilityChange)
+			return telemetry.dispose()
+		},
 		layer: observed.pipe(Layer.provideMerge(telemetry.layer)),
 		navigated: (pathname) => {
 			if (navigations === undefined || routeName === undefined) return

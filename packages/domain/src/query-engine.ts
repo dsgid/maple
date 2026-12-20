@@ -1,4 +1,4 @@
-import { Schema, Array as Arr, String as Str } from "effect"
+import { Number as Num, Schema, Array as Arr, String as Str } from "effect"
 import {
 	ALERT_REDUCERS,
 	QUERY_BUILDER_DATA_SOURCES,
@@ -25,6 +25,14 @@ export const TinybirdDateTime = Schema.String.check(Schema.isPattern(dateTimePat
 	Schema.annotate({
 		identifier: "TinybirdDateTime",
 		description: "Date time string in YYYY-MM-DD HH:mm:ss[.fffffffff] format",
+	}),
+)
+
+/** Timeseries bucket width in whole seconds, greater than zero. */
+export const BucketSeconds = Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0)).pipe(
+	Schema.annotate({
+		identifier: "BucketSeconds",
+		description: "Timeseries bucket width in whole seconds, greater than zero.",
 	}),
 )
 
@@ -101,7 +109,8 @@ const attributeFilterFields = {
 	value: Schema.optional(Schema.String),
 	/** Candidate set for `mode: "in"`. Ignored by every other mode, which read `value`. */
 	values: Schema.optional(Schema.Array(Schema.String)),
-	mode: Schema.Literals(["equals", "exists", "gt", "gte", "lt", "lte", "contains", "in"]),
+	/** `has` matches when the JSON array stored in the attribute contains `value`. */
+	mode: Schema.Literals(["equals", "exists", "gt", "gte", "lt", "lte", "contains", "in", "has"]),
 	negated: Schema.optional(Schema.Boolean),
 }
 
@@ -158,6 +167,10 @@ export const TracesFilters = Schema.Struct({
 	serviceNames: Schema.optional(Schema.Array(ServiceName)),
 	spanNames: Schema.optional(Schema.Array(SpanName)),
 	statusCode: Schema.optional(Schema.Literals(StatusCode.literals)),
+	/**
+	 * Entry spans only: `SpanKind IN ('Server', 'Consumer') OR ParentSpanId = ''`, the
+	 * `IsEntryPoint` set the rollups store. Not trace roots only; the name is historical.
+	 */
 	rootSpansOnly: Schema.optional(Schema.Boolean),
 	environments: Schema.optional(Schema.Array(DeploymentEnvironment)),
 	namespaces: Schema.optional(Schema.Array(ServiceNamespace)),
@@ -196,6 +209,11 @@ export const LogsFilters = Schema.Struct({
 	traceId: Schema.optional(TraceId),
 	spanId: Schema.optional(Schema.String),
 	search: Schema.optional(Schema.String),
+	/**
+	 * Exact OTel event names (`logs.EventName`): a record matches when its name is one of these.
+	 * The name is the OTLP `EventName`, or the `event.name` attribute where the emitter set one.
+	 */
+	eventNames: Schema.optional(Schema.Array(Schema.String)),
 	environments: Schema.optional(Schema.Array(DeploymentEnvironment)),
 	deploymentEnvMatchMode: Schema.optional(Schema.Literal("contains")),
 	namespaces: Schema.optional(Schema.Array(ServiceNamespace)),
@@ -206,8 +224,8 @@ export const LogsFilters = Schema.Struct({
 	excludedSeverities: Schema.optional(Schema.Array(Schema.String)),
 	excludedEnvironments: Schema.optional(Schema.Array(DeploymentEnvironment)),
 	excludedNamespaces: Schema.optional(Schema.Array(ServiceNamespace)),
-	// Breakdown groupBy "attribute" groups by this LogAttributes key; "resource_attribute"
-	// by the ResourceAttributes key. Same field names as MetricsFilters.
+	// groupBy "attribute" groups by this LogAttributes key; "resource_attribute" by the
+	// ResourceAttributes key, on timeseries and breakdowns. Same field names as MetricsFilters.
 	groupByAttributeKey: Schema.optional(Schema.String),
 	groupByResourceAttributeKey: Schema.optional(Schema.String),
 })
@@ -384,7 +402,10 @@ export const LogsTimeseriesQuery = Schema.Struct({
 	kind: Schema.Literal("timeseries"),
 	source: Schema.Literal("logs"),
 	metric: Schema.Literal("count"),
-	groupBy: Schema.optional(Schema.Array(Schema.Literals(["service", "severity", "none"]))),
+	// "attribute" and "resource_attribute" read the key from `filters`, as the breakdown does.
+	groupBy: Schema.optional(
+		Schema.Array(Schema.Literals(["service", "severity", "attribute", "resource_attribute", "none"])),
+	),
 	filters: Schema.optional(LogsFilters),
 	bucketSeconds: Schema.optional(Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0))),
 	// Opt-in top-N series cap: keep only the N largest groups (by total count
@@ -488,6 +509,9 @@ export type MetricsSparklinesQuery = typeof MetricsSparklinesQuery.Type
  */
 export const MAX_TRACES_LIST_OFFSET = 2_000
 
+export const TracesListRoot = Schema.Literals(["stored", "missing", "any"])
+export type TracesListRoot = typeof TracesListRoot.Type
+
 export const TracesListQuery = Schema.Struct({
 	kind: Schema.Literal("list"),
 	source: Schema.Literal("traces"),
@@ -511,8 +535,18 @@ export const TracesListQuery = Schema.Struct({
 		),
 	),
 	cursor: Schema.optional(Schema.String),
-	sortBy: Schema.optional(Schema.Literals(["timestamp", "durationMs"])),
+	/** `spanCount` needs `groupByTrace` and reads the trace index (see `root`). */
+	sortBy: Schema.optional(Schema.Literals(["timestamp", "durationMs", "spanCount"])),
 	sortDir: Schema.optional(Schema.Literals(["asc", "desc"])),
+	/**
+	 * Grouped list only: `stored` (the default), `missing` for traces with no stored root, `any`.
+	 * `missing`, `any`, a span count bound and the `spanCount` sort read the trace index: a window
+	 * of a day at most, no `durationMs` sort, and with `missing` or `any` only service filters.
+	 */
+	root: Schema.optional(TracesListRoot),
+	/** Grouped list only: traces with at least / at most this many spans. */
+	minSpanCount: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+	maxSpanCount: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 })
 export type TracesListQuery = typeof TracesListQuery.Type
 
@@ -562,6 +596,9 @@ export const TracesFacetDimension = Schema.Literals([
 	"httpStatus",
 	"deploymentEnv",
 	"serviceNamespace",
+	// Traces by whether their root span is stored (`stored`, `missing`, `unknown`). Read from the
+	// trace index only when asked for by name, under service filters, over a day at most.
+	"root",
 ])
 export type TracesFacetDimension = typeof TracesFacetDimension.Type
 
@@ -637,6 +674,18 @@ export const PromqlLabelValuesQuery = Schema.Struct({
 })
 export type PromqlLabelValuesQuery = typeof PromqlLabelValuesQuery.Type
 
+/** The instrumentation scopes (library name and version) that emitted one metric over the window. */
+export const MetricScopesQuery = Schema.Struct({
+	kind: Schema.Literal("metricScopes"),
+	source: Schema.Literal("metrics"),
+	metricName: Schema.String,
+	metricType: MetricType,
+	limit: Schema.optional(
+		Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(100)),
+	),
+})
+export type MetricScopesQuery = typeof MetricScopesQuery.Type
+
 export const LogsCountQuery = Schema.Struct({
 	kind: Schema.Literal("count"),
 	source: Schema.Literal("logs"),
@@ -665,6 +714,7 @@ export const QuerySpec = Schema.Union([
 	TracesStatsQuery,
 	AttributeValuesQuery,
 	PromqlLabelValuesQuery,
+	MetricScopesQuery,
 	LogsCountQuery,
 ])
 export type QuerySpec = typeof QuerySpec.Type
@@ -756,6 +806,14 @@ export const AttributeValueItem = Schema.Struct({
 })
 export type AttributeValueItem = typeof AttributeValueItem.Type
 
+/** One instrumentation scope; a datapoint sent without one has an empty name and version. */
+export const MetricScopeItem = Schema.Struct({
+	name: Schema.String,
+	version: Schema.String,
+	count: Schema.Number,
+})
+export type MetricScopeItem = typeof MetricScopeItem.Type
+
 export const SparklinePoint = Schema.Struct({
 	bucket: Schema.String,
 	avgValue: Schema.Number,
@@ -805,6 +863,11 @@ export const QueryEngineResult = Schema.Union([
 		kind: Schema.Literal("attributeValues"),
 		source: Schema.Literals(QUERY_BUILDER_DATA_SOURCES),
 		data: Schema.Array(AttributeValueItem),
+	}),
+	Schema.Struct({
+		kind: Schema.Literal("metricScopes"),
+		source: Schema.Literal("metrics"),
+		data: Schema.Array(MetricScopeItem),
 	}),
 	Schema.Struct({
 		kind: Schema.Literal("count"),
@@ -923,17 +986,6 @@ export class QueryEngineEvaluateRequest extends Schema.Class<QueryEngineEvaluate
 	sampleCountStrategy: QueryEngineSampleCountStrategy,
 }) {}
 
-export class QueryEngineEvaluateResponse extends Schema.Class<QueryEngineEvaluateResponse>(
-	"QueryEngineEvaluateResponse",
-)({
-	value: Schema.NullOr(Schema.Number),
-	sampleCount: Schema.Number,
-	hasData: Schema.Boolean,
-	reason: Schema.optional(Schema.String),
-	reducer: QueryEngineAlertReducer,
-	observations: Schema.Array(QueryEngineAlertObservation),
-}) {}
-
 /**
  * Compiled, evaluation-ready form of an alert rule's query.
  *
@@ -987,7 +1039,7 @@ export const SESSION_LIVE_WINDOW_SECONDS = 300
  * The browser SDK's hard cap on one session's lifetime (`@maple/browser-session`'s session record,
  * which keeps its own copy): a replay window never needs to reach further than this past its start.
  */
-export const MAX_SESSION_MS = 24 * 60 * 60 * 1000
+export const MAX_SESSION_MS = Num.multiply(Num.multiply(Num.multiply(24, 60), 60), 1000)
 
 export {
 	SESSION_QUALITY_TAGS,

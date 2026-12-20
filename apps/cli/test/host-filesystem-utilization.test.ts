@@ -3,15 +3,16 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as CH from "@maple/query-engine/ch"
-import { Effect, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+import { DateTime, Effect, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
 import schemaSql from "@maple/local-server/schema/local-schema.sql" with { type: "text" }
 import { Chdb } from "@maple/local-server/chdb"
 import { LOCAL_ORG_ID } from "../src/core/executor"
 import { decodeJsonEachRow } from "@maple/local-server/chdb-rows"
 import { describeWithChdb } from "./libchdb-test-support"
 
-const iso = (ms: number) => Str.replace("Z", "")(Str.replace("T", " ")(new Date(ms).toISOString()))
-const nowMs = Date.now()
+const iso = (ms: number) =>
+	Str.replace("Z", "")(Str.replace("T", " ")(DateTime.formatIso(DateTime.makeUnsafe(ms))))
+const nowMs = DateTime.nowUnsafe().epochMilliseconds
 const window = { startTime: Str.slice(0, 19)(iso(nowMs - 3_600_000)), endTime: Str.slice(0, 19)(iso(nowMs)) }
 
 // The hostmetrics receiver emits utilization with no `state`; other shippers split it by state.
@@ -58,30 +59,34 @@ describeWithChdb("host filesystem utilization", () => {
 	const params = { orgId: LOCAL_ORG_ID, ...window }
 
 	test("host disk % reads stateless points and keeps only the used share of split ones", async () => {
-		const rows = decodeHosts(await run(CH.compile(CH.listHostsQuery({}), params)))
-		const disk = Rec.fromEntries(Arr.map(rows, (row) => [row.hostName, Number(row.diskPct)]))
-		expect(disk["receiver-host"]).toBeCloseTo(0.42)
-		expect(disk["split-host"]).toBeCloseTo(0.6)
-	})
-
-	test("per-mount filesystems read stateless points", async () => {
-		const rows = decodeMounts(
-			await run(CH.compile(CH.hostFilesystemsQuery({ hostName: "receiver-host" }), params)),
-		)
-		// The squashfs mount reads 100% and is dropped, as in the headline disk %.
-		expect(Arr.map(rows, (row) => [row.mountpoint, Number(row.usedMax)])).toEqual([["/", 0.42]])
-		const split = decodeMounts(
-			await run(CH.compile(CH.hostFilesystemsQuery({ hostName: "split-host" }), params)),
-		)
-		expect(Number(split[0]?.usedAvg)).toBeCloseTo(0.6)
-	})
-
-	test("the filesystem chart series reads stateless points", async () => {
-		const series = (hostName: string) =>
-			CH.compile(CH.hostFilesystemTimeseriesQuery({ hostName }), { ...params, bucketSeconds: 3600 })
-		const receiver = decodeSeries(await run(series("receiver-host")))
-		expect(Arr.map(receiver, (row) => [row.attributeValue, Number(row.avgValue)])).toEqual([["/", 0.42]])
-		const split = decodeSeries(await run(series("split-host")))
-		expect(Arr.map(split, (row) => Number(row.avgValue))).toEqual([0.6])
+		{
+			const rows = decodeHosts(await run(CH.compile(CH.listHostsQuery({}), params)))
+			const disk = Rec.fromEntries(Arr.map(rows, (row) => [row.hostName, Number(row.diskPct)]))
+			expect(disk["receiver-host"]).toBeCloseTo(0.42)
+			expect(disk["split-host"]).toBeCloseTo(0.6)
+		}
+		{
+			// per-mount filesystems read stateless points
+			const rows = decodeMounts(
+				await run(CH.compile(CH.hostFilesystemsQuery({ hostName: "receiver-host" }), params)),
+			)
+			// The squashfs mount reads 100% and is dropped, as in the headline disk %.
+			expect(Arr.map(rows, (row) => [row.mountpoint, Number(row.usedMax)])).toEqual([["/", 0.42]])
+			const split = decodeMounts(
+				await run(CH.compile(CH.hostFilesystemsQuery({ hostName: "split-host" }), params)),
+			)
+			expect(Number(split[0]?.usedAvg)).toBeCloseTo(0.6)
+		}
+		{
+			// the filesystem chart series reads stateless points
+			const series = (hostName: string) =>
+				CH.compile(CH.hostFilesystemTimeseriesQuery({ hostName }), { ...params, bucketSeconds: 3600 })
+			const receiver = decodeSeries(await run(series("receiver-host")))
+			expect(Arr.map(receiver, (row) => [row.attributeValue, Number(row.avgValue)])).toEqual([
+				["/", 0.42],
+			])
+			const split = decodeSeries(await run(series("split-host")))
+			expect(Arr.map(split, (row) => Number(row.avgValue))).toEqual([0.6])
+		}
 	})
 })

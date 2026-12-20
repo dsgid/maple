@@ -1,4 +1,5 @@
 import * as Clerk from "@distilled.cloud/clerk"
+import { organizationFeatureFlagsFrom } from "@maple/domain/organization-feature-flags"
 import * as Policy from "@maple/domain/policy"
 import { MAPLE_PRODUCT_ID, type ProductId, organizationCreationMetadata } from "@maple/domain/product"
 import { ownBillingCustomer } from "@maple/backend/services/billing/billing-customer"
@@ -45,6 +46,7 @@ const PURGE_ORDER: ReadonlyArray<TableName> = [
 	"DashboardVersions",
 	"Dashboards",
 	"AlertDeliveryEvents",
+	"AlertDeliverySends",
 	// Before its incident: an event row references it.
 	"AlertIncidentEvents",
 	"AlertEscalationRuns",
@@ -187,6 +189,7 @@ const PURGE_ORDER: ReadonlyArray<TableName> = [
 	"FeatureRequests",
 	// A deleted member org stops being billed to anyone. A billing org with members is refused.
 	"OrgBillingLinks",
+	"OrgDeletionReservations",
 	// Drop rules and the hash salt: a recreated org must not silently lose data to old rules.
 	"OrgIngestRules",
 	"OrgIngestRuleSettings",
@@ -306,6 +309,7 @@ export const ORG_DELETE_REGISTRY = {
 
 /** Read model for the org identity — sourced from Clerk when available. */
 export interface OrganizationInfo {
+	readonly smartAlertsShadow?: boolean
 	readonly id: OrgId
 	readonly name: string | null
 	readonly slug: string | null
@@ -393,6 +397,8 @@ export class OrganizationService extends Context.Service<OrganizationService, Or
 					slug: org.slug,
 					imageUrl: org.has_image ? (org.image_url ?? null) : null,
 					createdAtMs: org.created_at,
+					smartAlertsShadow:
+						organizationFeatureFlagsFrom(org.public_metadata).smartAlertsShadow === true,
 				} satisfies OrganizationInfo
 			})
 

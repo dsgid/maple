@@ -12,16 +12,16 @@
  */
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join, relative } from "node:path"
-import { Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+import { Number as Num, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
 
 const encodeJsonTabbed = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown, { space: "\t" }))
 
 const root = join(import.meta.dir, "..")
 /** Each scanned source root and the paths under it that are kit or fixtures, not pages. */
 const SOURCES = [
-	{ dir: join(root, "apps/web/src"), exempt: /^(page\/kit|native\/kit|native\/model\/kit|lab)\// },
-	{ dir: join(root, "apps/local-ui/src"), exempt: /^page\/kit\// },
-	{ dir: join(root, "packages/views/src"), exempt: /^(ui|kit|parity|fixtures)\// },
+	{ dir: join(root, "apps/web/src"), exempt: /^(kit|lab)\// },
+	{ dir: join(root, "apps/local-ui/src"), exempt: /^kit\// },
+	{ dir: join(root, "packages/views/src"), exempt: /^(kit|testing|fixtures)\// },
 ]
 const baselineFile = join(root, "scripts/ui-class-patterns.json")
 const MIN_FILES = 3
@@ -50,10 +50,10 @@ const patternOf = (raw: string): string | undefined => {
 
 const filesByPattern = new Map<string, Set<string>>()
 const pageFiles = Arr.flatMap(SOURCES, ({ dir, exempt }) => [
-	...walk(dir, (path) => exempt.test(relative(dir, path))),
+	...walk(dir, (path) => exempt.test(relative(dir, path).replaceAll("\\", "/"))),
 ])
 for (const file of pageFiles) {
-	const path = relative(root, file)
+	const path = relative(root, file).replaceAll("\\", "/")
 	for (const match of readFileSync(file, "utf8").matchAll(/"([^"\n]*)"|`([^`$\n]*)`/g)) {
 		const pattern = patternOf(match[1] ?? match[2] ?? "")
 		if (pattern === undefined) continue
@@ -84,7 +84,10 @@ const hint = (pattern: string) =>
 				: "a kit component that owns this look"
 
 const grew = Arr.map(
-	Arr.filter([...current], ([pattern, count]) => count > (previous.get(pattern) ?? MIN_FILES - 1)),
+	Arr.filter(
+		[...current],
+		([pattern, count]) => count > (previous.get(pattern) ?? Num.decrement(MIN_FILES)),
+	),
 	([pattern, count]) => ({ pattern, count, was: previous.get(pattern) ?? 0 }),
 )
 const shrank = Arr.map(
@@ -99,12 +102,12 @@ const report = (title: string, rows: ReadonlyArray<{ pattern: string; count: num
 		for (const file of [...(filesByPattern.get(pattern) ?? [])].slice(0, 5))
 			console.error(`      ${file}`)
 	}
-	if (rows.length > 40) console.error(`  ... and ${rows.length - 40} more`)
+	if (rows.length > 40) console.error(`  ... and ${Num.subtract(rows.length, 40)} more`)
 }
 
 if (grew.length > 0 && !process.argv.includes("--allow-increase")) {
 	report(
-		"These class strings now repeat in more page files. Use the kit instead of copying them (see apps/web/CLAUDE.md):\n",
+		"These class strings now repeat in more page files. Call the kit component instead; if none fits, add one to packages/views/src/kit (or apps/web/src/kit for a page-level piece) and move every copy onto it (packages/views/src/kit/INDEX.md lists the kit):\n",
 		grew,
 	)
 	process.exit(1)
@@ -122,7 +125,8 @@ if (process.argv.includes("--check")) {
 } else {
 	const sorted = Rec.fromEntries([...current].sort(([a], [b]) => Str.localeCompare(b)(a)))
 	writeFileSync(baselineFile, `${encodeJsonTabbed(sorted)}\n`)
-	const total = (counts: Iterable<number>) => Arr.reduce([...counts], 0, (sum, count) => sum + count)
+	const total = (counts: Iterable<number>) =>
+		Arr.reduce([...counts], 0, (sum, count) => Num.sum(sum, count))
 	console.log(
 		`ui-class-patterns: ${previous.size} -> ${current.size} patterns, ${total(previous.values())} -> ${total(current.values())} file uses`,
 	)

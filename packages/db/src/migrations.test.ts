@@ -5,7 +5,12 @@ import * as Migrate from "@maple-dev/effect-orm/migrate"
 import { Effect, Layer, Option, Array as Arr, String as Str } from "effect"
 import { describe, expect, it } from "vitest"
 import { PUBLISHED_TABLES } from "@maple/domain/electric-shapes"
-import { bundledMigrations, listBundledMigrations, migrateBundled, readBundledMigrationsSql } from "./migrate"
+import {
+	bundledSqlMigrations,
+	listBundledMigrations,
+	migrateBundled,
+	readBundledMigrationsSql,
+} from "./migrate"
 
 /** The folder for a migration by its name (the part after the kit's timestamp prefix). */
 const migrationNamed = (name: string) => {
@@ -65,6 +70,163 @@ describe("migrations", () => {
 			)
 		).rows[0]?.count
 
+	it("migrates alert tiers and bounded histories once, without crossing tenants or rewriting current histories", async () => {
+		const pg = new PGlite()
+		try {
+			const name = "require_alert_tiers_and_history"
+			await pg.exec(readMigrationSqlBefore(name))
+			await pg.exec(`
+				INSERT INTO alert_rules (
+					id, org_id, name, severity, signal_type, comparator, threshold, threshold_upper, window_minutes,
+					consecutive_breaches_required, consecutive_healthy_required, breaches_out_of,
+					destination_ids_json, thresholds_json, reducer, no_data_behavior, created_at, updated_at, created_by, updated_by
+				)
+				SELECT id, 'org', id, severity, 'error_rate', 'between', 0.1, 0.8, 5, 2, 3, m,
+				    '["b","a"]'::jsonb, tiers::jsonb, 'avg', 'skip', now(), now(), 'user', 'user'
+				FROM (VALUES
+					('warn', 'warning', NULL, NULL),
+					('crit', 'critical', NULL, NULL),
+					('window', 'warning', 4, NULL),
+					('multi', 'critical', NULL, '[{"severity":"warning"},{"severity":"critical"}]'),
+					('edited', 'critical', NULL, '[{"severity":"warning","value":12}]')
+				) AS rules(id, severity, m, tiers);
+				INSERT INTO alert_rule_states (org_id,rule_id,group_key,consecutive_breaches,consecutive_healthy,history_json,updated_at)
+				VALUES ('org','warn','a',1,0,NULL,now()),
+				       ('org','crit','b',2,0,NULL,now()),
+				       ('org','crit','c',0,75,NULL,now()),
+				       ('org','crit','d',0,0,NULL,now()),
+				       ('org','window','e',1,0,NULL,now()),
+				       ('org','multi','f',0,1,NULL,now()),
+				       ('org','multi','g',0,1,'[10,5,0]',now()),
+				       ('other','crit','h',1,0,NULL,now()),
+				       ('org','edited','i',1,0,NULL,now());
+			`)
+			const migration = readMigrationSql(name)
+			await pg.exec(migration)
+			await pg.exec(migration)
+			await pg.exec(
+				"INSERT INTO alert_rule_states (org_id,rule_id,group_key,updated_at) VALUES ('org','crit','j',now())",
+			)
+			const tiers = await pg.query(
+				"SELECT thresholds_json FROM alert_rules WHERE id IN ('warn','edited') ORDER BY id",
+			)
+			expect(tiers.rows).toEqual([
+				{ thresholds_json: [{ severity: "warning", value: 12 }] },
+				{
+					thresholds_json: [
+						{
+							severity: "warning",
+							value: 0.1,
+							upper: 0.8,
+							recoveryValue: null,
+							destinationIds: ["b", "a"],
+						},
+					],
+				},
+			])
+			const states = await pg.query<{ state: unknown }>(
+				"SELECT jsonb_build_array(consecutive_breaches, consecutive_healthy, history_json) AS state FROM alert_rule_states ORDER BY group_key",
+			)
+			expect(Arr.map(states.rows, (row) => row.state)).toEqual([
+				[1, 0, [2]],
+				[2, 0, [8, 8]],
+				[0, 75, [0, 0, 0]],
+				[0, 0, []],
+				[0, 0, []],
+				[0, 0, []],
+				[0, 1, [10, 5, 0]],
+				[1, 0, []],
+				[1, 0, [2]],
+				[0, 0, []],
+			])
+			await expect(pg.exec("UPDATE alert_rules SET thresholds_json = NULL")).rejects.toThrow("not-null")
+			await expect(pg.exec("UPDATE alert_rule_states SET history_json = NULL")).rejects.toThrow(
+				"not-null",
+			)
+		} finally {
+			await pg.close()
+		}
+		// Replays every earlier migration first: under 1s locally, past 5s on a busy CI runner.
+	}, 30_000)
+
+	it("gives rules whose tiers are a JSON null their legacy single tier", async () => {
+		const pg = new PGlite()
+		try {
+			const name = "backfill_json_null_alert_tiers"
+			await pg.exec(readMigrationSqlBefore(name))
+			await pg.exec(`
+				INSERT INTO alert_rules (
+					id, org_id, name, severity, signal_type, comparator, threshold, threshold_upper, window_minutes,
+					consecutive_breaches_required, consecutive_healthy_required,
+					destination_ids_json, thresholds_json, reducer, no_data_behavior, created_at, updated_at, created_by, updated_by
+				)
+				SELECT id, 'org', id, 'critical', 'error_rate', 'gt', 0.05, NULL, 5, 2, 2,
+				    destinations::jsonb, tiers::jsonb, 'identity', 'skip', now(), now(), 'user', 'user'
+				FROM (VALUES
+					('json-null', '["b","a"]', 'null'),
+					('no-destinations', 'null', 'null'),
+					('tiered', '["a"]', '[{"severity":"warning","value":12}]'),
+					('tiered-no-destinations', 'null', '[{"destinationIds":["d","c"]},{"destinationIds":["c"]}]'),
+					('copied-null', 'null', '[{"severity":"critical","destinationIds":null}]')
+				) AS rules(id, destinations, tiers);
+			`)
+			const migration = readMigrationSql(name)
+			await pg.exec(migration)
+			await pg.exec(migration)
+			const tiers = await pg.query(
+				"SELECT id, thresholds_json, destination_ids_json FROM alert_rules ORDER BY id",
+			)
+			const tier = (destinationIds: ReadonlyArray<string>) => [
+				{ severity: "critical", value: 0.05, upper: null, recoveryValue: null, destinationIds },
+			]
+			expect(tiers.rows).toEqual([
+				{
+					id: "copied-null",
+					thresholds_json: [{ severity: "critical", destinationIds: [] }],
+					destination_ids_json: [],
+				},
+				{ id: "json-null", thresholds_json: tier(["b", "a"]), destination_ids_json: ["b", "a"] },
+				{ id: "no-destinations", thresholds_json: tier([]), destination_ids_json: [] },
+				{
+					id: "tiered",
+					thresholds_json: [{ severity: "warning", value: 12, destinationIds: ["a"] }],
+					destination_ids_json: ["a"],
+				},
+				{
+					id: "tiered-no-destinations",
+					thresholds_json: [{ destinationIds: ["d", "c"] }, { destinationIds: ["c"] }],
+					destination_ids_json: ["c", "d"],
+				},
+			])
+		} finally {
+			await pg.close()
+		}
+		// Replays every earlier migration first: under 1s locally, past 5s on a busy CI runner.
+	}, 30_000)
+
+	it("requires token runs to finish before defaulting new alert flows to the workflow engine", async () => {
+		const pg = new PGlite()
+		try {
+			const sql = readMigrationSql("alert_flow_workflow_default")
+			await pg.exec(`
+				CREATE TABLE alert_flow_runs (status text NOT NULL, engine_version int NOT NULL DEFAULT 1);
+				INSERT INTO alert_flow_runs (status) VALUES ('running'), ('incident_open');
+			`)
+			await expect(pg.exec(sql)).rejects.toThrow("Finish active token-based alert flows")
+			await pg.exec("UPDATE alert_flow_runs SET status = 'completed' WHERE status = 'running'")
+			await expect(pg.exec(sql)).rejects.toThrow("Finish active token-based alert flows")
+			await pg.exec("UPDATE alert_flow_runs SET status = 'completed'")
+			await pg.exec(sql)
+			await pg.exec("INSERT INTO alert_flow_runs (status) VALUES ('running')")
+			const result = await pg.query(
+				"SELECT engine_version FROM alert_flow_runs ORDER BY engine_version",
+			)
+			expect(result.rows).toEqual([{ engine_version: 1 }, { engine_version: 1 }, { engine_version: 2 }])
+		} finally {
+			await pg.close()
+		}
+	}, 30_000)
+
 	it("upgrades a database at the incident-hold head to receipts and safely re-runs", async () => {
 		// A database migrated up to `alert_incident_hold`, then with the full folder: the
 		// receipts table and its predecessors land, a row written between the two runs
@@ -72,9 +234,9 @@ describe("migrations", () => {
 		const pg = new PGlite()
 		try {
 			const head = migrationNamed("alert_incident_hold").name
-			const migrations = await Effect.runPromise(bundledMigrations)
+			const migrations = await Effect.runPromise(bundledSqlMigrations)
 			const upTo = Arr.filter(migrations, (migration) => migration.name <= head)
-			await migrateWith(pg, Migrate.run({ migrations: upTo, strict: true }))
+			await migrateWith(pg, Migrate.run({ migrations: upTo, dialect: "postgres", strict: true }))
 			expect(await ledgerCount(pg)).toBe(upTo.length)
 
 			await migrateWith(pg, migrateBundled)
@@ -102,10 +264,14 @@ describe("migrations", () => {
 		const pg = new PGlite()
 		try {
 			await pg.exec(readMigrationSqlBefore("effect_orm_baseline"))
-			const migrations = await Effect.runPromise(bundledMigrations)
+			const migrations = await Effect.runPromise(bundledSqlMigrations)
 			const recorded = await migrateWith(
 				pg,
-				Migrate.baseline({ migrations, upTo: migrationNamed("cancellation_reviews").name }),
+				Migrate.baseline({
+					migrations,
+					upTo: migrationNamed("cancellation_reviews").name,
+					dialect: "postgres",
+				}),
 			)
 			const baseline = migrationNamed("effect_orm_baseline").name
 			expect(recorded).toHaveLength(

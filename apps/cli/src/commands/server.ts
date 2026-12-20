@@ -1,4 +1,4 @@
-import { Clock, DateTime, Duration, Effect, Option, Array as Arr, String as Str } from "effect"
+import { Number as Num, Clock, DateTime, Duration, Effect, Option, Array as Arr, String as Str } from "effect"
 import { FileSystem } from "effect/FileSystem"
 import * as Command from "effect/cli/Command"
 import * as Flag from "effect/cli/Flag"
@@ -160,8 +160,8 @@ export const authSummary = (auth: RemoteAuth, bindHost: string): string | undefi
 }
 
 /** The startup banner shown once the server is listening. `dashboardUrl` is the
- *  URL the user should open (the auto-updating `local.maple.dev` by default, or
- *  the bundled same-origin UI with `--offline`); `undefined` when no UI. */
+ *  URL the user should open (the bundled same-origin UI by default, or
+ *  `local.maple.dev` with `--hosted-ui`); `undefined` when no UI. */
 const startBanner = (
 	bindAddr: string,
 	connectAddr: string,
@@ -183,11 +183,13 @@ const startBanner = (
 		...(connectAddr === bindAddr ? [] : [row("connect", cyan(connectAddr))]),
 		row("OTLP/HTTP", `POST ${dim("/v1/{traces,logs,metrics}")}`),
 		row("env", `export OTEL_EXPORTER_OTLP_ENDPOINT=${connectAddr}`),
+		`${Str.repeat(11)(" ")}export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`,
+		`${Str.repeat(11)(" ")}export OTEL_SERVICE_NAME=my-service`,
 		row("query", `POST ${dim("/local/query")}`),
 		...(dashboardUrl
 			? [
 					row("dashboard", cyan(dashboardUrl)),
-					...(offline ? [] : [`${Str.repeat(11)(" ")}${dim("· bundled UI: pass --offline")}`]),
+					...(offline ? [`${Str.repeat(11)(" ")}${dim("· hosted UI: pass --hosted-ui")}`] : []),
 				]
 			: []),
 		inMemory === undefined
@@ -214,7 +216,7 @@ const startBanner = (
 	// on them would make the glyph blink out for reasons the user can't see.
 	const lines =
 		(process.stderr.columns ?? 80) >= 72
-			? Array.from({ length: Math.max(MARK_LINES.length, content.length) }, (_, i) =>
+			? Array.from({ length: Num.ReducerMax.combine(MARK_LINES.length, content.length) }, (_, i) =>
 					Str.trimEnd(
 						`  ${amber(MARK_LINES[i] ?? Str.repeat(MARK_WIDTH)(" "))}   ${content[i] ?? ""}`,
 					),
@@ -268,9 +270,12 @@ const fetchLocalStatus = (
 		Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
 	)
 
-const port = Flag.Int("port").pipe(
-	Flag.withDescription("Port for OTLP/HTTP ingest, the query API, and the bundled UI"),
-	Flag.withDefault(DEFAULT_LOCAL_PORT),
+const port = Flag.optional(
+	Flag.Int("port").pipe(
+		Flag.withDescription(
+			`Port for OTLP/HTTP ingest, the query API, and the bundled UI (default: ${DEFAULT_LOCAL_PORT}, auto-falls back if busy)`,
+		),
+	),
 )
 
 const host = Flag.String("host").pipe(
@@ -387,16 +392,43 @@ const inMemoryFlag = Flag.Boolean("in-memory").pipe(
 )
 
 const offlineFlag = Flag.Boolean("offline").pipe(
+	Flag.withDescription("Use the UI bundled in this binary (now the default; kept for compatibility)"),
+	Flag.withDefault(false),
+)
+
+const hostedUiFlag = Flag.Boolean("hosted-ui").pipe(
 	Flag.withDescription(
-		"Use the UI bundled in this binary (served from the configured bind host) instead of local.maple.dev",
+		"Point the dashboard banner at the hosted local.maple.dev UI instead of the bundled same-origin UI",
 	),
 	Flag.withDefault(false),
 )
 
+const openFlag = Flag.Boolean("open").pipe(
+	Flag.withDescription("Open the local dashboard in your browser once ready"),
+	Flag.withDefault(false),
+)
+
+const openUrlInBrowser = (url: string): void => {
+	const cmd =
+		process.platform === "darwin"
+			? ["open", url]
+			: process.platform === "win32"
+				? ["cmd", "/c", "start", "", url]
+				: ["xdg-open", url]
+	Effect.runSync(
+		Effect.try({
+			try: () => {
+				Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore" })
+			},
+			catch: () => "open-failed" as const,
+		}).pipe(Effect.ignore),
+	)
+}
+
 const logFilePath = (dataDir: string): string => dataDirSidecarPath(dataDir, "maple.log")
 
 /** `maple.log` is rotated to `maple.log.1` at a background start once it passes this. */
-const LOG_ROTATE_BYTES = 10 * 1024 * 1024
+const LOG_ROTATE_BYTES = Num.multiply(Num.multiply(10, 1024), 1024)
 
 /**
  * What to tell someone whose local store was left dirty, given whether a
@@ -716,6 +748,7 @@ interface DetachedStart {
 	readonly port: number
 	readonly dataDir: string
 	readonly offline: boolean
+	readonly open: boolean
 	readonly hostedUiUrl: string | undefined
 	readonly chdbConfigFile: string | undefined
 	readonly onDirtyStore: DirtyStorePolicy
@@ -798,7 +831,8 @@ const startDetached = (options: DetachedStart) =>
 				noticed: boolean,
 			): Effect.Effect<ChildReadiness, never, HttpClient.HttpClient> =>
 				Effect.gen(function* () {
-					if ((yield* Clock.currentTimeMillis) - startedAt >= BACKGROUND_READY_TIMEOUT_MS) {
+					const currentTimeMs = yield* Clock.currentTimeMillis
+					if (Num.subtract(currentTimeMs, startedAt) >= BACKGROUND_READY_TIMEOUT_MS) {
 						return { kind: "timeout" } satisfies ChildReadiness
 					}
 					yield* Effect.sleep(`${BACKGROUND_READY_POLL_MS} millis`)
@@ -822,18 +856,16 @@ const startDetached = (options: DetachedStart) =>
 						yield* Effect.annotateCurrentSpan({ "maple.server.probe_attempt": attempt })
 						return { kind: "ready" } satisfies ChildReadiness
 					}
-					if (
-						!noticed &&
-						(yield* Clock.currentTimeMillis) - startedAt > BACKGROUND_SLOW_NOTICE_MS
-					) {
+					const checkedAtMs = yield* Clock.currentTimeMillis
+					if (!noticed && Num.subtract(checkedAtMs, startedAt) > BACKGROUND_SLOW_NOTICE_MS) {
 						yield* Effect.sync(() =>
 							process.stderr.write(
 								dim("◌ still opening the store (large stores take longer)…\n"),
 							),
 						)
-						return yield* probe(attempt + 1, true)
+						return yield* probe(Num.increment(attempt), true)
 					}
-					return yield* probe(attempt + 1, noticed)
+					return yield* probe(Num.increment(attempt), noticed)
 				})
 			return yield* probe(1, false)
 		}).pipe(Effect.withSpan("server.wait_ready", { attributes: { "server.address": probeAddr } }))
@@ -861,7 +893,7 @@ const startDetached = (options: DetachedStart) =>
 				logPath,
 				timeoutMs: BACKGROUND_READY_TIMEOUT_MS,
 				message:
-					`background server did not become ready within ${BACKGROUND_READY_TIMEOUT_MS / 1000}s ` +
+					`background server did not become ready within ${Num.divideUnsafe(BACKGROUND_READY_TIMEOUT_MS, 1000)}s ` +
 					(Option.isSome(stopped)
 						? "and was stopped"
 						: `and is still shutting down (PID ${child.pid}); stop it with \`${mapleCommand("stop", options.scope)}\``) +
@@ -877,18 +909,22 @@ const startDetached = (options: DetachedStart) =>
 			: options.hostedUiUrl === undefined
 				? undefined
 				: hostedDashboardUrl(options.hostedUiUrl, options.port)
-		yield* Effect.sync(() =>
+		yield* Effect.sync(() => {
 			process.stderr.write(
-				`${green("✓")} maple started in background ${dim(`(PID ${child.pid})`)}\n` +
-					`  ${dim("listening")} ${cyan(underline(bindAddr))}\n` +
-					(connectAddr === bindAddr ? "" : `  ${dim("connect")}   ${cyan(connectAddr)}\n`) +
-					(dashboardUrl === undefined ? "" : `  ${dim("dashboard")} ${cyan(dashboardUrl)}\n`) +
-					(options.authLine === undefined ? "" : `  ${dim("auth")}      ${options.authLine}\n`) +
+				`${
+					`${green("✓")} maple started in background ${dim(`(PID ${child.pid})`)}\n` +
+					`  ${dim("listening")} ${cyan(underline(bindAddr))}\n`
+				}${connectAddr === bindAddr ? "" : `  ${dim("connect")}   ${cyan(connectAddr)}\n`}${dashboardUrl === undefined ? "" : `  ${dim("dashboard")} ${cyan(dashboardUrl)}\n`}${options.authLine === undefined ? "" : `  ${dim("auth")}      ${options.authLine}\n`}` +
 					`  ${dim("env")}       export OTEL_EXPORTER_OTLP_ENDPOINT=${connectAddr}\n` +
+					`            export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n` +
+					`            export OTEL_SERVICE_NAME=my-service\n` +
 					`  ${dim("logs")}      ${prettyPath(logPath)}\n` +
 					`  ${dim("stop")}      ${bold(mapleCommand("stop", options.scope))}\n`,
-			),
-		)
+			)
+			if (options.open && dashboardUrl !== undefined) {
+				openUrlInBrowser(dashboardUrl)
+			}
+		})
 	})
 
 /** After a reset or wipe: the pre-reset checkpoints stay, pinned against rotation. */
@@ -920,6 +956,8 @@ export const start = Command.make("start", {
 	minimumRawTelemetryRetentionDays: minimumRawTelemetryRetentionDaysFlag,
 	background: backgroundFlag,
 	offline: offlineFlag,
+	hostedUi: hostedUiFlag,
+	open: openFlag,
 	reset: resetFlag,
 	onDirtyStore: onDirtyStoreFlag,
 	checkpointInterval: checkpointIntervalFlag,
@@ -985,18 +1023,23 @@ export const start = Command.make("start", {
 							"expected a duration like 45s, 30m or 2h, or `off`",
 					})
 				}
-				// `--offline` trusts no hosted origin at all, so none is configured.
-				const hostedUiUrl = a.offline ? undefined : yield* remoteUiUrl()
+				// Same-origin bundled UI is the default to avoid browser Private Network Access
+				// prompts; `--hosted-ui` opts into the auto-updating `local.maple.dev` UI
+				// unless `--offline` was also passed explicitly.
+				const offline = a.offline || !a.hostedUi
+				const hostedUiUrl = offline ? undefined : yield* remoteUiUrl()
 				const advertiseHostEnv = yield* optionalEnvString("MAPLE_LOCAL_ADVERTISE_HOST")
 				const advertiseHost = yield* validatedHost(
 					"--advertise-host / MAPLE_LOCAL_ADVERTISE_HOST",
 					resolveAdvertiseHost(Option.getOrUndefined(a.advertiseHost), advertiseHostEnv, bindHost),
 				)
-				return { bindHost, auth, checkpointInterval, hostedUiUrl, advertiseHost }
+				return { bindHost, auth, checkpointInterval, offline, hostedUiUrl, advertiseHost }
 			}).pipe(guardStart)
 			if (options === undefined) return
-			const { bindHost, auth, checkpointInterval, hostedUiUrl, advertiseHost } = options
-			const scope = commandScope({ dataDir, port: a.port, host: bindHost })
+			const { bindHost, auth, checkpointInterval, offline, hostedUiUrl, advertiseHost } = options
+			const explicitPort = Option.getOrUndefined(a.port)
+			const initialPort = explicitPort ?? DEFAULT_LOCAL_PORT
+			const scope = commandScope({ dataDir, port: initialPort, host: bindHost })
 			const pidPath = serverPidPath(dataDir)
 
 			yield* adoptSidecars(dataDir)
@@ -1037,22 +1080,55 @@ export const start = Command.make("start", {
 					// Holding the claim, any discovery file left behind is a dead server's.
 					yield* removeStaleDiscovery(discoveryPath)
 
-					// A taken port fails here, before anything touches the store, rather
-					// than after a reset or wipe (or, detached, only in the child's log).
-					yield* ensurePortFree(bindHost, a.port)
+					// A taken port fails when explicitly requested via `--port`, before touching the
+					// store. When using the default port (4318), fall back to an available port if busy.
+					let targetPort = initialPort
+					if (explicitPort !== undefined) {
+						yield* ensurePortFree(bindHost, explicitPort)
+					} else {
+						const defaultFree = yield* ensurePortFree(bindHost, DEFAULT_LOCAL_PORT).pipe(
+							Effect.as(true),
+							Effect.catchIf(
+								(err) => err.code === "EADDRINUSE",
+								() => Effect.succeed(false),
+							),
+						)
+						if (!defaultFree) {
+							// Preflight binding port 0 on `bindHost` before store recovery/reset.
+							yield* ensurePortFree(bindHost, 0)
+							targetPort = 0
+							yield* Effect.sync(() =>
+								process.stderr.write(
+									dim(
+										`◌ port ${DEFAULT_LOCAL_PORT} on ${bindHost} is in use; picking an available port automatically\n`,
+									),
+								),
+							)
+						}
+					}
 
 					// The detached child owns initialization and recovery under the handed-over
 					// PID claim. The parent must not reset a store before that child validates
 					// its modules (which can behave differently in a fresh process).
 					if (a.background) {
+						if (targetPort === 0) {
+							const probe = Bun.serve({
+								hostname: bindHost,
+								port: 0,
+								fetch: () => new Response(),
+							})
+							targetPort = probe.port ?? DEFAULT_LOCAL_PORT
+							void probe.stop(true)
+						}
 						return yield* startDetached({
 							projectorModules,
 							reset: a.reset,
 							bindHost,
 							advertiseHost,
-							port: a.port,
+							port: targetPort,
 							dataDir,
-							offline: a.offline,
+							offline,
+							open: a.open,
 							hostedUiUrl,
 							chdbConfigFile: Option.getOrUndefined(a.chdbConfigFile),
 							onDirtyStore,
@@ -1145,18 +1221,20 @@ export const start = Command.make("start", {
 										dataDir,
 										storeBuild: blocker.found,
 										currentBuild: blocker.current,
-										message:
+										message: `${
 											`the local store at ${prettyPath(dataDir)} is incompatible with this build's chDB ` +
 											`(store: ${blocker.found}; build: ${blocker.current}); loading it would crash chDB. ` +
 											`If a newer maple wrote it, reinstall that one (\`${bold("maple update")}\`). ` +
 											`Otherwise wipe it with \`${bold(mapleCommand("reset", scope))}\`, or start fresh via ` +
-											`\`${bold(mapleCommand("start --reset", scope))}\`.` +
+											`\`${bold(mapleCommand("start --reset", scope))}\`.`
+										}${
 											// The marker is a sidecar beside the data dir, so a volume mounted at
 											// the data dir itself loses it on every container re-creation.
-											(blocker.found === UNVERSIONED_STORE
+											blocker.found === UNVERSIONED_STORE
 												? ` The version marker lives beside the data dir (${prettyPath(storeMarkerPath(dataDir))}); ` +
 													`if ${prettyPath(dataDir)} is a mounted volume, mount its parent directory instead.`
-												: ""),
+												: ""
+										}`,
 									})
 								case "dirty": {
 									const availability = yield* checkpointAvailability(dataDir)
@@ -1198,10 +1276,10 @@ export const start = Command.make("start", {
 									dataDir,
 									policy: "restore-checkpoint",
 									checkpointAvailable: false,
-									message:
+									message: `${
 										`the local store at ${prettyPath(dataDir)} was not cleanly closed and ` +
-										`--on-dirty-store=restore-checkpoint cannot proceed. ` +
-										dirtyStoreRecoveryAdvice(availability, scope),
+										`--on-dirty-store=restore-checkpoint cannot proceed. `
+									}${dirtyStoreRecoveryAdvice(availability, scope)}`,
 								})
 							}
 							yield* Effect.sync(() =>
@@ -1265,7 +1343,7 @@ export const start = Command.make("start", {
 							? undefined
 							: { corsOrigin: hostedUiOrigin(hostedUiUrl) }),
 						advertiseHost,
-						port: a.port,
+						port: targetPort,
 						dataDir,
 						...(chdbConfigFile === undefined ? undefined : { configFile: chdbConfigFile }),
 						...(requestedRetentionDays === undefined
@@ -1315,20 +1393,23 @@ export const start = Command.make("start", {
 								? `${connectAddr}/`
 								: undefined
 							: hostedDashboardUrl(hostedUiUrl, boundPort)
-					yield* Effect.sync(() =>
+					yield* Effect.sync(() => {
 						process.stderr.write(
 							startBanner(
 								bindAddr,
 								connectAddr,
 								dataDir,
 								dashboardUrl,
-								a.offline,
+								offline,
 								boundScope,
 								authSummary(auth, bindHost),
 								inMemory,
 							),
-						),
-					)
+						)
+						if (a.open && dashboardUrl !== undefined) {
+							openUrlInBrowser(dashboardUrl)
+						}
+					})
 
 					const target: CheckpointTarget = {
 						dataDir,
@@ -1366,7 +1447,7 @@ const STOP_TIMEOUT_MS = 15_000
 const STOP_POLL_MS = 100
 /** A checkpoint in progress holds the server's JS thread in `BACKUP` and the
  *  shutdown waits for its child, so stop keeps waiting while one runs. */
-const STOP_CHECKPOINT_TIMEOUT_MS = 15 * 60_000
+const STOP_CHECKPOINT_TIMEOUT_MS = Num.multiply(15, 60_000)
 
 /** Does a server that answers for this store report `pid`? The positive
  *  identity check, preferred over the process start-time heuristic. */
@@ -1463,10 +1544,11 @@ export const stop = Command.make("stop", { dataDir: dataDirFlag }).pipe(
 					yield* Effect.sleep(`${STOP_POLL_MS} millis`)
 					if (!isProcessAlive(pid)) return Option.none<StopWait>()
 					// One dot per half-second regardless of the poll rate.
-					if (elapsed % 500 === 0) yield* Effect.sync(() => process.stderr.write(dim(".")))
+					if (Num.remainder(elapsed, 500) === 0)
+						yield* Effect.sync(() => process.stderr.write(dim(".")))
 					const busy = maintenanceInProgress(dataDir)
 					// The ordinary budget restarts once a running checkpoint releases the lock.
-					const deadline = busy ? elapsed + STOP_TIMEOUT_MS : wait.deadline
+					const deadline = busy ? Num.sum(elapsed, STOP_TIMEOUT_MS) : wait.deadline
 					if (busy && !wait.waitingNoted) {
 						yield* Effect.sync(() =>
 							process.stderr.write(
@@ -1474,7 +1556,7 @@ export const stop = Command.make("stop", { dataDir: dataDirFlag }).pipe(
 							),
 						)
 					}
-					if (elapsed >= Math.min(deadline, STOP_CHECKPOINT_TIMEOUT_MS)) {
+					if (elapsed >= Num.ReducerMin.combine(deadline, STOP_CHECKPOINT_TIMEOUT_MS)) {
 						yield* Effect.sync(() => process.stderr.write("\n"))
 						return yield* new ServerStopTimeoutError({
 							pid,
@@ -1482,12 +1564,12 @@ export const stop = Command.make("stop", { dataDir: dataDirFlag }).pipe(
 							message: busy
 								? `maple (PID ${pid}) is still finishing a checkpoint and exits once it completes; ` +
 									`run \`${mapleCommand("stop", scope)}\` again to keep waiting.`
-								: `maple did not stop within ${STOP_TIMEOUT_MS / 1000}s. As a last resort, ` +
+								: `maple did not stop within ${Num.divideUnsafe(STOP_TIMEOUT_MS, 1000)}s. As a last resort, ` +
 									`\`kill -9 ${pid}\`; the next start will then find the store not cleanly closed.`,
 						})
 					}
 					return Option.some({
-						elapsed: elapsed + STOP_POLL_MS,
+						elapsed: Num.sum(elapsed, STOP_POLL_MS),
 						deadline,
 						waitingNoted: wait.waitingNoted || busy,
 					})

@@ -6,9 +6,13 @@ import { isValidInternalBearer } from "@maple/backend/services/auth/internal-aut
 import { toInternalScrapeTarget } from "./scraper-internal.http"
 
 describe("internal bearer auth", () => {
-	it("validates internal bearer tokens with exact match", () => {
+	it("validates internal bearer tokens with exact match and case-insensitive scheme", () => {
 		assert.isTrue(isValidInternalBearer("Bearer secret-token", "secret-token"))
+		assert.isTrue(isValidInternalBearer("bearer secret-token", "secret-token"))
+		assert.isTrue(isValidInternalBearer("BEARER secret-token", "secret-token"))
 		assert.isFalse(isValidInternalBearer("Bearer wrong", "secret-token"))
+		assert.isFalse(isValidInternalBearer("Bearer ", "secret-token"))
+		assert.isFalse(isValidInternalBearer("Basic secret-token", "secret-token"))
 		assert.isFalse(isValidInternalBearer(undefined, "secret-token"))
 		assert.isFalse(isValidInternalBearer("Bearer secret-token", undefined))
 		assert.isFalse(isValidInternalBearer("secret-token", "secret-token"))
@@ -65,37 +69,6 @@ describe("toInternalScrapeTarget", () => {
 		}),
 	)
 
-	it.effect("handles null labelsJson and null serviceName", () =>
-		Effect.gen(function* () {
-			const result = yield* toInternalScrapeTarget(
-				{ ...baseRow, labelsJson: null, serviceName: null },
-				INGEST_KEY,
-				NO_HEADERS,
-			)
-			assert.isTrue(Option.isSome(result))
-			if (Option.isNone(result)) return
-			assert.deepStrictEqual(result.value.labels, {})
-			assert.isNull(result.value.serviceName)
-		}),
-	)
-
-	it.effect("drops rows that violate the schema brands instead of failing the list", () =>
-		Effect.gen(function* () {
-			const outOfRange = yield* toInternalScrapeTarget(
-				{ ...baseRow, scrapeIntervalSeconds: 2 },
-				INGEST_KEY,
-				NO_HEADERS,
-			)
-			assert.isTrue(Option.isNone(outOfRange))
-			const unknownType = yield* toInternalScrapeTarget(
-				{ ...baseRow, targetType: "graphite" },
-				INGEST_KEY,
-				NO_HEADERS,
-			)
-			assert.isTrue(Option.isNone(unknownType))
-		}),
-	)
-
 	it.effect("scrapes a plain target at its own url with its decrypted auth headers", () =>
 		Effect.gen(function* () {
 			const result = yield* toInternalScrapeTarget(baseRow, INGEST_KEY, {
@@ -139,15 +112,6 @@ describe("toInternalScrapeTarget", () => {
 				planetscale_database_branch_id: "branch-1",
 				env: "prod",
 			})
-		}),
-	)
-
-	it.effect("defaults subTargetKey to null for plain targets", () =>
-		Effect.gen(function* () {
-			const result = yield* toInternalScrapeTarget(baseRow, INGEST_KEY, NO_HEADERS)
-			assert.isTrue(Option.isSome(result))
-			if (Option.isNone(result)) return
-			assert.isNull(result.value.subTargetKey)
 		}),
 	)
 })

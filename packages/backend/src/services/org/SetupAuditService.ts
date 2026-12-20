@@ -1,24 +1,4 @@
-import { cloudflareDatasetUnavailable } from "@maple/domain/cloudflare-analytics"
-import * as PG from "@maple-dev/effect-orm/postgres"
-import {
-	AlertDestinations,
-	AlertRules,
-	AlertRuleStates,
-	AnomalyDetectorSettings,
-	CloudflareAnalyticsState,
-	Dashboards,
-	ErrorNotificationPolicies,
-	OAuthConnections,
-	OrgClickHouseSettings,
-	OrgIngestAttributeMappings,
-	OrgIngestSamplingPolicies,
-	OrgOnboardingState,
-	OrgRecommendationIssues,
-	ScrapeTargets,
-	VcsRepositories,
-} from "@maple/db/tables"
-import { loadClickHouseSchema } from "./OrgClickHouseSettingsService"
-import type { OrgId } from "@maple/primitives"
+import { makeSetupAuditConfigReader } from "./setup-audit-config"
 import {
 	classifyLogCorrelation,
 	type ConfigAuditInputs,
@@ -33,10 +13,9 @@ import {
 	sensitiveSpanKeys,
 } from "./setup-audit"
 import { SetupAuditUnavailableError, type SetupAuditReport } from "@maple/domain/setup-audit"
-import { alertRuleIntervalMinutes, CH, formatWarehouseDateTime } from "@maple/query-engine"
-import { Cause, Clock, Context, Effect, Layer, Option, Result, Schema, Array as Arr } from "effect"
+import { CH, formatWarehouseDateTime } from "@maple/query-engine"
+import { Number as Num, Cause, Clock, Context, Effect, Layer, Option, Result, Array as Arr } from "effect"
 import { Database } from "@maple/backend/platform/DatabaseLive"
-import { makeDbExecute } from "@maple/backend/platform/db-execute"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
 import { IntegrationInventoryService } from "@maple/backend/services/integrations/IntegrationInventoryService"
 import { OnboardingService } from "@maple/backend/services/org/OnboardingService"
@@ -75,7 +54,9 @@ const samplingOverrides = (
 		: {
 				keepErrorSpans: policy.alwaysKeepErrorSpans,
 				slowSpanNs:
-					policy.alwaysKeepSlowSpansMs === null ? null : policy.alwaysKeepSlowSpansMs * 1_000_000,
+					policy.alwaysKeepSlowSpansMs === null
+						? null
+						: Num.multiply(policy.alwaysKeepSlowSpansMs, 1_000_000),
 			}
 
 /**
@@ -95,19 +76,6 @@ const degradeTo =
 						),
 			),
 		)
-
-// Only the field read here, leniently: a tier list in an older or newer shape still names its chains.
-const decodeTierChainIds = Schema.decodeUnknownOption(
-	Schema.Array(Schema.Struct({ escalationChainId: Schema.optionalKey(Schema.NullOr(Schema.String)) })),
-)
-
-/** Escalation chains a rule's tiers start; null `thresholds_json` (pre-tier rules) has none. */
-const tierEscalationChainIds = (thresholdsJson: unknown): ReadonlyArray<string> =>
-	Option.match(decodeTierChainIds(thresholdsJson), {
-		onNone: () => [],
-		onSome: (tiers) =>
-			Arr.dedupe(Arr.flatMap(tiers, (tier) => Arr.fromNullishOr(tier.escalationChainId))),
-	})
 
 export interface SetupAuditServiceApi {
 	/** Runs every check against a fresh snapshot of config + telemetry. */
@@ -131,304 +99,7 @@ const make: Effect.Effect<SetupAuditServiceApi, never, SetupAuditServiceRequirem
 		const organizations = yield* OrganizationService
 		const signals = yield* SignalPresenceService
 
-		const dbExecute = makeDbExecute(
-			database,
-			"SetupAuditService",
-			(error) =>
-				new SetupAuditUnavailableError({
-					message: "Setup audit configuration could not be read",
-					operation: "config",
-					cause: error,
-				}),
-		)
-
-		/**
-		 * One pass over the org's configuration. Every read is a narrow column projection — the audit
-		 * never needs secrets, payloads, or full rows, and keeping the projections narrow is what makes
-		 * running ~15 selects per request cheap.
-		 */
-		const fetchConfigInputs = Effect.fn("SetupAuditService.fetchConfigInputs")(function* (orgId: OrgId) {
-			const rows = yield* dbExecute((db) =>
-				Effect.gen(function* () {
-					const [
-						onboarding,
-						rules,
-						ruleStates,
-						destinations,
-						notificationPolicy,
-						anomalySettings,
-						dashboardRows,
-						sampling,
-						mappings,
-						clickhouse,
-						connections,
-						cloudflare,
-						repositories,
-						targets,
-						openRecommendations,
-					] = yield* Effect.all(
-						[
-							db.run(
-								PG.from(OrgOnboardingState)
-									.select("firstDataReceivedAt")
-									.where(($) => [$.orgId.eq(orgId)])
-									.limit(1),
-							),
-							db.run(
-								PG.from(AlertRules)
-									.select(($) => ({
-										id: $.id,
-										name: $.name,
-										enabled: $.enabled,
-										destinationIdsJson: $.destinationIdsJson,
-										// Read leniently: only each tier's escalation chain matters here.
-										thresholdsJson: PG.undecoded($.thresholdsJson),
-										windowMinutes: $.windowMinutes,
-										evaluationIntervalMinutes: $.evaluationIntervalMinutes,
-										slowedIntervalMinutes: $.slowedIntervalMinutes,
-										lastScheduledAt: $.lastScheduledAt,
-										createdAt: $.createdAt,
-									}))
-									.where(($) => [$.orgId.eq(orgId)]),
-							),
-							db.run(
-								PG.from(AlertRuleStates)
-									.select("ruleId", "lastEvaluatedAt", "lastError")
-									.where(($) => [$.orgId.eq(orgId)]),
-							),
-							db.run(
-								PG.from(AlertDestinations)
-									.select(
-										"id",
-										"name",
-										"enabled",
-										"lastTestError",
-										"consecutiveFailures",
-										"disabledAt",
-										"disabledReason",
-									)
-									.where(($) => [$.orgId.eq(orgId)]),
-							),
-							db.run(
-								PG.from(ErrorNotificationPolicies)
-									.select("enabled", "destinationIdsJson")
-									.where(($) => [$.orgId.eq(orgId)])
-									.limit(1),
-							),
-							db.run(
-								PG.from(AnomalyDetectorSettings)
-									.select("enabled")
-									.where(($) => [$.orgId.eq(orgId)])
-									.limit(1),
-							),
-							db.run(
-								PG.from(Dashboards)
-									.select(() => ({ count: PG.count() }))
-									.where(($) => [$.orgId.eq(orgId)]),
-							),
-							db.run(
-								PG.from(OrgIngestSamplingPolicies)
-									.select(
-										"traceSampleRatio",
-										"alwaysKeepErrorSpans",
-										"alwaysKeepSlowSpansMs",
-									)
-									.where(($) => [$.orgId.eq(orgId)])
-									.limit(1),
-							),
-							db.run(
-								PG.from(OrgIngestAttributeMappings)
-									.select(
-										"id",
-										"name",
-										"enabled",
-										"sourceContext",
-										"sourceKey",
-										"targetKey",
-										"operation",
-										"updatedAt",
-									)
-									.where(($) => [$.orgId.eq(orgId)]),
-							),
-							db.run(
-								PG.from(OrgClickHouseSettings)
-									.select("syncStatus", "lastSyncError", "schemaVersion")
-									.where(($) => [$.orgId.eq(orgId)])
-									.limit(1),
-							),
-							db.run(
-								PG.from(OAuthConnections)
-									.select("provider", "revokedAt")
-									.where(($) => [$.orgId.eq(orgId)]),
-							),
-							db.run(
-								PG.from(CloudflareAnalyticsState)
-									.select(
-										"dataset",
-										"settingsJson",
-										"zoneName",
-										"enabled",
-										"lastSuccessAt",
-										"lastErrorAt",
-										"lastError",
-									)
-									.where(($) => [$.orgId.eq(orgId)]),
-							),
-							db.run(
-								PG.from(VcsRepositories)
-									.select("id", "fullName", "syncStatus", "lastSyncError")
-									.where(($) => [$.orgId.eq(orgId)]),
-							),
-							db.run(
-								PG.from(ScrapeTargets)
-									.select("id", "name", "enabled", "lastScrapeError")
-									.where(($) => [$.orgId.eq(orgId)]),
-							),
-							db.run(
-								PG.from(OrgRecommendationIssues)
-									.select(() => ({ count: PG.count() }))
-									.where(($) => [$.orgId.eq(orgId), $.status.eq("open")]),
-							),
-						],
-						{ concurrency: "unbounded" },
-					)
-
-					return {
-						onboarding,
-						rules,
-						ruleStates,
-						destinations,
-						notificationPolicy,
-						anomalySettings,
-						dashboardRows,
-						sampling,
-						mappings,
-						clickhouse,
-						connections,
-						cloudflare,
-						repositories,
-						targets,
-						openRecommendations,
-					}
-				}),
-			)
-
-			const clickhouseRow = rows.clickhouse[0]
-			// Optional: an unreadable inventory drops the inventory-backed checks to a pass, not the audit.
-			const integrationInventory = yield* inventory.list(orgId).pipe(
-				Effect.tapError((error) =>
-					Effect.logWarning("Setup audit could not read integrations", error.message),
-				),
-				Effect.option,
-			)
-
-			const config: ConfigAuditInputs = {
-				telemetry: (rows.onboarding[0]?.firstDataReceivedAt ?? null) === null ? "absent" : "present",
-				alertRules: Arr.map(rows.rules, (rule) => ({
-					id: rule.id,
-					name: rule.name,
-					enabled: rule.enabled,
-					destinationIds: rule.destinationIdsJson ?? [],
-					escalationChainIds: tierEscalationChainIds(rule.thresholdsJson),
-					windowMinutes: rule.windowMinutes,
-					evaluationIntervalMinutes: alertRuleIntervalMinutes(rule),
-					lastScheduledAt: rule.lastScheduledAt,
-					createdAt: rule.createdAt,
-				})),
-				alertRuleStates: Arr.map(rows.ruleStates, (state) => ({
-					ruleId: state.ruleId,
-					lastEvaluatedAt: state.lastEvaluatedAt,
-					lastError: state.lastError,
-				})),
-				alertDestinations: Arr.map(rows.destinations, (destination) => ({
-					id: destination.id,
-					name: destination.name,
-					enabled: destination.enabled,
-					lastTestError: destination.lastTestError,
-					consecutiveFailures: destination.consecutiveFailures,
-					disabledAt: destination.disabledAt,
-					disabledReason: destination.disabledReason,
-				})),
-				errorNotificationPolicy:
-					rows.notificationPolicy[0] !== undefined
-						? {
-								enabled: rows.notificationPolicy[0].enabled,
-								destinationIds: rows.notificationPolicy[0].destinationIdsJson ?? [],
-							}
-						: null,
-				anomalyDetector:
-					rows.anomalySettings[0] !== undefined
-						? { enabled: rows.anomalySettings[0].enabled }
-						: null,
-				dashboardCount: rows.dashboardRows[0]?.count ?? 0,
-				samplingPolicy:
-					rows.sampling[0] !== undefined
-						? {
-								traceSampleRatio: rows.sampling[0].traceSampleRatio,
-								alwaysKeepErrorSpans: rows.sampling[0].alwaysKeepErrorSpans,
-								alwaysKeepSlowSpansMs: rows.sampling[0].alwaysKeepSlowSpansMs,
-							}
-						: null,
-				attributeMappings: Arr.map(rows.mappings, (mapping) => ({
-					id: mapping.id,
-					name: mapping.name,
-					enabled: mapping.enabled,
-					sourceContext: mapping.sourceContext,
-					sourceKey: mapping.sourceKey,
-					targetKey: mapping.targetKey,
-					operation: mapping.operation,
-					updatedAt: mapping.updatedAt,
-				})),
-				clickhouse:
-					clickhouseRow !== undefined
-						? {
-								syncStatus: clickhouseRow.syncStatus,
-								lastSyncError: clickhouseRow.lastSyncError,
-								schemaVersion: clickhouseRow.schemaVersion,
-								// Only an org with its own ClickHouse has a row, so only it loads the schema module.
-								expectedSchemaVersion: (yield* loadClickHouseSchema).clickHouseSchemaVersion,
-							}
-						: null,
-				integrations: Arr.map(rows.connections, (connection) => ({
-					provider: connection.provider,
-					revokedAt: connection.revokedAt,
-				})),
-				// Datasets disabled by the user are not collected, so a stale error on one is not a finding.
-				// Datasets Cloudflare's settings deny stay listed so the check can report them as unavailable.
-				cloudflareAnalytics: Arr.map(
-					Arr.filter(
-						rows.cloudflare,
-						(state) => state.enabled || cloudflareDatasetUnavailable(state.settingsJson),
-					),
-					(state) => ({
-						dataset: state.dataset,
-						settingsJson: state.settingsJson,
-						zoneName: state.zoneName,
-						lastSuccessAt: state.lastSuccessAt,
-						lastErrorAt: state.lastErrorAt,
-						lastError: state.lastError,
-					}),
-				),
-				vcsRepositories: Arr.map(rows.repositories, (repository) => ({
-					id: repository.id,
-					fullName: repository.fullName,
-					syncStatus: repository.syncStatus,
-					lastSyncError: repository.lastSyncError,
-				})),
-				scrapeTargets: Arr.map(rows.targets, (target) => ({
-					id: target.id,
-					name: target.name,
-					enabled: target.enabled,
-					lastScrapeError: target.lastScrapeError,
-				})),
-				openRecommendationCount: rows.openRecommendations[0]?.count ?? 0,
-				...(Option.isSome(integrationInventory)
-					? { integrationInventory: integrationInventory.value }
-					: undefined),
-			}
-
-			return config
-		})
+		const fetchConfigInputs = makeSetupAuditConfigReader(database, inventory)
 
 		/**
 		 * The two cross-span joins, over a short lagged window.
@@ -444,13 +115,15 @@ const make: Effect.Effect<SetupAuditServiceApi, never, SetupAuditServiceRequirem
 			spanCountOverLookback: number,
 			samplingOverrides: Integrations.AuditSamplingOverrides | null,
 		) {
-			const childEnd = now - TRACE_WINDOW_LAG_MINUTES * 60_000
-			const childStart = childEnd - TRACE_WINDOW_MINUTES * 60_000
+			const childEnd = Num.subtract(now, Num.multiply(TRACE_WINDOW_LAG_MINUTES, 60_000))
+			const childStart = Num.subtract(childEnd, Num.multiply(TRACE_WINDOW_MINUTES, 60_000))
 			const window = {
 				orgId: tenant.orgId,
 				childStart: formatWarehouseDateTime(childStart),
 				childEnd: formatWarehouseDateTime(childEnd),
-				parentStart: formatWarehouseDateTime(childStart - TRACE_PARENT_LOOKBACK_MINUTES * 60_000),
+				parentStart: formatWarehouseDateTime(
+					Num.subtract(childStart, Num.multiply(TRACE_PARENT_LOOKBACK_MINUTES, 60_000)),
+				),
 				traceSampleModulus: Integrations.auditTraceSampleModulus(spanCountOverLookback),
 			}
 
@@ -539,7 +212,9 @@ const make: Effect.Effect<SetupAuditServiceApi, never, SetupAuditServiceRequirem
 					.pipe(degradeTo("Setup audit key attribution skipped", context, []))
 			const window = (hours: number) => ({
 				orgId: tenant.orgId,
-				startTime: formatWarehouseDateTime(now - hours * 60 * 60 * 1000),
+				startTime: formatWarehouseDateTime(
+					Num.subtract(now, Num.multiply(Num.multiply(Num.multiply(hours, 60), 60), 1000)),
+				),
 				endTime: formatWarehouseDateTime(now),
 			})
 			const resourceKeyList = Arr.take(resourceKeys, ATTRIBUTION_MAX_KEYS)
@@ -683,13 +358,21 @@ const make: Effect.Effect<SetupAuditServiceApi, never, SetupAuditServiceRequirem
 			const now = yield* Clock.currentTimeMillis
 			const window = {
 				orgId: tenant.orgId,
-				startTime: formatWarehouseDateTime(now - LOOKBACK_HOURS * 60 * 60 * 1000),
+				startTime: formatWarehouseDateTime(
+					Num.subtract(now, Num.multiply(Num.multiply(Num.multiply(LOOKBACK_HOURS, 60), 60), 1000)),
+				),
 				endTime: formatWarehouseDateTime(now),
 			}
 			const logWindow = {
 				orgId: tenant.orgId,
 				startTime: formatWarehouseDateTime(
-					now - Integrations.AUDIT_LOG_CORRELATION_MAX_HOURS * 60 * 60 * 1000,
+					Num.subtract(
+						now,
+						Num.multiply(
+							Num.multiply(Num.multiply(Integrations.AUDIT_LOG_CORRELATION_MAX_HOURS, 60), 60),
+							1000,
+						),
+					),
 				),
 				endTime: formatWarehouseDateTime(now),
 			}
@@ -754,7 +437,9 @@ const make: Effect.Effect<SetupAuditServiceApi, never, SetupAuditServiceRequirem
 			// Trace completeness is the audit's only cross-span join, so it runs after the cheap reads
 			// and sizes its trace sampling from the volume they just reported. It degrades on its own:
 			// a join that times out costs the three TRC checks, not the whole telemetry half.
-			const totalSpans = Arr.reduce(results.spanShape, 0, (sum, row) => sum + row.weightedSpanCount)
+			const totalSpans = Arr.reduce(results.spanShape, 0, (sum, row) =>
+				Num.sum(sum, row.weightedSpanCount),
+			)
 			const attributeKeys = Arr.map(results.attributeKeys, (row) => ({
 				scope: row.scope,
 				key: row.attributeKey,
@@ -814,8 +499,19 @@ const make: Effect.Effect<SetupAuditServiceApi, never, SetupAuditServiceRequirem
 										{
 											orgId: tenant.orgId,
 											startTime: formatWarehouseDateTime(
-												now -
-													Integrations.AUDIT_LOG_MESSAGE_MAX_HOURS * 60 * 60 * 1000,
+												Num.subtract(
+													now,
+													Num.multiply(
+														Num.multiply(
+															Num.multiply(
+																Integrations.AUDIT_LOG_MESSAGE_MAX_HOURS,
+																60,
+															),
+															60,
+														),
+														1000,
+													),
+												),
 											),
 											endTime: formatWarehouseDateTime(now),
 										},
@@ -843,7 +539,19 @@ const make: Effect.Effect<SetupAuditServiceApi, never, SetupAuditServiceRequirem
 								{
 									orgId: tenant.orgId,
 									startTime: formatWarehouseDateTime(
-										now - Integrations.AUDIT_SERVICE_RESOURCE_MAX_HOURS * 60 * 60 * 1000,
+										Num.subtract(
+											now,
+											Num.multiply(
+												Num.multiply(
+													Num.multiply(
+														Integrations.AUDIT_SERVICE_RESOURCE_MAX_HOURS,
+														60,
+													),
+													60,
+												),
+												1000,
+											),
+										),
 									),
 									endTime: formatWarehouseDateTime(now),
 								},
@@ -873,11 +581,13 @@ const make: Effect.Effect<SetupAuditServiceApi, never, SetupAuditServiceRequirem
 					serviceName: row.serviceName,
 					logCount: row.totalLogCount,
 					traceCount: row.totalTraceCount,
-					metricCount:
-						row.totalSumMetricCount +
-						row.totalGaugeMetricCount +
-						row.totalHistogramMetricCount +
+					metricCount: Num.sum(
+						Num.sum(
+							Num.sum(row.totalSumMetricCount, row.totalGaugeMetricCount),
+							row.totalHistogramMetricCount,
+						),
 						row.totalExpHistogramMetricCount,
+					),
 				})),
 				spanShape: Arr.map(results.spanShape, (row) => ({
 					serviceName: row.serviceName,

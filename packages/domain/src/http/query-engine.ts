@@ -1,6 +1,6 @@
 import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
 import { ServiceIdentity } from "../service-identity"
-import { Effect, Schema, String as Str } from "effect"
+import { DateTime as DT, Effect, Option, Schema, String as Str } from "effect"
 import { AWS_INFRA_KIND_IDS } from "../aws-infra"
 import { CostCurrency, CostDimension, CostFilters, CostMetric, CostProvider } from "../cost"
 import { GCP_INFRA_SERVICE_IDS, GCP_INFRA_SOURCE_IDS } from "../gcp-infra"
@@ -8,6 +8,7 @@ import { ADVISORY_SEVERITIES } from "../runtime-advisories"
 import { ATTACK_STAGES } from "../security-telemetry"
 import { SERVICE_RUNTIME_KIND_IDS } from "../service-runtimes"
 import { MAX_RAW_SQL_LENGTH } from "../raw-sql"
+import { PROFILE_FILTER_TEXT_MAX } from "../profiles"
 import { MAX_PROMQL_LEGEND_LENGTH, MAX_PROMQL_QUERY_LENGTH } from "../promql"
 import { RawSqlDisplayType } from "@maple/widgets"
 import {
@@ -38,7 +39,7 @@ import { AuditedRead } from "./audit-log"
 import { SessionAuthorization } from "./current-tenant"
 import { DependencyScanForbiddenError } from "./dependency-scan"
 import { HttpTaggedError } from "./error-policy"
-import { warehouseHttpErrors } from "./warehouse"
+import { RawSqlValidationError, warehouseHttpErrors } from "./warehouse"
 import {
 	FunnelBreakdownBy,
 	FunnelKeyBy,
@@ -60,12 +61,8 @@ import { EndpointAccess, requires, ScopedTelemetry } from "./endpoint-access"
  * of a 400. `packages/domain/src/query-engine.ts` already had this right; these
  * declarations did not.
  */
-export const BucketSeconds = Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0)).pipe(
-	Schema.annotate({
-		identifier: "BucketSeconds",
-		description: "Timeseries bucket width in whole seconds, greater than zero.",
-	}),
-)
+import { BucketSeconds } from "../query-engine"
+export { BucketSeconds }
 
 /**
  * A `LIMIT` a client may ask for. The builder INLINES it into the SQL text, so
@@ -119,6 +116,10 @@ export class SpanHierarchyResponse extends Schema.Class<SpanHierarchyResponse>("
 			resourceAttributes: Schema.String,
 		}),
 	),
+	/** True when the trace stores more spans than `data` holds (the 5,000 span cap). */
+	truncated: Schema.optionalKey(Schema.Boolean),
+	/** Spans stored in the window read. Absent when a truncated trace could not be counted. */
+	totalSpanCount: Schema.optionalKey(Schema.Number),
 }) {}
 
 export class SpanDetailRequest extends Schema.Class<SpanDetailRequest>("SpanDetailRequest")({
@@ -136,6 +137,25 @@ export const SpanEventSchema = Schema.Struct({
 	/** Event time minus span start, in ms (sub-millisecond precision). */
 	offsetMs: Schema.Number,
 	attributes: Schema.Record(Schema.String, Schema.String),
+})
+
+const SpanAttributeMap = Schema.Record(Schema.String, Schema.String)
+
+/** One OTel span link. Ids stay plain strings: a link may point at a context no SDK validated. */
+export const SpanLinkSchema = Schema.Struct({
+	traceId: Schema.String,
+	spanId: Schema.String,
+	/** W3C `tracestate` of the linked context; empty when it had none. */
+	traceState: Schema.String,
+	attributes: SpanAttributeMap,
+})
+
+/** The instrumentation scope (library) that produced a span. Fields are empty when unset. */
+export const SpanScopeSchema = Schema.Struct({
+	name: Schema.String,
+	version: Schema.String,
+	schemaUrl: Schema.String,
+	attributes: SpanAttributeMap,
 })
 
 export class TraceSpanEventsRequest extends Schema.Class<TraceSpanEventsRequest>("TraceSpanEventsRequest")({
@@ -171,8 +191,51 @@ export class SpanDetailResponse extends Schema.Class<SpanDetailResponse>("SpanDe
 			spanAttributes: Schema.String,
 			resourceAttributes: Schema.String,
 			events: Schema.optionalKey(Schema.Array(SpanEventSchema)),
+			links: Schema.optionalKey(Schema.Array(SpanLinkSchema)),
+			scope: Schema.optionalKey(SpanScopeSchema),
+			/** W3C `tracestate` of the span's own context. */
+			traceState: Schema.optionalKey(Schema.String),
+			/** How many population spans the stored row stands for; 1 when unsampled. */
+			sampleRate: Schema.optionalKey(Schema.Number),
+			resourceSchemaUrl: Schema.optionalKey(Schema.String),
+			/** OTLP span `flags`. `null` (or absent) is unknown: the row predates the column. */
+			flags: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+			/** What the SDK dropped at its limits. `null` (or absent) is unknown; 0 is "nothing". */
+			droppedAttributesCount: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+			droppedEventsCount: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+			droppedLinksCount: Schema.optionalKey(Schema.NullOr(Schema.Number)),
 		}),
 	),
+}) {}
+
+/** The most linking spans one linked-from read returns; the answer says when more exist. */
+export const SPAN_LINKED_FROM_LIMIT = 50
+
+/** Which spans link to one span: the reverse of the links a span detail read returns. */
+export class SpanLinkedFromRequest extends Schema.Class<SpanLinkedFromRequest>("SpanLinkedFromRequest")({
+	traceId: TraceId,
+	spanId: SpanId,
+	/** Bounds the linking spans' start, not the linked span's. */
+	startTime: TinybirdDateTime,
+	endTime: TinybirdDateTime,
+}) {}
+
+/** A span, in this trace or another, whose link names the asked span. Ids stay plain strings. */
+export const LinkingSpanSchema = Schema.Struct({
+	traceId: Schema.String,
+	spanId: Schema.String,
+	serviceName: Schema.String,
+	spanName: Schema.String,
+	spanKind: Schema.String,
+	/** ISO-8601 UTC: when the linking span started. */
+	startTime: Schema.String,
+})
+
+export class SpanLinkedFromResponse extends Schema.Class<SpanLinkedFromResponse>("SpanLinkedFromResponse")({
+	/** Newest first, at most `SPAN_LINKED_FROM_LIMIT`. */
+	data: Schema.Array(LinkingSpanSchema),
+	/** More spans link here than `data` holds. */
+	truncated: Schema.Boolean,
 }) {}
 
 const OptionalServiceNames = Schema.optional(Schema.Array(ServiceName))
@@ -404,28 +467,17 @@ export class ServiceDependenciesRequest extends Schema.Class<ServiceDependencies
 	deploymentEnv: Schema.optional(DeploymentEnvironment),
 }) {}
 
-export class ServiceDependenciesResponse extends Schema.Class<ServiceDependenciesResponse>(
-	"ServiceDependenciesResponse",
-)({
-	data: Schema.Array(WireRow),
-}) {}
-
 export class ServiceDbEdgesRequest extends Schema.Class<ServiceDbEdgesRequest>("ServiceDbEdgesRequest")({
 	startTime: TinybirdDateTime,
 	endTime: TinybirdDateTime,
 	deploymentEnv: Schema.optional(DeploymentEnvironment),
 }) {}
 
-export class ServiceDbEdgesResponse extends Schema.Class<ServiceDbEdgesResponse>("ServiceDbEdgesResponse")({
-	data: Schema.Array(WireRow),
-}) {}
-
 // Cloudflare direct-integration Workers analytics, one row per Worker
 // pseudo-service (`cloudflare-worker/{script}`), overlaid onto matching
 // instrumented service-map nodes. No `deploymentEnv` — the analytics poller's
 // metrics carry no deployment.environment dimension. Response merges the
-// counter + percentile rollups server-side; generic record shape mirrors
-// ServiceDbEdgesResponse.
+// counter + percentile rollups server-side.
 export class ServiceCloudflareStatsRequest extends Schema.Class<ServiceCloudflareStatsRequest>(
 	"ServiceCloudflareStatsRequest",
 )({
@@ -1652,6 +1704,39 @@ export class ServiceDeploysRequest extends Schema.Class<ServiceDeploysRequest>("
 	),
 ) {}
 
+/** One side of a recorded deployment, bounded even when the deployment took hours. */
+export class DeploymentTrafficRequest extends Schema.Class<DeploymentTrafficRequest>(
+	"DeploymentTrafficRequest",
+)({
+	startTime: TinybirdDateTime,
+	endTime: TinybirdDateTime,
+	targets: Schema.Array(
+		Schema.Struct({
+			service: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+			release: Schema.String.check(Schema.isMaxLength(256)),
+		}),
+	).check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+	environment: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+	region: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
+}) {}
+
+export const DeploymentTrafficRow = Schema.Struct({
+	errorTypes: Schema.Array(Schema.String),
+	service: Schema.String,
+	spans: Schema.Number,
+	errors: Schema.Number,
+	p95Ms: Schema.Number,
+	versioned: Schema.Number,
+	matched: Schema.Number,
+	lastRevision: Schema.String,
+})
+export type DeploymentTrafficRow = typeof DeploymentTrafficRow.Type
+export class DeploymentTrafficResponse extends Schema.Class<DeploymentTrafficResponse>(
+	"DeploymentTrafficResponse",
+)({
+	rows: Schema.Array(DeploymentTrafficRow),
+}) {}
+
 export class ServiceDeploysResponse extends Schema.Class<ServiceDeploysResponse>("ServiceDeploysResponse")({
 	/** Versions first seen inside the window, newest first. */
 	deploys: Schema.Array(DeployVerificationRow),
@@ -1849,12 +1934,6 @@ const ServicePlatformRow = Schema.Struct({
 	identity: Schema.optionalKey(ServiceIdentity),
 })
 
-export class ServicePlatformsResponse extends Schema.Class<ServicePlatformsResponse>(
-	"ServicePlatformsResponse",
-)({
-	data: Schema.Array(ServicePlatformRow),
-}) {}
-
 const ServiceWorkloadKindLiteral = Schema.Literals(["deployment", "statefulset", "daemonset", "unknown"])
 
 export class ServiceWorkloadsRequest extends Schema.Class<ServiceWorkloadsRequest>("ServiceWorkloadsRequest")(
@@ -1913,8 +1992,33 @@ export class ServiceRuntimesResponse extends Schema.Class<ServiceRuntimesRespons
 	},
 ) {}
 
-/** Span ids one profile read may name: the span panel cuts a deeper subtree off at the same count. */
-export const PROFILE_SPAN_IDS_MAX = 500
+export class ServiceProcessRuntimesRequest extends Schema.Class<ServiceProcessRuntimesRequest>(
+	"ServiceProcessRuntimesRequest",
+)({
+	startTime: TinybirdDateTime,
+	endTime: TinybirdDateTime,
+	serviceName: ServiceName,
+}) {}
+
+/** A language runtime the service's spans reported (`process.runtime.*` and the SDK language). */
+export const ServiceProcessRuntimeRow = Schema.Struct({
+	runtimeName: Schema.String,
+	runtimeVersion: Schema.String,
+	executableName: Schema.String,
+	sdkLanguage: Schema.String,
+	spans: Schema.Number,
+})
+export type ServiceProcessRuntimeRow = typeof ServiceProcessRuntimeRow.Type
+
+export class ServiceProcessRuntimesResponse extends Schema.Class<ServiceProcessRuntimesResponse>(
+	"ServiceProcessRuntimesResponse",
+)({
+	/** Busiest first. */
+	data: Schema.Array(ServiceProcessRuntimeRow),
+}) {}
+
+import { PROFILE_SPAN_IDS_MAX } from "../profiles"
+export { PROFILE_SPAN_IDS_MAX }
 
 /** A span and the spans under it: a sample belongs to the innermost span that was running. */
 export const ProfileSpanIds = Schema.Array(SpanId).check(
@@ -1925,8 +2029,26 @@ export const ProfileSpanIds = Schema.Array(SpanId).check(
 /** A sample type as a producer names it (`cpu`, `alloc_space`, ...). */
 export const ProfileSampleType = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128))
 
+/** A frame's function name, as a read may ask for one. */
+export const ProfileFunctionName = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2048))
+
 /** `nanoseconds` | `bytes` | `count`, or `""`: ingest stores a profile that names no unit that way. */
 export const ProfileSampleUnit = Schema.String.check(Schema.isMaxLength(128))
+
+/** A value a profile read is narrowed by: an instance id, a version, an attribute's key or value. */
+export const ProfileFilterText = Schema.String.check(
+	Schema.isMinLength(1),
+	Schema.isMaxLength(PROFILE_FILTER_TEXT_MAX),
+)
+
+export const PROFILE_ATTRIBUTE_FILTERS_MAX = 8
+
+export const ProfileAttributeFilter = Schema.Struct({ key: ProfileFilterText, value: ProfileFilterText })
+export type ProfileAttributeFilter = typeof ProfileAttributeFilter.Type
+
+export const ProfileAttributeFilters = Schema.Array(ProfileAttributeFilter).check(
+	Schema.isMaxLength(PROFILE_ATTRIBUTE_FILTERS_MAX),
+)
 
 /**
  * What a profile read covers: a service's window (`serviceName`, one environment at most), or the
@@ -1939,6 +2061,12 @@ const profileScopeFields = {
 	deploymentEnv: Schema.optionalKey(DeploymentEnvironment),
 	traceId: Schema.optionalKey(TraceId),
 	spanIds: Schema.optionalKey(ProfileSpanIds),
+	/** One release of the service: a side of a version diff. */
+	serviceVersion: Schema.optionalKey(ProfileFilterText),
+	/** One process of the service (`service.instance.id`). */
+	serviceInstanceId: Schema.optionalKey(ProfileFilterText),
+	/** Every pair must match, on the resource (pod, host) or on the sample (thread). */
+	attributes: Schema.optionalKey(ProfileAttributeFilters),
 }
 
 export class ProfileSampleTypesRequest extends Schema.Class<ProfileSampleTypesRequest>(
@@ -1970,6 +2098,17 @@ export class ProfileStacksRequest extends Schema.Class<ProfileStacksRequest>("Pr
 	sampleType: ProfileSampleType,
 	/** The unit of the sample-type row being read: one type's values only add up within a unit. */
 	sampleUnit: ProfileSampleUnit,
+	/** Only the stacks with a frame of this name: what a function's callers and stacks are read from. */
+	functionName: Schema.optionalKey(ProfileFunctionName),
+}) {}
+
+/** What a scope's samples can be narrowed by, the commonest values of each; empty where unreported. */
+export class ProfileDimensionsResponse extends Schema.Class<ProfileDimensionsResponse>(
+	"ProfileDimensionsResponse",
+)({
+	instances: Schema.Array(Schema.String),
+	pods: Schema.Array(Schema.String),
+	threads: Schema.Array(Schema.String),
 }) {}
 
 /** One distinct call stack, frames root first, with the value it summed to in scope. */
@@ -2280,6 +2419,8 @@ export class ListLogsRequest extends Schema.Class<ListLogsRequest>("ListLogsRequ
 	 */
 	cursor: Schema.optional(TinybirdDateTime),
 	search: Schema.optional(Schema.String),
+	/** Exact OTel event names: only records whose event name is one of these. */
+	eventNames: Schema.optional(Schema.Array(Schema.String)),
 	deploymentEnv: Schema.optional(DeploymentEnvironment),
 	deploymentEnvMatchMode: Schema.optional(Schema.Literal("contains")),
 	deploymentEnvs: Schema.optional(Schema.Array(DeploymentEnvironment)),
@@ -2326,6 +2467,8 @@ export class ListMetricsRequest extends Schema.Class<ListMetricsRequest>("ListMe
 	service: Schema.optional(ServiceName),
 	metricType: Schema.optional(Schema.String),
 	search: Schema.optional(Schema.String),
+	/** One metric by its exact name; `search` matches any name that contains it. */
+	exactName: Schema.optional(Schema.String),
 	limit: Schema.optional(RowLimit),
 	offset: Schema.optional(RowOffset),
 }) {}
@@ -2425,6 +2568,8 @@ export class ListHostsRequest extends Schema.Class<ListHostsRequest>("ListHostsR
 	offset: Schema.optional(RowOffset),
 }) {}
 
+/* The figure fields are optional keys, so a web image built with them still decodes a
+ * response from an API image built without them (the two images are tagged separately). */
 const HostRow = Schema.Struct({
 	hostName: Schema.String,
 	osType: Schema.String,
@@ -2435,6 +2580,15 @@ const HostRow = Schema.Struct({
 	memoryPct: Schema.Number,
 	diskPct: Schema.Number,
 	load15: Schema.Number,
+	/** Logical CPUs; 0 or absent when the host sent no `system.cpu.logical.count` (no core figure). */
+	cpuCores: Schema.optionalKey(Schema.Number),
+	/** `system.memory.usage` state=used, window average; 0 or absent when the host sent none. */
+	memoryUsedBytes: Schema.optionalKey(Schema.Number),
+	/** Average used bytes ÷ average used share, so used / total reads as `memoryPct`; 0 or absent when either is missing. */
+	memoryTotalBytes: Schema.optionalKey(Schema.Number),
+	/** The fullest mount's (the one `diskPct` reads) used bytes and used + free; 0 or absent when not sent. */
+	diskUsedBytes: Schema.optionalKey(Schema.Number),
+	diskTotalBytes: Schema.optionalKey(Schema.Number),
 })
 
 export class ListHostsResponse extends Schema.Class<ListHostsResponse>("ListHostsResponse")({
@@ -2491,6 +2645,15 @@ export class HostDetailSummaryResponse extends Schema.Class<HostDetailSummaryRes
 			memoryPct: Schema.Number,
 			diskPct: Schema.Number,
 			load15: Schema.Number,
+			/** Logical CPUs; 0 or absent when the host sent no `system.cpu.logical.count` (no core figure). */
+			cpuCores: Schema.optionalKey(Schema.Number),
+			/** `system.memory.usage` state=used, window average; 0 or absent when the host sent none. */
+			memoryUsedBytes: Schema.optionalKey(Schema.Number),
+			/** Average used bytes ÷ average used share, so used / total reads as `memoryPct`; 0 or absent when either is missing. */
+			memoryTotalBytes: Schema.optionalKey(Schema.Number),
+			/** The fullest mount's (the one `diskPct` reads) used bytes and used + free; 0 or absent when not sent. */
+			diskUsedBytes: Schema.optionalKey(Schema.Number),
+			diskTotalBytes: Schema.optionalKey(Schema.Number),
 		}),
 	),
 }) {}
@@ -2517,6 +2680,8 @@ export class HostInfraTimeseriesResponse extends Schema.Class<HostInfraTimeserie
 	),
 	groupByAttributeKey: Schema.optional(Schema.String),
 	unit: Schema.Literals(["percent", "load", "bytes_per_second"]),
+	/** Filesystem only: each mount's used + free bytes, the base of its percent, while it held still. */
+	totals: Schema.optionalKey(Schema.Record(Schema.String, Schema.Number)),
 }) {}
 
 const WorkloadKindLiteral = Schema.Literals(["deployment", "statefulset", "daemonset", "job"])
@@ -2602,6 +2767,13 @@ const PodRow = Schema.Struct({
 	cpuLimitPctPeak: Schema.Number,
 	memoryLimitPctPeak: Schema.Number,
 	saturation: Schema.Number,
+	/**
+	 * Figures, optional keys (an older API image sends none): peak memory bytes and the
+	 * limits the two percents divide by. 0 or absent = not sent / no limit.
+	 */
+	memoryBytesPeak: Schema.optionalKey(Schema.Number),
+	memoryLimitBytes: Schema.optionalKey(Schema.Number),
+	cpuLimitCores: Schema.optionalKey(Schema.Number),
 })
 
 export class ListPodsResponse extends Schema.Class<ListPodsResponse>("ListPodsResponse")({
@@ -2694,6 +2866,9 @@ const ContainerRow = Schema.Struct({
 	cpuLimitCores: Schema.Number,
 	uptimeSeconds: Schema.Number,
 	saturation: Schema.Number,
+	/** Peak memory bytes and the limit `memoryPct` divides by (optional keys, as on pods). */
+	memoryBytesPeak: Schema.optionalKey(Schema.Number),
+	memoryLimitBytes: Schema.optionalKey(Schema.Number),
 })
 
 export class ListContainersResponse extends Schema.Class<ListContainersResponse>("ListContainersResponse")({
@@ -2799,7 +2974,7 @@ export class ContainerInfraTimeseriesResponse extends Schema.Class<ContainerInfr
 			value: Schema.Number,
 		}),
 	),
-	unit: Schema.Literals(["percent", "bytes", "seconds"]),
+	unit: Schema.Literals(["percent", "bytes", "bytes_per_second", "seconds"]),
 }) {}
 
 // Web Analytics
@@ -3078,8 +3253,8 @@ export class WebAnalyticsAiCrawlersResponse extends Schema.Class<WebAnalyticsAiC
 
 /** A real calendar day: `2026-02-31` round-trips through UTC to another date, so it is rejected. */
 const isCalendarDay = (value: string): boolean => {
-	const date = new Date(`${value}T00:00:00Z`)
-	return Number.isFinite(date.getTime()) && Str.startsWith(`${value}T`)(date.toISOString())
+	const date = DT.make(`${value}T00:00:00Z`)
+	return Option.isSome(date) && DT.formatIsoDateUtc(date.value) === value
 }
 
 /** A Google (Pacific) day, `YYYY-MM-DD`. */
@@ -3261,9 +3436,9 @@ const COST_WINDOW_MAX_YEAR = 2100
 const CostWindowDateTime = TinybirdDateTime.check(
 	Schema.makeFilter((value: string) => {
 		const instant = `${Str.slice(0, 10)(value)}T${Str.slice(11, 19)(value)}`
-		const date = new Date(`${instant}Z`)
+		const date = DT.make(`${instant}Z`)
 		return (
-			(Number.isFinite(date.getTime()) && Str.startsWith(instant)(date.toISOString())) ||
+			(Option.isSome(date) && Str.startsWith(instant)(DT.formatIso(date.value))) ||
 			"Expected a real calendar date and time"
 		)
 	}),
@@ -3805,6 +3980,7 @@ export class PodDetailSummaryResponse extends Schema.Class<PodDetailSummaryRespo
 			podName: Schema.String,
 			namespace: Schema.String,
 			nodeName: Schema.String,
+			clusterName: Schema.optionalKey(Schema.String),
 			deploymentName: Schema.String,
 			statefulsetName: Schema.String,
 			daemonsetName: Schema.String,
@@ -3821,6 +3997,16 @@ export class PodDetailSummaryResponse extends Schema.Class<PodDetailSummaryRespo
 			memoryLimitPct: Schema.Number,
 			cpuRequestPct: Schema.Number,
 			memoryRequestPct: Schema.Number,
+			/** `k8s.pod.memory.usage`, window average; 0 or absent when not sent. */
+			memoryUsage: Schema.optionalKey(Schema.Number),
+			/**
+			 * What each share divides by, as usage ÷ share per sample: 0 or absent when unset or it changed
+			 * within the window (no figure then, rather than a limit no sample had).
+			 */
+			cpuLimitCores: Schema.optionalKey(Schema.Number),
+			memoryLimitBytes: Schema.optionalKey(Schema.Number),
+			cpuRequestCores: Schema.optionalKey(Schema.Number),
+			memoryRequestBytes: Schema.optionalKey(Schema.Number),
 		}),
 	),
 }) {}
@@ -3937,6 +4123,8 @@ export class NodeDetailSummaryRequest extends Schema.Class<NodeDetailSummaryRequ
 	startTime: TinybirdDateTime,
 	endTime: TinybirdDateTime,
 	nodeName: Schema.String,
+	/** Optional narrowing — node names collide across clusters (`""` matches untagged telemetry). */
+	clusterName: Schema.optional(Schema.String),
 }) {}
 
 export class NodeDetailSummaryResponse extends Schema.Class<NodeDetailSummaryResponse>(
@@ -3945,6 +4133,7 @@ export class NodeDetailSummaryResponse extends Schema.Class<NodeDetailSummaryRes
 	data: Schema.NullOr(
 		Schema.Struct({
 			nodeName: Schema.String,
+			clusterName: Schema.optionalKey(Schema.String),
 			nodeUid: Schema.String,
 			kubeletVersion: Schema.String,
 			containerRuntime: Schema.String,
@@ -3963,6 +4152,8 @@ export class NodeInfraTimeseriesRequest extends Schema.Class<NodeInfraTimeseries
 	startTime: TinybirdDateTime,
 	endTime: TinybirdDateTime,
 	nodeName: Schema.String,
+	/** Optional narrowing — node names collide across clusters (`""` matches untagged telemetry). */
+	clusterName: Schema.optional(Schema.String),
 	metric: Schema.Literals(["cpu_usage", "cpu_utilization", "memory_usage", "memory_utilization", "uptime"]),
 	bucketSeconds: Schema.optional(BucketSeconds),
 }) {}
@@ -4019,6 +4210,9 @@ const WorkloadRow = Schema.Struct({
 	peakMemoryLimitPct: Schema.Number,
 	/** Cores in use at the window's end, summed over the pods still reporting. */
 	cpuUsage: Schema.Number,
+	/** The one limit every pod ran under, so a peak reads as cores or bytes of it; 0 or absent when unset or the pods disagree. */
+	cpuLimitCores: Schema.optionalKey(Schema.Number),
+	memoryLimitBytes: Schema.optionalKey(Schema.Number),
 })
 
 export class ListWorkloadsResponse extends Schema.Class<ListWorkloadsResponse>("ListWorkloadsResponse")({
@@ -4073,6 +4267,11 @@ export class WorkloadDetailSummaryResponse extends Schema.Class<WorkloadDetailSu
 			avgCpuLimitPct: Schema.Number,
 			avgMemoryLimitPct: Schema.Number,
 			avgCpuUsage: Schema.Number,
+			/** `k8s.pod.memory.usage`, per-pod window average; 0 or absent when not sent. */
+			avgMemoryUsage: Schema.optionalKey(Schema.Number),
+			/** The one limit every pod ran under; 0 or absent when unset or the pods disagree. */
+			cpuLimitCores: Schema.optionalKey(Schema.Number),
+			memoryLimitBytes: Schema.optionalKey(Schema.Number),
 		}),
 	),
 }) {}
@@ -4200,22 +4399,7 @@ export class PromqlDiscoverResponse extends Schema.Class<PromqlDiscoverResponse>
 	data: Schema.Array(Schema.String),
 }) {}
 
-export class RawSqlValidationError extends Schema.TaggedError<RawSqlValidationError>()(
-	"@maple/http/errors/RawSqlValidationError",
-	{
-		code: Schema.Literals([
-			"MissingOrgFilter",
-			"InvalidMacro",
-			"DisallowedStatement",
-			"DisallowedFunction",
-			"MultipleStatements",
-			"UnresolvedMacro",
-			"ResourceLimit",
-		]),
-		message: Schema.String,
-	},
-	{ httpApiStatus: 400 },
-) {}
+export { RawSqlValidationError }
 
 export class QueryEngineValidationError extends HttpTaggedError<QueryEngineValidationError>()(
 	"@maple/http/errors/QueryEngineValidationError",
@@ -4348,6 +4532,14 @@ export class QueryEngineApiGroup extends HttpApiGroup.make("queryEngine")
 			success: SpanDetailResponse,
 			error: queryEngineEndpointErrors,
 		}).annotate(ScopedTelemetry, true),
+	)
+	.add(
+		// Not `ScopedTelemetry`: `span_links` rows carry no namespace, so a limited role is refused.
+		HttpApiEndpoint.post("spanLinkedFrom", "/span-linked-from", {
+			payload: SpanLinkedFromRequest,
+			success: SpanLinkedFromResponse,
+			error: queryEngineEndpointErrors,
+		}),
 	)
 	.add(
 		HttpApiEndpoint.post("traceSpanEvents", "/trace-span-events", {
@@ -4729,6 +4921,13 @@ export class QueryEngineApiGroup extends HttpApiGroup.make("queryEngine")
 		}).annotate(ScopedTelemetry, true),
 	)
 	.add(
+		HttpApiEndpoint.post("deploymentTraffic", "/deployment-traffic", {
+			payload: DeploymentTrafficRequest,
+			success: DeploymentTrafficResponse,
+			error: validatedQueryEndpointErrors,
+		}).annotate(ScopedTelemetry, true),
+	)
+	.add(
 		HttpApiEndpoint.post("serviceDeploys", "/service-deploys", {
 			payload: ServiceDeploysRequest,
 			success: ServiceDeploysResponse,
@@ -4791,10 +4990,25 @@ export class QueryEngineApiGroup extends HttpApiGroup.make("queryEngine")
 			error: queryEngineEndpointErrors,
 		}).annotate(ScopedTelemetry, true),
 	)
+	// Not scoped telemetry: `service_runtimes_hourly` carries no namespace to keep a limited role to.
+	.add(
+		HttpApiEndpoint.post("serviceProcessRuntimes", "/service-process-runtimes", {
+			payload: ServiceProcessRuntimesRequest,
+			success: ServiceProcessRuntimesResponse,
+			error: queryEngineEndpointErrors,
+		}),
+	)
 	.add(
 		HttpApiEndpoint.post("profileSampleTypes", "/profile-sample-types", {
 			payload: ProfileSampleTypesRequest,
 			success: ProfileSampleTypesResponse,
+			error: validatedQueryEndpointErrors,
+		}),
+	)
+	.add(
+		HttpApiEndpoint.post("profileDimensions", "/profile-dimensions", {
+			payload: ProfileSampleTypesRequest,
+			success: ProfileDimensionsResponse,
 			error: validatedQueryEndpointErrors,
 		}),
 	)

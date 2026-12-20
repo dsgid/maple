@@ -1,0 +1,132 @@
+// `/service-map`, as the Foldkit `service-map` scene tests drove it: its reads, the environment
+// default, Reload, the map's focus and the URL, the view switch.
+import { Command } from "effect/ui"
+import { Story } from "effect/ui/testing"
+import * as ServiceMap from "@maple/views/service-map/map/service-map"
+import { Array as Arr, Effect, Option, Schema, type Scope, String as Str } from "effect"
+import { assert, expect, it } from "vitest"
+
+import { MAP_RUNTIMES_BUNDLE } from "../../lab/service-map-runtimes-fixture"
+import { DbSummaryInput, MapInput } from "../../queries/service-map"
+import { NO_INPUTS, scopedRows, sourceGraphOf } from "./derive"
+
+import { RunElkLayout, WaitLayoutGrace } from "@maple/views/kit/service-map/MapCommands"
+import { CloudflareStatsBox, MapBundleBox, PlanetScaleStatsBox } from "./data"
+import { FIXTURE_STORED, serviceMapFixtureProps } from "./fixtures"
+import { ServiceMapMessage as Msg } from "./messages"
+import { ServiceMapPageNoDeps } from "./ServiceMapPage"
+import { DB_NODE, MAP_FACETS_WINDOW, MAP_NOW, MAP_WINDOW } from "./states"
+
+type Search = Parameters<typeof serviceMapFixtureProps>[1]
+
+const run = <E>(steps: Effect.Effect<void, E, Scope.Scope>) => Effect.runPromise(Effect.scoped(steps))
+
+const WINDOWS = { window: MAP_WINDOW, facetsWindow: MAP_FACETS_WINDOW, nowMs: MAP_NOW }
+
+/** `/service-map` on `search`, its windows resolved; every other read is left to the test. */
+const entered = (search: Search = {}, pinnedNamespace: string | null = null) =>
+	Effect.gen(function* () {
+		const s = yield* Story.make(
+			ServiceMapPageNoDeps,
+			serviceMapFixtureProps("org_acme", search, pinnedNamespace),
+		)
+		s.loaded("windows", WINDOWS)
+		Arr.forEach(
+			[
+				"facets",
+				"bundle",
+				"cloudflare",
+				"planetscaleStats",
+				"planetscaleInventory",
+				"hyperdrives",
+				"stored",
+				"presence",
+				"chartRuntime",
+				"themeColors",
+			] as const,
+			(name) => {
+				s.keepPending(name)
+			},
+		)
+		return s
+	})
+
+type Steps = Effect.Success<ReturnType<typeof entered>>
+
+/** The bundle and every overlay in, the stored prefs read: the source Subscription builds the map. */
+const withMap = (s: Steps, bundle = MAP_RUNTIMES_BUNDLE) => {
+	s.loaded("facets", ["production", "staging"])
+		.loaded("bundle", new MapBundleBox(bundle, { ...MAP_WINDOW, deploymentEnv: "production" }))
+		.loaded("cloudflare", new CloudflareStatsBox({ services: [] }))
+		.loaded("planetscaleStats", new PlanetScaleStatsBox({ databases: [] }))
+		.loaded("planetscaleInventory", [])
+		.loaded("hyperdrives", [])
+		.loaded("stored", FIXTURE_STORED)
+	const key = Option.getOrThrow(Arr.findFirst(s.subscriptions, Str.startsWith("service-map-source:")))
+	const rows = Option.getOrThrow(Option.fromNullishOr(scopedRows(bundle, null)))
+	return s.subscription(
+		key,
+		Msg.ReadSource({
+			source: sourceGraphOf({ ...NO_INPUTS, bundle }, rows, MAP_WINDOW),
+			stored: FIXTURE_STORED,
+		}),
+	)
+}
+
+const SignatureArgs = Schema.Struct({ signature: Schema.String })
+
+/** Every layout the map asked for: ELK fails and the grace runs out, so the synchronous one shows. */
+const laidOut = (s: Steps): Steps =>
+	Arr.reduce(s.pending, s, (current, pending) => {
+		const args = Schema.decodeUnknownOption(SignatureArgs)(pending.command.args)
+		if (Option.isNone(args)) return current
+		const { signature } = args.value
+		return pending.command.name === Command.nameOf(RunElkLayout)
+			? current.resolve(RunElkLayout, ServiceMap.Message.FailedElkLayout({ signature }))
+			: pending.command.name === Command.nameOf(WaitLayoutGrace)
+				? current.resolve(WaitLayoutGrace, ServiceMap.Message.ElapsedLayoutGrace({ signature }))
+				: current
+	})
+
+/** A query's current args, read as `schema`; `undefined` while it is disabled. */
+const argsOf = <A>(s: Steps, name: string, schema: Schema.Decoder<A>): A | undefined =>
+	Schema.decodeUnknownSync(Schema.UndefinedOr(schema))(
+		Option.getOrUndefined(Arr.findFirst(s.queryInfo, (info) => info.name === name))?.args,
+	)
+
+const BundleArgs = Schema.Struct({ orgId: Schema.String, input: MapInput })
+const DbArgs = Schema.Struct({ orgId: Schema.String, input: DbSummaryInput })
+
+it("service map reads", async () => {
+	// a no-production org widens the bundle to every environment; a confirmed production keeps it
+	await expect(
+		run(
+			Effect.gen(function* () {
+				const widened = yield* entered()
+				widened.loaded("facets", ["staging"]).keepPending("bundle")
+				assert.isUndefined(argsOf(widened, "bundle", BundleArgs)?.input.deploymentEnv)
+				const kept = yield* entered()
+				kept.loaded("facets", ["production"])
+				assert.strictEqual(argsOf(kept, "bundle", BundleArgs)?.input.deploymentEnv, "production")
+			}),
+		),
+	).resolves.toBeUndefined()
+
+	// the map is built once the bundle and the stored prefs are in; a database node asks its summary
+	await expect(
+		run(
+			Effect.gen(function* () {
+				const s = laidOut(withMap(yield* entered()))
+				assert.isTrue(Option.isSome(s.model.map))
+				assert.isUndefined(argsOf(s, "dbSummary", DbArgs))
+				s.send(Msg.GotMapMessage({ message: ServiceMap.Message.ClickedNode({ nodeId: DB_NODE }) }))
+				const input = argsOf(s, "dbSummary", DbArgs)?.input
+				assert.deepStrictEqual(
+					[input?.dbSystem, input?.dbNamespace, input?.deploymentEnv],
+					["postgresql", "fleet", "production"],
+				)
+				s.keepPending("dbSummary")
+			}),
+		),
+	).resolves.toBeUndefined()
+})

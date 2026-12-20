@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest"
-import { Array as Arr, String as Str } from "effect"
+import { DateTime, Number as Num, Array as Arr, String as Str } from "effect"
 import type { RetentionOverrides } from "@maple/domain/retention"
 import { RetentionService } from "@maple/backend/services/retention/RetentionService"
 import { installFakeWarehouse, restoreWarehouse, type FixtureRule } from "../../__evals__/fake-warehouse"
@@ -44,7 +44,7 @@ const oldestProbeDays = (): number => {
 		const start = Str.includes("FROM trace_index")(sql) ? PROBE_START.exec(sql)?.[1] : undefined
 		return start === undefined ? [] : [Date.parse(`${Str.replace(" ", "T")(start)}Z`)]
 	})
-	return Math.round((Date.now() - Math.min(...starts)) / DAY_MS)
+	return Num.round((DateTime.nowUnsafe().epochMilliseconds - Num.ReducerMin.combineAll(starts)) / DAY_MS, 0)
 }
 
 beforeAll(() => {
@@ -56,30 +56,27 @@ afterAll(async () => {
 	await rt.dispose()
 })
 
-describe("trace lookups", () => {
-	it("look back the default 30 days for an org that set no period", async () => {
-		await setRetention({})
-		await call("inspect_trace", { trace_id: FIXTURES.traceId })
-		expect(oldestProbeDays()).toBe(30)
-		await call("inspect_span", { trace_id: FIXTURES.traceId, span_id: FIXTURES.spanId })
-		expect(oldestProbeDays()).toBe(30)
-	})
+it("trace lookups", async () => {
+	// look back the default 30 days for an org that set no period
+	await setRetention({})
+	await call("inspect_trace", { trace_id: FIXTURES.traceId })
+	expect(oldestProbeDays()).toBe(30)
+	await call("inspect_span", { trace_id: FIXTURES.traceId, span_id: FIXTURES.spanId })
+	expect(oldestProbeDays()).toBe(30)
 
-	it("reach as far back as an org that keeps traces longer", async () => {
-		await setRetention({ traces: 90 })
-		await call("inspect_trace", { trace_id: FIXTURES.traceId })
-		expect(oldestProbeDays()).toBe(90)
-		await call("inspect_span", { trace_id: FIXTURES.traceId, span_id: FIXTURES.spanId })
-		expect(oldestProbeDays()).toBe(90)
-	})
+	// reach as far back as an org that keeps traces longer
+	await setRetention({ traces: 90 })
+	await call("inspect_trace", { trace_id: FIXTURES.traceId })
+	expect(oldestProbeDays()).toBe(90)
+	await call("inspect_span", { trace_id: FIXTURES.traceId, span_id: FIXTURES.spanId })
+	expect(oldestProbeDays()).toBe(90)
 
-	it("stop where an org that keeps traces for less stops", async () => {
-		await setRetention({ traces: 3 })
-		await call("inspect_trace", { trace_id: FIXTURES.traceId })
-		expect(oldestProbeDays()).toBe(3)
-		await call("inspect_span", { trace_id: FIXTURES.traceId, span_id: FIXTURES.spanId })
-		expect(oldestProbeDays()).toBe(3)
-	})
+	// stop where an org that keeps traces for less stops
+	await setRetention({ traces: 3 })
+	await call("inspect_trace", { trace_id: FIXTURES.traceId })
+	expect(oldestProbeDays()).toBe(3)
+	await call("inspect_span", { trace_id: FIXTURES.traceId, span_id: FIXTURES.spanId })
+	expect(oldestProbeDays()).toBe(3)
 })
 
 describe("the session retention note", () => {
@@ -88,7 +85,19 @@ describe("the session retention note", () => {
 		{ kind: "event", eventName: "signup_done" },
 	])
 	const daysAgo = (days: number) =>
-		Str.replace("T", " ")(Str.slice(0, 19)(new Date(Date.now() - days * DAY_MS).toISOString()))
+		Str.replace(
+			"T",
+			" ",
+		)(
+			Str.slice(
+				0,
+				19,
+			)(
+				DateTime.formatIso(
+					DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds - days * DAY_MS),
+				),
+			),
+		)
 	const funnelFrom = async (days: number) =>
 		markdown(await call("query_funnel", { steps_json: steps, start_time: daysAgo(days), country: "DE" }))
 
@@ -96,9 +105,8 @@ describe("the session retention note", () => {
 		await setRetention({ traces: 90 })
 		expect(await funnelFrom(20)).not.toContain("Sessions are kept")
 		expect(await funnelFrom(60)).toContain("Sessions are kept 30 days")
-	})
 
-	it("says 30 days for an org that set no period", async () => {
+		// says 30 days for an org that set no period
 		await setRetention({})
 		expect(await funnelFrom(60)).toContain("Sessions are kept 30 days")
 	})

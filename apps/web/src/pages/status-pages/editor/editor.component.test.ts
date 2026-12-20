@@ -1,0 +1,141 @@
+import { toLoadFailure } from "@maple/views/data/load-failure"
+import { Array as Arr, Effect } from "effect"
+import { describe, expect, it } from "vitest"
+import { downMonitor } from "../../../kit/uptime/test-monitors"
+import { component, componentId } from "../model/shared/test-pages"
+
+import { groupPickerItems, groupPickerValue, groupsOf } from "../shared/GroupPicker"
+
+import { DeleteEditorComponent } from "./commands-writes"
+import {
+	argsOf,
+	countOf,
+	drawn,
+	entered,
+	type Fixture,
+	pendingNames,
+	role,
+	run,
+	settled,
+	text,
+	toastsOf,
+} from "./editor-test-kit"
+import { TrackEditorMonitorCreated } from "./commands-local"
+import { EditorMessage as Msg } from "./messages"
+
+const MONITORS = { tab: "settings", section: "monitors" } as const
+
+const selected = (n: number, fixture: Fixture = {}) =>
+	entered({ ...MONITORS, ...fixture }).send(Msg.ClickedComponent({ componentId: componentId(n) }))
+
+describe("a component under Settings > Monitors", () => {
+	it("Group is a dropdown: pick one of the page's groups, or type a name and create it; it waits for Save", () => {
+		const rows = [component(1, { group: "Core" }), component(2, { group: "Edge" }), component(3)]
+		const groups = groupsOf(Arr.map(rows, (row) => row.group))
+		expect(groupPickerItems("", groups)).toEqual([
+			groupPickerValue.none,
+			groupPickerValue.group("Core"),
+			groupPickerValue.group("Edge"),
+		])
+		expect(groupPickerItems("Pay", groups)).toEqual([groupPickerValue.create("Pay")])
+		const picked = selected(3, { components: rows }).send(Msg.PickedGroup({ group: "Edge" }))
+		picked.send(Msg.ClickedSaveMonitors())
+		expect(argsOf(picked, "statusPageEditor/SaveComponent")).toMatchObject({
+			componentId: componentId(3),
+			payload: { group: "Edge" },
+		})
+		const created = selected(3, { components: rows })
+			.send(Msg.SearchedGroup({ query: " Payments " }))
+			.send(Msg.PickedGroup({ group: "Payments" }))
+		// The pick leaves the field on the group, with nothing typed in its search.
+		expect(created.model.groupQuery).toBe("")
+		const fixture = { ...MONITORS, components: rows }
+		return expect(
+			run(
+				Effect.gen(function* () {
+					const s = yield* drawn(created.model, fixture)
+					s.expect(role("combobox", { name: "Group: Payments" })).toExist()
+					s.expect(text("Unsaved changes")).toExist()
+				}),
+			),
+		).resolves.toBeUndefined()
+	})
+
+	it("Escape closes the panel, and with unsaved edits asks first", () => {
+		expect.soft(selected(1).send(Msg.PressedEscape()).model.panel).toBeNull()
+		const asked = selected(2)
+			.send(Msg.ChangedComponentField({ field: "name", value: "Payments" }))
+			.send(Msg.PressedEscape())
+		expect.soft(asked.model.panel).toEqual({ _tag: "Component", componentId: componentId(2) })
+		expect.soft(asked.model.isDiscardOpen).toBe(true)
+		expect.soft(pendingNames(asked)).not.toContain("statusPageEditor/SaveComponent")
+		asked.send(Msg.ClickedConfirmDiscardComponent())
+		expect.soft(asked.model.panel).toBeNull()
+		expect.soft(pendingNames(asked)).not.toContain("statusPageEditor/SaveComponent")
+
+		// removing a component asks first, then deletes it once
+		const s = selected(2).send(Msg.ClickedDeleteComponent({ componentId: componentId(2) }))
+		expect.soft(s.model.confirmDeleteComponentId).toBe(componentId(2))
+		expect.soft(s.model.isDeleteComponentOpen).toBe(true)
+		expect.soft(pendingNames(s)).not.toContain("statusPageEditor/DeleteComponent")
+		s.send(Msg.ClickedConfirmDeleteComponent())
+		expect
+			.soft(argsOf(s, "statusPageEditor/DeleteComponent"))
+			.toMatchObject({ componentId: componentId(2) })
+		s.keepPending(DeleteEditorComponent).send(Msg.ClickedConfirmDeleteComponent())
+		expect.soft(countOf(s, "statusPageEditor/DeleteComponent")).toBe(1)
+
+		// a monitor created from a URL goes onto the page at once, unless that Add panel closed meanwhile
+		const monitor = downMonitor()
+		const adding = () => entered(MONITORS).send(Msg.ClickedAddComponent())
+		const session = adding().model.addSession
+		const created = Msg.SucceededCreateMonitor({ session, monitor })
+		const open = adding().send(created)
+		expect.soft(argsOf(open, "statusPageEditor/AddComponents")).toMatchObject({
+			components: [{ name: monitor.name, monitor_id: monitor.id }],
+		})
+		expect.soft(argsOf(open, "statusPageEditor/TrackMonitorCreated")).toEqual({ kind: monitor.kind })
+		const closed = adding().send(Msg.RequestedCloseSheet())
+		expect.soft(pendingNames(closed.send(created))).not.toContain("statusPageEditor/AddComponents")
+		// Reopened before the first monitor arrived: the new panel's picker stays its own.
+		const reopened = adding().send(Msg.RequestedCloseSheet()).send(Msg.ClickedAddComponent())
+		const picker = reopened.model.addPicker
+		const panel = reopened.model.panel
+		reopened.send(created)
+		expect.soft(pendingNames(reopened)).not.toContain("statusPageEditor/AddComponents")
+		expect.soft(reopened.model.addPicker).toEqual(picker)
+		// And a late add from the first panel does not close the reopened one.
+		reopened
+			.keepPending(TrackEditorMonitorCreated)
+			.send(Msg.SucceededAddComponents({ session, added: [] }))
+		expect.soft(reopened.model.panel).toEqual(panel)
+	})
+
+	it("the Add panel is locked while a pasted URL is being monitored", () => {
+		const adding = entered(MONITORS).send(Msg.ClickedAddComponent()).model
+		return expect(
+			run(
+				Effect.gen(function* () {
+					const s = yield* drawn(
+						{ ...adding, addPicker: { ...adding.addPicker, isCreatingMonitor: true } },
+						MONITORS,
+					)
+					s.expect(role("button", { name: "Add a component without a monitor" })).toBeDisabled()
+					s.expect(role("button", { name: "Add component" })).toBeDisabled()
+				}),
+			),
+		).resolves.toBeUndefined()
+	})
+
+	it("a failed add closes the panel, so a retry cannot add the components that did land twice", () => {
+		const s = settled(entered(MONITORS).send(Msg.ClickedAddComponent()))
+		const session = s.model.addSession
+		s.given({ ...s.model, isAddingComponents: true })
+		s.send(
+			Msg.FailedAddComponents({ session, failure: toLoadFailure(new Error("second create refused")) }),
+		)
+		expect(s.model.panel).toBeNull()
+		expect(s.model.isAddingComponents).toBe(false)
+		expect(toastsOf(s)).toContainEqual(expect.objectContaining({ type: "error" }))
+	})
+})

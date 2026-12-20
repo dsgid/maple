@@ -1,0 +1,133 @@
+import { Option } from "effect"
+import { AsyncResult } from "effect/reactivity"
+import { fromString } from "@/route/url"
+import { describe, expect, it } from "vitest"
+import { AppRoute, urlToAppRoute } from "../../route"
+import {
+	activeNamespace,
+	activityHref,
+	detailInputs,
+	operationTracesHref,
+	userDetailHref,
+	userReads,
+} from "./detail-search"
+import { groupStatsOf } from "./UserDetailPage"
+
+const parse = (path: string) => urlToAppRoute(Option.getOrThrow(fromString(`http://maple.test${path}`)))
+
+const window = { startTime: "2026-11-01 00:00:00", endTime: "2026-11-02 00:00:00" }
+const resolved = { window, nowMs: Date.UTC(2026, 10, 22, 13, 30) }
+
+describe("the user page URL", () => {
+	it("round-trips an id that needs encoding, the tab and the namespace", () => {
+		const href = userDetailHref("user/42 ada", { tab: "mcp", namespace: "storefront" })
+		expect(href).toBe("/users/user/42%20ada?tab=mcp&namespace=storefront")
+		expect(parse(href)).toEqual(
+			AppRoute.UserDetail({ userId: "user/42 ada", search: { tab: "mcp", namespace: "storefront" } }),
+		)
+	})
+})
+
+describe("the user's reads", () => {
+	const reads = (
+		search: Parameters<typeof userReads>[1],
+		pin: string | null = null,
+		groupId: string | null = null,
+	) => userReads("user/42 ada", search, resolved, "org_test", pin, groupId)
+
+	it("scopes every read to the org pin over the page's pick", () => {
+		expect
+			.soft(detailInputs("u1", { namespace: "checkout" }, window, null).namespaces)
+			.toEqual(["checkout"])
+		expect
+			.soft(detailInputs("u1", { namespace: "checkout" }, window, "storefront").namespaces)
+			.toEqual(["storefront"])
+		expect.soft(detailInputs("u1", {}, window, null).namespaces).toEqual([])
+
+		// reads the user's requests only on the Traces tab, and logs only on Logs
+		expect.soft(reads({}).traces).toBeUndefined()
+		expect.soft(reads({}).logs).toBeUndefined()
+		expect.soft(reads({ tab: "traces" }).traces).toEqual(reads({}).overview)
+		expect.soft(reads({ tab: "traces" }).logs).toBeUndefined()
+		expect.soft(reads({ tab: "logs" }).logs).toEqual(reads({}).overview)
+
+		// reads a new scope's overview and calendar when the namespace changes
+		const scoped = reads({ namespace: "checkout" })
+		expect.soft(scoped.overview).not.toEqual(reads({}).overview)
+		expect.soft(scoped.calendar).not.toEqual(reads({}).calendar)
+
+		// reads the user's group once the overview names it, org-wide under the pin
+		expect.soft(reads({ namespace: "checkout" }, "storefront", "grp_acme").groupStats).toEqual({
+			orgId: "org_test",
+			groupId: "grp_acme",
+			...window,
+			namespaces: ["storefront"],
+		})
+		expect.soft(reads({ namespace: "checkout" }, null, "grp_acme").groupStats?.namespaces).toEqual([])
+	})
+})
+
+const GROUP = {
+	groupId: "grp_acme",
+	groupName: "Acme Inc.",
+	users: 3,
+	activeToday: 1,
+	withErrors: 1,
+	withReplay: 2,
+	sessions: 6,
+	errors: 1,
+	requests: 40,
+	firstSeenMs: 0,
+	lastSeenMs: 0,
+}
+
+describe("the group card", () => {
+	it("shows another group's numbers as loading, never under this group's name", () => {
+		const landed = AsyncResult.success({ group: GROUP })
+		expect(groupStatsOf(landed, "grp_acme")).toMatchObject({ users: 3 })
+		expect(groupStatsOf(landed, "grp_globex")).toBe("loading")
+		expect(groupStatsOf(landed, null)).toBeNull()
+	})
+})
+
+describe("activity links", () => {
+	const item = {
+		atMs: 0,
+		service: "docs-mcp",
+		title: "",
+		detail: "",
+		tone: "neutral" as const,
+		traceId: null,
+		issueId: null,
+	}
+
+	it("opens the trace of a failed request or a log line", () => {
+		expect(activityHref({ ...item, kind: "request", sessionId: null, traceId: "a1b2" }, {})).toBe(
+			"/traces/a1b2",
+		)
+		expect(activityHref({ ...item, kind: "log", sessionId: null, traceId: "c3d4" }, {})).toBe(
+			"/traces/c3d4",
+		)
+	})
+})
+
+describe("the namespace in effect", () => {
+	it("reads an empty ?namespace= as none, and lets the org pin win", () => {
+		expect(activeNamespace({ namespace: "" }, null)).toBeNull()
+		expect(activeNamespace({ namespace: "storefront" }, null)).toBe("storefront")
+		expect(activeNamespace({ namespace: "storefront" }, "payments")).toBe("payments")
+	})
+})
+
+const OPERATION = { service: "maple-ai", spanName: "POST /mcp" }
+const USER_FILTER = { key: "user.id", value: "usr_42", or: [{ key: "enduser.id", value: "usr_42" }] }
+
+describe("operationTracesHref", () => {
+	it("keeps the namespace picked on the page, and the URL window until one resolves", () => {
+		const href = operationTracesHref("usr_42", OPERATION, { namespace: "core", timePreset: "7d" }, null)
+		expect(parse(href)).toMatchObject({
+			_tag: "Traces",
+			search: { namespaces: ["core"], timePreset: "7d", attributeFilters: [USER_FILTER] },
+		})
+	})
+})

@@ -44,6 +44,8 @@ const EXPECTED_TOPLEVEL_KEYS = {
 		"scope_attributes",
 		"log_attributes",
 		"retention_days",
+		"observed_timestamp",
+		"dropped_attributes_count",
 	]),
 	traces: new Set([
 		"start_time",
@@ -75,6 +77,10 @@ const EXPECTED_TOPLEVEL_KEYS = {
 		// Not in the Rust list yet: the encoder omits it and the column default (365) fills it until
 		// the gateway stamps the source's events period. Both lists hold it from then on.
 		"events_retention_days",
+		"flags",
+		"dropped_attributes_count",
+		"dropped_events_count",
+		"dropped_links_count",
 	]),
 	metrics_sum: new Set([...metricCommonKeys(), "value", "aggregation_temporality", "is_monotonic"]),
 	metrics_gauge: new Set([...metricCommonKeys(), "value"]),
@@ -171,8 +177,8 @@ describe("Tinybird datasource ↔ Rust ingest encoder JSON contract", () => {
 		{ name: "metrics_exponential_histogram", datasource: metricsExponentialHistogram },
 	]
 
-	for (const { name, datasource } of datasources) {
-		it(`${name} jsonPath roots match the Rust encoder contract`, () => {
+	it("jsonPath roots match the Rust encoder contract", () => {
+		for (const { name, datasource } of datasources) {
 			const expected = EXPECTED_TOPLEVEL_KEYS[name]
 			const actual = emittedTopLevelKeys(datasource)
 			const { missing, extra } = diff(expected, actual)
@@ -180,6 +186,6 @@ describe("Tinybird datasource ↔ Rust ingest encoder JSON contract", () => {
 				{ missing, extra },
 				`Drift between datasources.ts (${name}) and the Rust contract.\n${driftHint}`,
 			).toEqual({ missing: [], extra: [] })
-		})
-	}
+		}
+	})
 })

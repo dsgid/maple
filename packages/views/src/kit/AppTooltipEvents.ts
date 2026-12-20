@@ -1,13 +1,11 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * What the app tooltip (`./AppTooltip`) hears from the document: pointer, press and focus on any
  * `data-tooltip` trigger, and while one is engaged, Escape, its text changing or its removal and
  * the end of a press. The trigger reading is `../ui/tooltip-host`'s, shared with the Foldkit host.
  */
-import { UiSchema } from "@effect/ui"
+import { UiSchema } from "effect/ui"
 import { Array as Arr, Effect, Option, Queue, Schema, Stream } from "effect"
-import { Align, Side } from "../ui/overlay/position"
+import { Align, Side } from "./overlay/position"
 import {
 	closestTrigger,
 	CONTENT_ATTRIBUTE,
@@ -15,7 +13,7 @@ import {
 	removedTriggerIds,
 	Shown,
 	shownOf,
-} from "../ui/tooltip-host.helpers"
+} from "./tooltip-host.helpers"
 
 export const AppTooltipMessage = UiSchema.TaggedEnum({
 	EnteredTrigger: { triggerId: Schema.String, shown: Shown },

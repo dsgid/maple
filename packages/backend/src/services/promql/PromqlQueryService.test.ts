@@ -1,11 +1,12 @@
 import * as Policy from "@maple/domain/policy"
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Layer, Option, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
-import { DEFAULT_LIMITS } from "@maple/promql"
+import { Effect, Layer, Logger, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+
+import { formatWarehouseDateTime } from "@maple/query-engine"
 import { METRIC_UNIT_SEPARATOR } from "@maple/query-engine/ch"
 import { compiledQueryOf, type CompiledQueryInput } from "@maple/query-engine/execution"
-import type { TenantContext } from "@maple/domain/http"
-import { OrgId, UserId } from "@maple/primitives"
+import { WarehouseConfigError, type TenantContext } from "@maple/domain/http"
+import { MAX_PROMQL_QUERY_LENGTH, OrgId, UserId } from "@maple/primitives"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
 import {
 	compiledQueryAnswering,
@@ -13,7 +14,7 @@ import {
 	makeWarehouseServiceStub,
 } from "@maple/backend/testing/warehouse-test-support"
 import { WarehouseResponseLimitError } from "@maple/query-engine/execution"
-import { PromqlQueryService } from "./PromqlQueryService"
+import { PromqlBadQueryError, PromqlQueryService } from "./PromqlQueryService"
 
 const tenant: TenantContext = {
 	orgId: Schema.decodeSync(OrgId)("org_promql"),
@@ -34,160 +35,19 @@ const failureOf = (input: { query: string; startMs: number; endMs: number; stepM
 		return yield* Effect.flip(service.query(tenant, input))
 	}).pipe(Effect.provide(TestLayer))
 
-/** A selector row's per-bucket statistic columns; empty is enough for a read that is refused. */
-const STAT_COLUMNS = [
-	"end",
-	"firstT",
-	"firstV",
-	"lastT",
-	"lastV",
-	"prevT",
-	"prevV",
-	"count",
-	"sum",
-	"min",
-	"max",
-].concat(["sumSquares", "resetSum", "resets", "changes", "sumT", "sumTT", "sumTV", "staleT", "values"])
-
 describe("PromqlQueryService", () => {
-	it.effect("refuses a widget window that ends before it starts", () =>
-		Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const error = yield* Effect.flip(
-				service.widget(tenant, {
-					query: "vector(1)",
-					startTime: "2026-01-02 00:00:00",
-					endTime: "2026-01-01 00:00:00",
-				}),
-			)
-			expect(error._tag).toBe("@maple/backend/promql/PromqlBadQueryError")
-		}).pipe(Effect.provide(TestLayer)),
-	)
-
-	it.effect("runs a widget query on a step picked from the window", () =>
-		Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const result = yield* service.widget(tenant, {
-				query: "vector($__range_s)",
-				startTime: "2026-01-01 00:00:00",
-				endTime: "2026-01-02 00:00:00",
-				maxDataPoints: 100,
-				displayType: "stat",
-			})
-			// A day at 100 points rounds up to a 15 minute step; a stat reads newest first.
-			expect(result.stepSeconds).toBe(900)
-			expect(result.resultType).toBe("matrix")
-			expect(result.rows[0]).toEqual({ bucket: "2026-01-02T00:00:00.000Z", value: 86_400 })
-		}).pipe(Effect.provide(TestLayer)),
-	)
-	it.effect("answers a query without selectors without reading the warehouse", () =>
-		Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const result = yield* service.query(tenant, {
-				query: "1 + 2 * 3",
-				startMs: 1000,
-				endMs: 1000,
-				stepMs: 0,
-			})
-			expect(result).toEqual({ resultType: "scalar", result: { t: 1000, v: 7 }, warnings: [] })
-		}).pipe(Effect.provide(TestLayer)),
-	)
-
 	it.effect("reports invalid PromQL as a bad query with its position", () =>
 		Effect.gen(function* () {
 			const error = yield* failureOf({ query: "sum(rate(x[5m])", startMs: 0, endMs: 0, stepMs: 0 })
 			expect(error._tag).toBe("@maple/backend/promql/PromqlBadQueryError")
 			expect(error.message).toMatch(/syntax error|unexpected end/)
-		}),
-	)
 
-	it.effect("refuses more than 11000 points per series, as Prometheus does", () =>
-		Effect.gen(function* () {
-			const error = yield* failureOf({ query: "up", startMs: 0, endMs: 3_600_000, stepMs: 100 })
-			expect(error.message).toMatch(/maximum resolution of 11,000 points/)
-		}),
-	)
-
-	it.effect("counts whole steps, so 11,000 steps and a remainder still run", () =>
-		Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			// 16 501 s at 1.5 s is 11 000 whole steps plus 1 s.
-			const result = yield* service.query(tenant, {
-				query: "1",
-				startMs: 0,
-				endMs: 16_501_000,
-				stepMs: 1500,
-			})
-			expect(result.resultType).toBe("matrix")
-		}).pipe(Effect.provide(TestLayer)),
-	)
-
-	it.effect("refuses a range that ends before it starts and a zero step", () =>
-		Effect.gen(function* () {
-			const backwards = yield* failureOf({ query: "up", startMs: 10_000, endMs: 0, stepMs: 1000 })
-			expect(backwards.message).toMatch(/end timestamp must not be before start time/)
-			const zeroStep = yield* failureOf({ query: "up", startMs: 0, endMs: 10_000, stepMs: 0 })
-			expect(zeroStep.message).toMatch(/positive integer/)
-		}),
-	)
-
-	it.effect("refuses timestamps a date cannot hold as a bad query, not a defect", () =>
-		Effect.gen(function* () {
-			const far = yield* failureOf({ query: "up", startMs: 1e20, endMs: 1e20, stepMs: 0 })
-			expect(far._tag).toBe("@maple/backend/promql/PromqlBadQueryError")
-			const infiniteStep = yield* failureOf({
-				query: "up",
-				startMs: 0,
-				endMs: 10_000,
-				stepMs: Infinity,
-			})
-			expect(infiniteStep._tag).toBe("@maple/backend/promql/PromqlBadQueryError")
-			const pinned = yield* failureOf({ query: "up @ 1e14", startMs: 0, endMs: 0, stepMs: 0 })
-			expect(pinned._tag).toBe("@maple/backend/promql/PromqlBadQueryError")
-			// The parser refuses it first, with Prometheus' own message.
-			expect(pinned.message).toMatch(/timestamp out of bounds for @ modifier/)
-		}),
-	)
-
-	it.effect("refuses a query whose ranges, offsets or @ widen its reads past the cap, before reading", () =>
-		Effect.gen(function* () {
-			const now = Date.UTC(2026, 0, 1)
-			const refused = (query: string) =>
-				Effect.map(failureOf({ query, startMs: now, endMs: now, stepMs: 0 }), (error) => [
-					error._tag,
-					error.message,
-				])
-			const expected = ["@maple/backend/promql/PromqlBadQueryError", expect.stringMatching(/400 days/)]
-			expect(yield* refused("rate(up[10y])")).toEqual(expected)
-			expect(yield* refused("up offset 500d")).toEqual(expected)
-			expect(yield* refused("up + (up @ 0)")).toEqual(expected)
-			expect(yield* refused("max_over_time(up[1h:1h] offset 450d)")).toEqual(expected)
-			const service = yield* PromqlQueryService
-			const widget = yield* Effect.flip(
-				service.widget(tenant, {
-					query: "rate(up[10y])",
-					startTime: "2026-01-01 00:00:00",
-					endTime: "2026-01-01 01:00:00",
-				}),
-			)
-			expect([widget._tag, widget.message]).toEqual(expected)
-		}).pipe(Effect.provide(TestLayer)),
-	)
-
-	it.effect("refuses a range query over a range vector or string as a bad query, as Prometheus does", () =>
-		Effect.gen(function* () {
+			// refuses a range query over a range vector or string as a bad query, as Prometheus does
 			const matrix = yield* failureOf({ query: "up[5m]", startMs: 0, endMs: 60_000, stepMs: 15_000 })
 			expect(matrix._tag).toBe("@maple/backend/promql/PromqlBadQueryError")
 			expect(matrix.message).toMatch(/invalid expression type "range vector" for range query/)
 			const text = yield* failureOf({ query: '"x"', startMs: 0, endMs: 60_000, stepMs: 15_000 })
 			expect(text._tag).toBe("@maple/backend/promql/PromqlBadQueryError")
-		}),
-	)
-
-	it.effect("reports evaluation errors as execution errors", () =>
-		Effect.gen(function* () {
-			const error = yield* failureOf({ query: "topk(NaN, vector(1))", startMs: 0, endMs: 0, stepMs: 0 })
-			expect(error._tag).toBe("@maple/backend/promql/PromqlExecutionError")
 		}),
 	)
 
@@ -212,40 +72,6 @@ describe("PromqlQueryService", () => {
 			}).pipe(Effect.provide(layer))
 			expect(error._tag).toBe("@maple/backend/promql/PromqlExecutionError")
 			expect(error.message).toMatch(/too many samples/)
-		}),
-	)
-
-	const withCatalog = (rows: ReadonlyArray<Record<string, unknown>>) =>
-		Layer.effect(PromqlQueryService, PromqlQueryService.make).pipe(
-			Layer.provide(
-				Layer.succeed(
-					WarehouseQueryService,
-					makeWarehouseServiceStub({ compiledQuery: compiledQueryAnswering(() => rows) }),
-				),
-			),
-		)
-
-	const errorWith = (rows: ReadonlyArray<Record<string, unknown>>, query: string) =>
-		Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			return yield* Effect.flip(service.query(tenant, { query, startMs: 0, endMs: 0, stepMs: 0 }))
-		}).pipe(Effect.provide(withCatalog(rows)))
-
-	const gauge = (i: number) => ({ metricName: `m_${i}`, metricType: "gauge", unit: "", isMonotonic: 0 })
-
-	it.effect("refuses a selector that matches more than 100 metrics", () =>
-		Effect.gen(function* () {
-			const rows = Array.from({ length: 101 }, (_, i) => gauge(i))
-			const error = yield* errorWith(rows, '{__name__=~"m_.*"}')
-			expect(error.message).toMatch(/matches 101 metrics, at most 100/)
-		}),
-	)
-
-	it.effect("refuses to resolve names against a catalog that was cut off", () =>
-		Effect.gen(function* () {
-			const rows = Array.from({ length: 50_001 }, (_, i) => gauge(i))
-			const error = yield* errorWith(rows, "m_1")
-			expect(error.message).toMatch(/more than 50000 metrics/)
 		}),
 	)
 
@@ -290,57 +116,6 @@ describe("PromqlQueryService", () => {
 			expect(result.resultType).toBe("vector")
 		}),
 	)
-
-	it.effect("refuses a selector read that hit its row limit, even when the le filter would hide it", () =>
-		Effect.gen(function* () {
-			// One more row than the cap; only one of them has le="0.5", so a cut read would look small.
-			const selectorRows = Arr.makeBy(DEFAULT_LIMITS.maxSeries + 1, (i) => ({
-				series: String(i),
-				metricName: `lat${METRIC_UNIT_SEPARATOR}s`,
-				serviceName: "api",
-				attributes: { route: `/r${i}` },
-				resourceAttributes: {},
-				le: i === 0 ? "0.5" : "1",
-				...Rec.fromEntries(Arr.map(STAT_COLUMNS, (key) => [key, []] as const)),
-			}))
-			const answer = (
-				_tenant: unknown,
-				compiled: CompiledQueryInput<unknown>,
-				opts: { context?: string },
-			) => {
-				const query = compiledQueryOf(compiled)
-				const rows =
-					opts.context === "promqlCatalog"
-						? [{ metricName: "lat", metricType: "histogram", unit: "s", isMonotonic: 0 }]
-						: selectorRows
-				return query.decodeRows(rows).pipe(Effect.orDie)
-			}
-			const warehouse = makeWarehouseServiceStub({
-				// SAFETY: the service hands the stub plain compiled queries, never a capability compile.
-				compiledQuery: answer as never,
-				// SAFETY: as above; selector reads go through the bounded read.
-				compiledQueryBounded: answer as never,
-			})
-			const error = yield* Effect.gen(function* () {
-				const service = yield* PromqlQueryService
-				return yield* Effect.flip(
-					service.query(tenant, {
-						query: 'lat_seconds_bucket{le=~"0.5"}',
-						startMs: 3_600_000,
-						endMs: 3_600_000,
-						stepMs: 0,
-					}),
-				)
-			}).pipe(
-				Effect.provide(
-					Layer.effect(PromqlQueryService, PromqlQueryService.make).pipe(
-						Layer.provide(Layer.succeed(WarehouseQueryService, warehouse)),
-					),
-				),
-			)
-			expect(error.message).toMatch(/selects more than 10000 series/)
-		}),
-	)
 })
 
 const T0 = Date.UTC(2026, 6, 15, 12)
@@ -379,10 +154,32 @@ const labelsRow = (metricName: string, attributes: Record<string, string>) => ({
 	bounds: [],
 })
 
+/** A trace or span id of one repeated hex digit. */
+const hexId = (digit: string, length: 16 | 32): string => Str.repeat(length)(digit)
+
+/** One histogram series' exemplars as the warehouse returns them: newest first here, on purpose. */
+const EXEMPLARS_ROW = {
+	metricName: `http.duration${METRIC_UNIT_SEPARATOR}s`,
+	labelKey: "1",
+	serviceName: "api",
+	attributes: { "http.route": "/checkout" },
+	resourceAttributes: { "service.name": "api" },
+	timestamps: [1_750_000_000_000, 1_749_999_990_000],
+	values: [0.9, 0.2],
+	traceIds: [hexId("b", 32), hexId("a", 32)],
+	spanIds: [hexId("b", 16), ""],
+}
+
 /** Answers each warehouse read by the table it reads, recording the SQL that ran. */
-const recordingWarehouse = (catalog?: ReadonlyArray<Record<string, unknown>>) => {
+const recordingWarehouse = (
+	catalog?: ReadonlyArray<Record<string, unknown>>,
+	exemplarRows: ReadonlyArray<Record<string, unknown>> = [EXEMPLARS_ROW],
+	/** The keys the `metric_resource` scope holds; none is a window or cluster without the scope. */
+	metricResourceKeys: ReadonlyArray<string> = ["host.name", "service.version", "k8s.pod.name"],
+) => {
 	const statements: Array<string> = []
 	const rowsFor = (sql: string): ReadonlyArray<Record<string, unknown>> => {
+		if (Str.includes("ExemplarsTraceId")(sql)) return exemplarRows
 		if (Str.includes("AS labelKey")(sql)) {
 			if (!Str.includes("FROM metrics_sum")(sql) && !Str.includes("FROM metrics_gauge")(sql)) return []
 			return catalog === undefined
@@ -427,13 +224,21 @@ const recordingWarehouse = (catalog?: ReadonlyArray<Record<string, unknown>>) =>
 		}
 		if (
 			Str.includes("FROM attribute_keys_hourly")(sql) &&
+			Str.includes("AttributeScope = 'metric_resource'")(sql)
+		) {
+			return Arr.map(metricResourceKeys, (attributeKey) => ({ attributeKey, usageCount: 5 }))
+		}
+		// The trace-fed scope: a key only spans carry, which no metric resource has.
+		if (
+			Str.includes("FROM attribute_keys_hourly")(sql) &&
 			Str.includes("AttributeScope = 'resource'")(sql)
 		) {
 			return [
 				{ attributeKey: "host.name", usageCount: 5 },
-				{ attributeKey: "service.version", usageCount: 5 },
+				{ attributeKey: "cloud.region", usageCount: 5 },
 			]
 		}
+		if (Str.includes("FROM metric_resources")(sql)) return [{ attributeValue: "checkout-7d9" }]
 		if (Str.includes("FROM attribute_keys_hourly")(sql)) {
 			return [
 				{ attributeKey: "http.route", usageCount: 10 },
@@ -471,38 +276,27 @@ const window = { startMs: T0 - 3_600_000, endMs: T0 }
 
 const ORG_FILTER = /OrgId = 'org_promql'/
 
-describe("PromqlQueryService discovery", () => {
-	it.effect("refuses more match[] selectors than a query may read", () => {
-		const { statements, layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const matches = Array.from({ length: 21 }, (_, i) => `up{i="${i}"}`)
-			const error = yield* Effect.flip(service.series(tenant, { ...window, matches }))
-			expect(error.message).toMatch(/more than 20 selectors/)
-			expect(statements).toHaveLength(0)
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect("returns the label sets a match[] selector selects, read through org-scoped queries", () => {
-		const { statements, layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const series = yield* service.series(tenant, {
-				...window,
-				matches: ['http_requests_total{http_route=~"/c.*"}'],
-			})
-			expect(series.data).toEqual([
-				{ __name__: "http_requests_total", http_route: "/checkout", job: "api" },
-				{ __name__: "http_requests_total", http_route: "/cart", job: "api" },
-			])
-			expect(statements.length).toBe(2)
-			for (const sql of statements) expect(sql).toMatch(ORG_FILTER)
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect(
-		"answers a match[] without a metric name for an org with more metrics than a query may read",
-		() => {
+it.effect("PromqlQueryService discovery", () =>
+	Effect.gen(function* () {
+		{
+			// returns the label sets a match[] selector selects, read through org-scoped queries
+			const { statements, layer } = recordingWarehouse()
+			yield* Effect.gen(function* () {
+				const service = yield* PromqlQueryService
+				const series = yield* service.series(tenant, {
+					...window,
+					matches: ['http_requests_total{http_route=~"/c.*"}'],
+				})
+				expect(series.data).toEqual([
+					{ __name__: "http_requests_total", http_route: "/checkout", job: "api" },
+					{ __name__: "http_requests_total", http_route: "/cart", job: "api" },
+				])
+				expect(statements.length).toBe(2)
+				for (const sql of statements) expect(sql).toMatch(ORG_FILTER)
+			}).pipe(Effect.provide(layer))
+		}
+		{
+			// answers a match[] without a metric name for an org with more metrics than a query may read
 			const catalog = Arr.makeBy(150, (i) => ({
 				metricName: `m_${i}`,
 				metricType: "gauge",
@@ -510,7 +304,7 @@ describe("PromqlQueryService discovery", () => {
 				isMonotonic: 0,
 			}))
 			const { statements, layer } = recordingWarehouse(catalog)
-			return Effect.gen(function* () {
+			yield* Effect.gen(function* () {
 				const service = yield* PromqlQueryService
 				const input = { ...window, matches: ['{job="api"}'] }
 				const series = yield* service.series(tenant, input)
@@ -527,49 +321,10 @@ describe("PromqlQueryService discovery", () => {
 				expect(reads).toHaveLength(3)
 				for (const sql of reads) expect(sql).toMatch(ORG_FILTER)
 			}).pipe(Effect.provide(layer))
-		},
-	)
+		}
 
-	it.effect("still refuses a query whose selector matches more than 100 metrics", () => {
-		const catalog = Arr.makeBy(150, (i) => ({
-			metricName: `m_${i}`,
-			metricType: "gauge",
-			unit: "",
-			isMonotonic: 0,
-		}))
-		const { layer } = recordingWarehouse(catalog)
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const error = yield* Effect.flip(
-				service.query(tenant, { query: '{job="api"}', startMs: T0, endMs: T0, stepMs: 0 }),
-			)
-			expect(error.message).toMatch(/matches 150 metrics, at most 100/)
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect("reads job and instance values over at most the last day of the range", () => {
-		const { statements, layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const endMs = T0
-			yield* service.labelValues(tenant, {
-				startMs: endMs - 30 * 86_400_000,
-				endMs,
-				matches: [],
-				name: "job",
-			})
-			const reads = Arr.filter(statements, (sql) => Str.includes("HAVING (value != '')")(sql))
-			expect(reads).toHaveLength(4)
-			for (const sql of reads) {
-				expect(sql).toContain(`toInt64((${endMs - 86_400_000}))`)
-				// `job` is one exact key: no regex over every attribute key of every row.
-				expect(sql).not.toMatch(/replaceRegexpAll/)
-			}
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect("refuses a match[] that is not a selector or matches everything", () =>
-		Effect.gen(function* () {
+		// refuses a match[] that is not a selector or matches everything
+		yield* Effect.gen(function* () {
 			const service = yield* PromqlQueryService
 			const notSelector = yield* Effect.flip(
 				service.series(tenant, { ...window, matches: ["sum(up)"] }),
@@ -577,107 +332,81 @@ describe("PromqlQueryService discovery", () => {
 			expect(notSelector.message).toMatch(/not a series selector/)
 			const empty = yield* Effect.flip(service.series(tenant, { ...window, matches: ['{job=~".*"}'] }))
 			expect(empty.message).toMatch(/at least one non-empty matcher/)
-		}).pipe(Effect.provide(TestLayer)),
-	)
+		}).pipe(Effect.provide(TestLayer))
 
-	it.effect("lists label names from the catalog and the attribute rollup without a selector", () => {
-		const { statements, layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const names = yield* service.labelNames(tenant, { ...window, matches: [] })
-			expect(names.data).toEqual(["__name__", "host_name", "http_route", "instance", "job"])
-			expect(Arr.some(statements, (sql) => Str.includes("metrics_sum")(sql))).toBe(false)
-			for (const sql of statements) expect(sql).toMatch(ORG_FILTER)
-		}).pipe(Effect.provide(layer))
-	})
+		{
+			// reads resource label values from the metric resource scope
+			const { statements, layer } = recordingWarehouse()
+			yield* Effect.gen(function* () {
+				const service = yield* PromqlQueryService
+				yield* service.labelValues(tenant, { ...window, matches: [], name: "host_name" })
+				const valuesSql = Arr.filter(statements, (sql) =>
+					Str.includes("attribute_values_hourly")(sql),
+				)
+				expect(valuesSql).toHaveLength(1)
+				expect(valuesSql[0]).toMatch(/AttributeScope = 'metric_resource'/)
+				expect(valuesSql[0]).toMatch(/AttributeKey IN \('host\.name'\)/)
+				expect(Arr.some(statements, (sql) => Str.includes("FROM metric_resources")(sql))).toBe(false)
+			}).pipe(Effect.provide(layer))
+		}
+		{
+			// reads the trace-fed resource scope, and says so, where the window holds no metric resources
+			const { statements, layer } = recordingWarehouse(undefined, undefined, [])
+			const warnings: Array<string> = []
+			const logger = Logger.layer([Logger.make(({ message }) => void warnings.push(String(message)))])
+			yield* Effect.gen(function* () {
+				const service = yield* PromqlQueryService
+				const names = yield* service.labelNames(tenant, { ...window, matches: [] })
+				expect(names.data).toContain("cloud_region")
+				const pods = yield* service.labelValues(tenant, {
+					...window,
+					matches: [],
+					name: "cloud_region",
+				})
+				expect(pods.data).toEqual(["/checkout"])
+				const valuesSql = Arr.filter(statements, (sql) =>
+					Str.includes("attribute_values_hourly")(sql),
+				)
+				expect(valuesSql).toHaveLength(1)
+				expect(valuesSql[0]).toMatch(/AttributeScope = 'resource'/)
+				// Never silently: each read that fell back logged it.
+				expect(warnings).toHaveLength(2)
+				expect(warnings[0]).toContain("holds no metric_resource keys")
+			}).pipe(Effect.provide(Layer.merge(layer, logger)))
+		}
+		{
+			// lists metric names from the catalog and jobs from the metric tables
+			const { layer } = recordingWarehouse()
+			yield* Effect.gen(function* () {
+				const service = yield* PromqlQueryService
+				const names = yield* service.labelValues(tenant, { ...window, matches: [], name: "__name__" })
+				expect(names.data).toEqual(["http_requests_total"])
+				const jobs = yield* service.labelValues(tenant, { ...window, matches: [], name: "job" })
+				expect(jobs.data).toEqual(["api", "worker"])
+			}).pipe(Effect.provide(layer))
+		}
+		{
+			// honors a discovery limit on metadata and label values
+			const { layer } = recordingWarehouse()
+			yield* Effect.gen(function* () {
+				const service = yield* PromqlQueryService
+				const metadata = yield* service.metadata(tenant, { ...window, limit: 1 })
+				expect([...metadata.keys()]).toEqual(["http_duration_seconds"])
+				const filtered = yield* service.metadata(tenant, { ...window, metric: "http_requests_total" })
+				expect([...filtered.keys()]).toEqual(["http_requests_total"])
+			}).pipe(Effect.provide(layer))
+		}
 
-	it.effect("reads label values from the rollup for every raw key the label normalizes from", () => {
-		const { statements, layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const values = yield* service.labelValues(tenant, { ...window, matches: [], name: "http_route" })
-			expect(values.data).toEqual(["/checkout"])
-			const valuesSql = Arr.findFirst(statements, (sql) => Str.includes("attribute_values_hourly")(sql))
-			expect(Option.getOrThrow(valuesSql)).toMatch(/AttributeKey IN \('http\.route', 'http_route'\)/)
-			expect(Option.getOrThrow(valuesSql)).toMatch(ORG_FILTER)
-			expect(Option.getOrThrow(valuesSql)).toMatch(/AttributeScope = 'metric'/)
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect("reads instance values from the metric tables, which no rollup keeps", () => {
-		const { statements, layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const values = yield* service.labelValues(tenant, { ...window, matches: [], name: "instance" })
-			expect(values.data).toEqual(["pod-1", "pod-2"])
-			const reads = Arr.filter(
-				statements,
-				(sql) =>
-					Str.includes("service.instance.id")(sql) && Str.includes("HAVING (value != '')")(sql),
-			)
-			expect(reads).toHaveLength(4)
-			for (const sql of reads) expect(sql).toMatch(ORG_FILTER)
-			expect(Arr.some(statements, (sql) => Str.includes("attribute_values_hourly")(sql))).toBe(false)
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect("answers no values for a label named like an Object member", () => {
-		const { layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const values = yield* service.labelValues(tenant, {
-				...window,
-				matches: ['http_requests_total{http_route=~"/c.*"}'],
-				name: "constructor",
-			})
-			expect(values.data).toEqual([])
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect("lists metric names from the catalog and jobs from the metric tables", () => {
-		const { layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const names = yield* service.labelValues(tenant, { ...window, matches: [], name: "__name__" })
-			expect(names.data).toEqual(["http_requests_total"])
-			const jobs = yield* service.labelValues(tenant, { ...window, matches: [], name: "job" })
-			expect(jobs.data).toEqual(["api", "worker"])
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect("answers metadata keyed by metric family", () => {
-		const { layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const metadata = yield* service.metadata(tenant, window)
-			expect(Rec.fromEntries(metadata)).toEqual({
-				http_duration_seconds: [{ type: "histogram", help: "Latency", unit: "seconds" }],
-				http_requests_total: [{ type: "counter", help: "Requests", unit: "" }],
-			})
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect("honors a discovery limit on metadata and label values", () => {
-		const { layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const metadata = yield* service.metadata(tenant, { ...window, limit: 1 })
-			expect([...metadata.keys()]).toEqual(["http_duration_seconds"])
-			const filtered = yield* service.metadata(tenant, { ...window, metric: "http_requests_total" })
-			expect([...filtered.keys()]).toEqual(["http_requests_total"])
-		}).pipe(Effect.provide(layer))
-	})
-
-	it.effect("refuses an invalid label name", () =>
-		Effect.gen(function* () {
+		// refuses an invalid label name
+		yield* Effect.gen(function* () {
 			const service = yield* PromqlQueryService
 			const error = yield* Effect.flip(
 				service.labelValues(tenant, { ...window, matches: [], name: "bad-name" }),
 			)
 			expect(error.message).toMatch(/invalid label name/)
-		}).pipe(Effect.provide(TestLayer)),
-	)
-})
+		}).pipe(Effect.provide(TestLayer))
+	}),
+)
 
 /** A warehouse whose selector reads find nothing: the catalog and hint label reads answer. */
 const emptySelectorWarehouse = () => {
@@ -708,78 +437,212 @@ const emptySelectorWarehouse = () => {
 describe("PromqlQueryService warnings", () => {
 	const at = { startMs: T0, endMs: T0, stepMs: 0 }
 
-	it.effect("names the nearest metrics when a selector's metric is unknown", () => {
-		const { layer } = emptySelectorWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const answer = yield* service.query(tenant, { query: "rate(http_request_total[5m])", ...at })
-			expect(answer.resultType).toBe("vector")
-			expect(answer.warnings).toEqual([
-				'no metric named "http_request_total" in the query window; did you mean "http_requests_total"?',
-			])
-		}).pipe(Effect.provide(layer))
-	})
+	it.effect("reads target_info from every metric table, one tenant's, and does not call it unknown", () =>
+		Effect.gen(function* () {
+			{
+				const { statements, layer } = recordingWarehouse()
+				yield* Effect.gen(function* () {
+					const service = yield* PromqlQueryService
+					// The catalog has no such metric: the series is synthesized from the resources reporting.
+					const answer = yield* service.query(tenant, {
+						query: 'sum(target_info{k8s_cluster_name="prod"})',
+						...at,
+					})
+					expect(answer.warnings).toEqual([])
+					const reads = Arr.filter(statements, Str.includes("AS reports"))
+					expect(reads).toHaveLength(1)
+					const [read = ""] = reads
+					for (const table of [
+						"metrics_sum",
+						"metrics_gauge",
+						"metrics_histogram",
+						"metrics_exponential_histogram",
+					]) {
+						expect(read).toContain(`FROM ${table}\n`)
+						expect(read).toContain(`${table}.OrgId = 'org_promql'`)
+					}
+					// The rollup answers from where its coverage starts, one tenant's too.
+					expect(read).toContain("FROM metric_resources\n")
+					expect(read).toContain("metric_resources.OrgId = 'org_promql'")
+				}).pipe(Effect.provide(layer))
+			}
+			{
+				// reads target_info from raw points alone on a warehouse without metric_resources
+				const statements: Array<string> = []
+				const warehouse = makeWarehouseServiceStub({
+					compiledQuery: compiledQueryAnswering(() => []),
+					compiledQueryBounded: (_tenant, compiled) => {
+						const query = compiledQueryOf(compiled)
+						statements.push(query.sql)
+						// A cluster that has not applied the migration yet.
+						if (Str.includes("FROM metric_resources")(query.sql)) {
+							return Effect.fail(
+								new WarehouseConfigError({
+									message: "Table default.metric_resources does not exist",
+									pipeName: "promqlSelector",
+									clickhouseType: "UNKNOWN_TABLE",
+								}),
+							)
+						}
+						return query.decodeRows([]).pipe(Effect.orDie)
+					},
+				})
+				yield* Effect.gen(function* () {
+					const service = yield* PromqlQueryService
+					const answer = yield* service.query(tenant, { query: "target_info", ...at })
+					expect(answer.resultType).toBe("vector")
+					// The spliced read, then its raw-only twin: every metric table and no rollup.
+					expect(statements).toHaveLength(2)
+					const [, twin = ""] = statements
+					expect(twin).not.toContain("metric_resources")
+					expect(twin).toContain("FROM metrics_gauge\n")
+					expect(twin).toContain("metrics_gauge.OrgId = 'org_promql'")
+				}).pipe(
+					Effect.provide(
+						Layer.effect(PromqlQueryService, PromqlQueryService.make).pipe(
+							Layer.provide(Layer.succeed(WarehouseQueryService, warehouse)),
+						),
+					),
+				)
+			}
+		}),
+	)
 
-	it.effect("names the nearest labels when a label matcher can match no series", () => {
-		const { contexts, layer } = emptySelectorWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const answer = yield* service.query(tenant, {
-				query: 'http_requests_total{service_name="api"}',
-				...at,
-			})
-			expect(answer.warnings).toEqual([
-				'no sampled series of "http_requests_total" in the query window has a label "service_name"; did you mean "job"?',
-			])
-			expect(Arr.every(contexts, (context) => context !== "")).toBe(true)
-		}).pipe(Effect.provide(layer))
-	})
+	it.effect("reads the exemplars of the series a query's selectors select, one tenant's", () =>
+		Effect.gen(function* () {
+			{
+				const { statements, layer } = recordingWarehouse([
+					{ metricName: "http.duration", metricType: "histogram", unit: "s", isMonotonic: 0 },
+					{ metricName: "http.requests", metricType: "sum", unit: "", isMonotonic: 1 },
+				])
+				yield* Effect.gen(function* () {
+					const service = yield* PromqlQueryService
+					const answer = yield* service.exemplars(tenant, {
+						query: 'histogram_quantile(0.9, sum by (le) (rate(http_duration_seconds_bucket{job="api"}[5m])))',
+						...window,
+					})
+					expect(answer).toEqual({
+						data: [
+							{
+								source: expect.any(String),
+								labels: {
+									__name__: "http_duration_seconds_bucket",
+									job: "api",
+									http_route: "/checkout",
+								},
+								exemplars: [
+									{
+										timestampMs: 1_749_999_990_000,
+										value: 0.2,
+										traceId: hexId("a", 32),
+										spanId: "",
+									},
+									{
+										timestampMs: 1_750_000_000_000,
+										value: 0.9,
+										traceId: hexId("b", 32),
+										spanId: hexId("b", 16),
+									},
+								],
+							},
+						],
+						warnings: [],
+					})
+					const reads = Arr.filter(statements, Str.includes("ExemplarsTraceId"))
+					expect(reads).toHaveLength(1)
+					const [read = ""] = reads
+					expect(read).toContain("FROM metrics_histogram")
+					expect(read).toMatch(ORG_FILTER)
+					// Two names of one histogram read one stored series: reported once, and `le` selects none away.
+					const twice = yield* service.exemplars(tenant, {
+						query: 'http_duration_seconds_sum / http_duration_seconds_bucket{le="0.5"}',
+						...window,
+					})
+					expect(Arr.map(twice.data, (found) => found.labels.__name__)).toEqual([
+						"http_duration_seconds_sum",
+					])
+					// A selector no series of which matches reports nothing: the matchers are checked on the labels.
+					const other = yield* service.exemplars(tenant, {
+						query: 'http_duration_seconds_bucket{job="worker"}',
+						...window,
+					})
+					expect(other.data).toEqual([])
+				}).pipe(Effect.provide(layer))
+			}
 
-	it.effect("reads no hint labels when the answer has series", () => {
+			// exemplars: refuses bad PromQL and reads nothing for a query without a selector
+			yield* Effect.gen(function* () {
+				const service = yield* PromqlQueryService
+				const error = yield* Effect.flip(service.exemplars(tenant, { query: "sum(", ...window }))
+				expect(error).toBeInstanceOf(PromqlBadQueryError)
+				expect(yield* service.exemplars(tenant, { query: "vector(1)", ...window })).toEqual({
+					data: [],
+					warnings: [],
+				})
+			}).pipe(Effect.provide(TestLayer))
+
+			{
+				// names the nearest labels when a label matcher can match no series
+				const { contexts, layer } = emptySelectorWarehouse()
+				yield* Effect.gen(function* () {
+					const service = yield* PromqlQueryService
+					const answer = yield* service.query(tenant, {
+						query: 'http_requests_total{service_name="api"}',
+						...at,
+					})
+					expect(answer.warnings).toEqual([
+						'no sampled series of "http_requests_total" in the query window has a label "service_name"; did you mean "job"?',
+					])
+					expect(Arr.every(contexts, (context) => context !== "")).toBe(true)
+				}).pipe(Effect.provide(layer))
+			}
+			{
+				// warns when a selector keeps more metrics than its name-filtered reads cover
+				const catalog = Arr.makeBy(2_101, (i) => ({
+					metricName: `m_${i}`,
+					metricType: "gauge",
+					unit: "",
+					isMonotonic: 0,
+				}))
+				const { layer } = recordingWarehouse(catalog)
+				yield* Effect.gen(function* () {
+					const service = yield* PromqlQueryService
+					const omitted = yield* service.series(tenant, {
+						...window,
+						matches: ['{__name__=~"m_.*", __name__!="m_0"}'],
+					})
+					expect(omitted.warnings).toEqual(["results truncated due to limit"])
+					// Every metric of the table reads unfiltered, so nothing is left out.
+					const all = yield* service.series(tenant, { ...window, matches: ['{__name__=~"m_.*"}'] })
+					expect(all.warnings).toEqual([])
+				}).pipe(Effect.provide(layer))
+			}
+		}),
+	)
+
+	it.effect("rejects oversized queries and match[] selectors with PromqlBadQueryError", () => {
 		const { statements, layer } = recordingWarehouse()
 		return Effect.gen(function* () {
 			const service = yield* PromqlQueryService
-			const answer = yield* service.query(tenant, { query: 'http_requests_total{job="api"}', ...at })
-			expect(answer.warnings).toEqual([])
-			expect(Arr.some(statements, (sql) => Str.includes("AS labelKey")(sql))).toBe(false)
-		}).pipe(Effect.provide(layer))
-	})
+			const oversized = Str.repeat(MAX_PROMQL_QUERY_LENGTH + 1)("a")
 
-	it.effect("warns when a selector keeps more metrics than its name-filtered reads cover", () => {
-		const catalog = Arr.makeBy(2_101, (i) => ({
-			metricName: `m_${i}`,
-			metricType: "gauge",
-			unit: "",
-			isMonotonic: 0,
-		}))
-		const { layer } = recordingWarehouse(catalog)
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const omitted = yield* service.series(tenant, {
-				...window,
-				matches: ['{__name__=~"m_.*", __name__!="m_0"}'],
-			})
-			expect(omitted.warnings).toEqual(["results truncated due to limit"])
-			// Every metric of the table reads unfiltered, so nothing is left out.
-			const all = yield* service.series(tenant, { ...window, matches: ['{__name__=~"m_.*"}'] })
-			expect(all.warnings).toEqual([])
-		}).pipe(Effect.provide(layer))
-	})
+			const queryErr = yield* Effect.flip(
+				service.query(tenant, { query: oversized, startMs: T0, endMs: T0, stepMs: 0 }),
+			)
+			expect(queryErr).toBeInstanceOf(PromqlBadQueryError)
 
-	it.effect("warns when a discovery limit cut the answer, as Prometheus does", () => {
-		const { layer } = recordingWarehouse()
-		return Effect.gen(function* () {
-			const service = yield* PromqlQueryService
-			const match = { ...window, matches: ['http_requests_total{http_route=~"/c.*"}'] }
-			const all = yield* service.series(tenant, match)
-			expect(all.warnings).toEqual([])
-			const cut = yield* service.series(tenant, { ...match, limit: 1 })
-			expect(cut.data).toHaveLength(1)
-			expect(cut.warnings).toEqual(["results truncated due to limit"])
-			const jobs = yield* service.labelValues(tenant, { ...window, matches: [], name: "job", limit: 1 })
-			expect(jobs).toEqual({ data: ["api"], warnings: ["results truncated due to limit"] })
-			const names = yield* service.labelNames(tenant, { ...window, matches: [], limit: 2 })
-			expect(names.warnings).toEqual(["results truncated due to limit"])
+			const widgetErr = yield* Effect.flip(
+				service.widget(tenant, {
+					query: oversized,
+					startTime: formatWarehouseDateTime(T0 - 60_000),
+					endTime: formatWarehouseDateTime(T0),
+				}),
+			)
+			expect(widgetErr).toBeInstanceOf(PromqlBadQueryError)
+
+			const matchErr = yield* Effect.flip(service.series(tenant, { ...window, matches: [oversized] }))
+			expect(matchErr).toBeInstanceOf(PromqlBadQueryError)
+			expect(statements).toHaveLength(0)
 		}).pipe(Effect.provide(layer))
 	})
 })

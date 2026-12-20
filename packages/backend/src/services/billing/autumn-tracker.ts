@@ -12,6 +12,7 @@
  * {@link trackTokenUsage} keeps the legacy raw token counts for comparison.
  */
 import {
+	Number as Num,
 	Cause,
 	Config,
 	Duration,
@@ -147,18 +148,20 @@ const sendUsage = (
 		.pipe(
 			Effect.timeout(TRACK_TIMEOUT),
 			Effect.catchCause((cause) =>
-				Effect.logWarning("autumn track error", cause).pipe(
-					Effect.annotateLogs({ path: request.path, feature: request.label }),
-					Effect.andThen(
-						Effect.fail(
-							new AutumnTrackError({
-								message: "Autumn track call failed",
-								feature: request.label,
-								cause: Cause.squash(cause),
-							}),
+				Cause.hasInterruptsOnly(cause)
+					? Effect.interrupt
+					: Effect.logWarning("autumn track error", cause).pipe(
+							Effect.annotateLogs({ path: request.path, feature: request.label }),
+							Effect.andThen(
+								Effect.fail(
+									new AutumnTrackError({
+										message: "Autumn track call failed",
+										feature: request.label,
+										cause: Cause.squash(cause),
+									}),
+								),
+							),
 						),
-					),
-				),
 			),
 			Effect.flatMap((response) =>
 				// 409 is Autumn refusing a key it already counted: the retry this key exists for.
@@ -249,12 +252,13 @@ export const trackTokenUsage = Effect.fn("AutumnTracker.trackTokenUsage")(functi
 })
 
 const spendsAnything = (spend: AiModelSpend) =>
-	spend.inputTokens +
-		spend.outputTokens +
-		spend.cacheReadTokens +
-		spend.cacheWriteTokens +
-		spend.reasoningTokens >
-	0
+	Num.sum(
+		Num.sum(
+			Num.sum(Num.sum(spend.inputTokens, spend.outputTokens), spend.cacheReadTokens),
+			spend.cacheWriteTokens,
+		),
+		spend.reasoningTokens,
+	) > 0
 
 /** One charge as the request that bills it: the provider's cost when known, else its tokens. */
 const creditRequest = (
@@ -264,7 +268,7 @@ const creditRequest = (
 	key: string,
 ): ReadonlyArray<UsageRequest> => {
 	if (spend.providerCostMicrousd !== undefined) {
-		const providerUsd = spend.providerCostMicrousd / 1_000_000
+		const providerUsd = Num.divideUnsafe(spend.providerCostMicrousd, 1_000_000)
 		if (!(providerUsd > 0)) return []
 		return [
 			{

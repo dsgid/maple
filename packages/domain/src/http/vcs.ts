@@ -513,6 +513,8 @@ export const SyncBranchesJob = Schema.Struct({
 	externalRepoId: Schema.String,
 	owner: Schema.String,
 	name: Schema.String,
+	/** Set by the scheduled sync: enqueue the dependency scan after the listing, with the head it found. */
+	scanDependencies: Schema.optionalKey(Schema.Boolean),
 })
 export type SyncBranchesJob = typeof SyncBranchesJob.Type
 
@@ -767,6 +769,9 @@ export const DependencyScanJob = Schema.Struct({
 	externalRepoId: Schema.String,
 	trigger: DependencyScanTrigger,
 	commitSha: Schema.optionalKey(GitCommitSha),
+	// The tracked branch head a branch sync just listed. A scheduled scan of that branch uses it
+	// instead of asking the provider; unlike `commitSha` it keeps the scheduled precheck.
+	knownHead: Schema.optionalKey(Schema.Struct({ ref: Schema.String, sha: GitCommitSha })),
 })
 export type DependencyScanJob = typeof DependencyScanJob.Type
 
@@ -803,6 +808,8 @@ export const AuditEventJob = Schema.Struct({
 	/** How many times the job waited for its installation to be stored (a connect still finishing). */
 	installationWaits: Schema.optionalKey(Schema.Number),
 	deliveryId: Schema.optionalKey(Schema.String),
+	/** The webhook's replay-guard keys, released if the job exhausts so a redelivery is accepted. */
+	replayKeys: Schema.optionalKey(Schema.Array(Schema.String)),
 })
 export type AuditEventJob = typeof AuditEventJob.Type
 

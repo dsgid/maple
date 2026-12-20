@@ -1,6 +1,4 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import { Array as Arr, Option } from "effect"
 import { Message } from "../../charts/chart"
@@ -46,7 +44,7 @@ const LegendItem = <M>(
 			"aria-pressed": isHighlighted ? "true" : "false",
 			class: cn(
 				// Labels sit one step under the card title; the focused series reads full strength.
-				"flex items-center gap-1.5 rounded-sm px-1 py-0.5 text-muted-foreground hover:bg-surface-sunken active:bg-surface-sunken hover:text-foreground active:text-foreground",
+				"flex cursor-pointer items-center gap-1.5 rounded-sm px-1 py-0.5 text-muted-foreground transition-opacity duration-150 hover:bg-surface-sunken active:bg-surface-sunken hover:text-foreground active:text-foreground",
 				isMuted && "opacity-40",
 				(isActive || (!hovering && isHighlighted)) && "bg-surface-sunken text-foreground",
 			),
@@ -55,7 +53,7 @@ const LegendItem = <M>(
 		.on("pointerenter", onMessage(Message.EnteredLegendItem({ key: entry.key })))
 		.on("focus", onMessage(Message.EnteredLegendItem({ key: entry.key })))
 		.children(
-			Swatch(h, { color: entry.color, dashed: entry.dashed }),
+			Swatch(h, { color: entry.color, dashed: entry.dashed, round: true, className: "size-1.5" }),
 			Typography(h, { truncate: true }).children(entry.label),
 			entry.value !== undefined && LegendValue(h, entry.value, entry.secondary),
 		)
@@ -77,14 +75,14 @@ export const LegendRow = <M>(
 	state: PlotLegendState,
 	onMessage: (message: Message) => M,
 	className?: string,
-) => Legend(h, state, onMessage, cn("flex flex-wrap gap-x-3 gap-y-0.5 pt-2 text-xs select-none", className))
+) => Legend(h, state, onMessage, cn("flex flex-wrap gap-x-4 gap-y-1 pt-2.5 text-2xs select-none", className))
 
 export const LegendColumn = <M>(
 	h: Html.H<M>,
 	state: PlotLegendState,
 	onMessage: (message: Message) => M,
 	className?: string,
-) => Legend(h, state, onMessage, cn("flex flex-col gap-0.5 pl-3 text-xs select-none", className))
+) => Legend(h, state, onMessage, cn("flex flex-col gap-0.5 pl-3 text-2xs select-none", className))
 
 /** The column with value and share figures, or nothing for no series. */
 export const StatsLegend = <M>(h: Html.H<M>, state: PlotLegendState, onMessage: (message: Message) => M) =>

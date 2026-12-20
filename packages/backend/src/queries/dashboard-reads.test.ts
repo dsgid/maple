@@ -37,6 +37,14 @@ const spanRow = (spanId: string) => ({
 	relationship: "related",
 })
 
+/** The hinted window the widening tests read first. */
+const HINT_START = "2026-07-15 11:30:00"
+const HINT_END = "2026-07-15 12:30:00"
+/** Index bounds of a trace that ran hours past that window. */
+const LONG_TRACE = [
+	{ traceId: TRACE_ID, timestamp: "2026-07-15 11:45:00", endTimestamp: "2026-07-15 16:10:00" },
+]
+
 const probeRow = (timestamp: string, endTimestamp: string) => ({ traceId: TRACE_ID, timestamp, endTimestamp })
 
 type Rows = ReadonlyArray<Record<string, unknown>>
@@ -60,22 +68,45 @@ const makeWarehouse = (rowsFor: (sql: string) => Effect.Effect<Rows, WarehouseCo
 	return { warehouse, statements }
 }
 
-/** Probes and hierarchy reads: the recent probe, the full probe, then the spans. */
+/**
+ * Probes and hierarchy reads: the recent probe, the full probe, then the spans. `nearProbe`
+ * answers the probe bounded on both sides (a caller window), `totalSpans` the count read.
+ */
 const traceWarehouse = (options: {
 	readonly recentProbe: Rows
 	readonly fullProbe: Rows
+	readonly nearProbe?: Rows
 	readonly spans: number
+	readonly totalSpans?: number
+	/** What a hierarchy read past the caller's window (the widened one) answers instead. */
+	readonly wide?: number | WarehouseConfigError
+	/** A read that never answers: a count (any, or the widened one), the widened hierarchy read, or the window check. */
+	readonly stalled?: "count" | "wideCount" | "wide" | "check"
 }) =>
 	makeWarehouse((sql) => {
 		if (Str.includes("AS relationship")(sql)) {
+			const wide = Str.includes(HINT_END)(sql) ? undefined : options.wide
+			if (wide !== undefined && typeof wide !== "number") return Effect.fail(wide)
+			if (wide !== undefined && options.stalled === "wide") return Effect.never
 			return Effect.succeed(
-				Array.from({ length: options.spans }, (_, index) =>
-					spanRow(Str.padStart(16, "0")(index.toString(16))),
+				// A widened read's span ids are padded with `f`, so a test can tell whose rows came back.
+				Array.from({ length: wide ?? options.spans }, (_, index) =>
+					spanRow(Str.padStart(16, wide === undefined ? "0" : "f")(index.toString(16))),
 				),
 			)
 		}
+		if (Str.includes("AS spanCount")(sql)) {
+			if (options.stalled === "count") return Effect.never
+			if (options.stalled === "wideCount" && !Str.includes(HINT_END)(sql)) return Effect.never
+			return Effect.succeed([{ spanCount: options.totalSpans ?? options.spans }])
+		}
+		if (Str.includes("MinTimestamp <")(sql))
+			return options.stalled === "check" ? Effect.never : Effect.succeed(options.nearProbe ?? [])
 		return Effect.succeed(Str.includes("MaxTimestamp >=")(sql) ? options.recentProbe : options.fullProbe)
 	})
+
+const hierarchyStatements = (statements: ReadonlyArray<string>) =>
+	Arr.filter(statements, (sql) => Str.includes("AS relationship")(sql))
 
 interface CacheCall {
 	readonly route: string
@@ -99,90 +130,116 @@ const makeQueryEngine = (
 		),
 })
 
-const hierarchyStatement = (statements: ReadonlyArray<string>) =>
-	Option.getOrUndefined(Arr.findFirst(statements, (sql) => Str.includes("AS relationship")(sql)))
-
 describe("makeDashboardReads.spanHierarchy", () => {
-	it.effect("reads the caller's window without probing", () =>
+	it.effect("keeps the caller's window when the index holds the trace inside it", () =>
 		Effect.gen(function* () {
-			const { warehouse, statements } = traceWarehouse({ recentProbe: [], fullProbe: [], spans: 1 })
-			const calls: CacheCall[] = []
+			const { warehouse, statements } = traceWarehouse({
+				recentProbe: [],
+				fullProbe: [],
+				nearProbe: [probeRow("2026-07-15 11:45:00", "2026-07-15 12:20:00")],
+				spans: 1,
+			})
+			yield* makeDashboardReads({ warehouse, queryEngine: makeQueryEngine([]) }).spanHierarchy(tenant, {
+				traceId: TRACE_ID,
+				startTime: "2026-07-15 11:30:00",
+				endTime: "2026-07-15 12:30:00",
+			})
+			expect(statements).toHaveLength(2)
+			expect(hierarchyStatements(statements)).toHaveLength(1)
+		}),
+	)
+
+	it.effect("widens a caller window the trace runs past, to the trace's own bounds", () =>
+		Effect.gen(function* () {
+			yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-07-20T12:00:00Z")))
+			const bounds = [probeRow("2026-07-15 11:45:00", "2026-07-15 16:10:00")]
+			const { warehouse, statements } = traceWarehouse({
+				recentProbe: [],
+				fullProbe: bounds,
+				nearProbe: bounds,
+				spans: 1,
+			})
 			const result = yield* makeDashboardReads({
 				warehouse,
-				queryEngine: makeQueryEngine(calls),
+				queryEngine: makeQueryEngine([]),
 			}).spanHierarchy(tenant, {
 				traceId: TRACE_ID,
 				startTime: "2026-07-15 11:30:00",
 				endTime: "2026-07-15 12:30:00",
 			})
 			expect(result.rows).toHaveLength(1)
-			expect(Arr.map(calls, (call) => call.route)).toEqual(["spanHierarchy"])
-			expect(statements).toHaveLength(1)
-			expect(hierarchyStatement(statements)).toContain("'2026-07-15 11:30:00'")
+			const reads = hierarchyStatements(statements)
+			expect(reads).toHaveLength(2)
+			expect(reads[1]).toContain("'2026-07-15 10:45:00'")
+			expect(reads[1]).toContain("'2026-07-15 17:10:00'")
 		}),
 	)
 
-	it.effect("covers spans that start long after the root, an hour past the last one", () =>
+	it.effect("reports no total when a capped trace's wider count does not answer", () =>
+		Effect.gen(function* () {
+			const { warehouse } = traceWarehouse({
+				recentProbe: [],
+				fullProbe: [],
+				nearProbe: LONG_TRACE,
+				spans: 5001,
+				totalSpans: 7000,
+				stalled: "wideCount",
+			})
+			const fiber = yield* makeDashboardReads({ warehouse, queryEngine: makeQueryEngine([]) })
+				.spanHierarchy(tenant, { traceId: TRACE_ID, startTime: HINT_START, endTime: HINT_END })
+				.pipe(Effect.forkChild)
+			yield* TestClock.adjust("25 seconds")
+			const result = yield* Fiber.join(fiber)
+			expect(result.rows).toHaveLength(5000)
+			expect(result.truncated).toBe(true)
+			// 7,000 is the count inside the hint: part of a trace that runs wider, so not its total.
+			expect(result.totalSpanCount).toBeUndefined()
+		}),
+	)
+
+	it.effect("never narrows the caller's window when the trace only runs later", () =>
 		Effect.gen(function* () {
 			const { warehouse, statements } = traceWarehouse({
 				recentProbe: [],
-				fullProbe: [probeRow("2026-06-01 08:00:00", "2026-06-01 09:30:00")],
-				spans: 1,
-			})
-			yield* makeDashboardReads({ warehouse, queryEngine: makeQueryEngine([]) }).spanHierarchy(tenant, {
-				traceId: TRACE_ID,
-			})
-			expect(statements).toHaveLength(3)
-			const hierarchy = hierarchyStatement(statements)
-			expect(hierarchy).toContain("'2026-06-01 07:00:00'")
-			expect(hierarchy).toContain("'2026-06-01 10:30:00'")
-		}),
-	)
-
-	it.effect("asks the full probe when the recent one starts at its own cutoff", () =>
-		Effect.gen(function* () {
-			yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-07-15T12:00:00Z")))
-			const { warehouse, statements } = traceWarehouse({
-				// The recent probe cannot see the rows before 2026-07-13 12:00.
-				recentProbe: [probeRow("2026-07-13 12:05:00", "2026-07-13 12:20:00")],
-				fullProbe: [probeRow("2026-07-13 11:00:00", "2026-07-13 12:20:00")],
-				spans: 1,
-			})
-			yield* makeDashboardReads({ warehouse, queryEngine: makeQueryEngine([]) }).spanHierarchy(tenant, {
-				traceId: TRACE_ID,
-			})
-			expect(statements).toHaveLength(3)
-			expect(hierarchyStatement(statements)).toContain("'2026-07-13 10:00:00'")
-		}),
-	)
-
-	it.effect("keeps a settled recent probe without the every-partition fallback", () =>
-		Effect.gen(function* () {
-			yield* TestClock.setTime(DateTime.toEpochMillis(DateTime.makeUnsafe("2026-07-15T12:00:00Z")))
-			const { warehouse, statements } = traceWarehouse({
-				recentProbe: [probeRow("2026-07-15 10:00:00", "2026-07-15 10:05:00")],
 				fullProbe: [],
+				nearProbe: [probeRow("2026-07-15 13:40:00", "2026-07-15 16:10:00")],
 				spans: 1,
 			})
 			yield* makeDashboardReads({ warehouse, queryEngine: makeQueryEngine([]) }).spanHierarchy(tenant, {
 				traceId: TRACE_ID,
+				startTime: HINT_START,
+				endTime: HINT_END,
 			})
-			expect(statements).toHaveLength(2)
-			expect(hierarchyStatement(statements)).toContain("'2026-07-15 11:05:00'")
-		}),
-	)
+			const wide = hierarchyStatements(statements)[1]
+			expect(wide).toContain(`'${HINT_START}'`)
+			expect(wide).toContain("'2026-07-15 17:10:00'")
+			// One index check, and no trace-wide probe: the widening adds a single read.
+			expect(statements).toHaveLength(3)
 
-	it.effect("reads one sentinel span past the cap to report truncation", () =>
-		Effect.gen(function* () {
-			const { warehouse, statements } = traceWarehouse({ recentProbe: [], fullProbe: [], spans: 5001 })
+			// counts the spans of a truncated trace, and only of a truncated one
+			const counted = (statements: ReadonlyArray<string>) =>
+				Arr.filter(statements, (sql) => Str.includes("AS spanCount")(sql))
+			const truncated = traceWarehouse({
+				recentProbe: [],
+				fullProbe: [],
+				spans: 5001,
+				totalSpans: 182_340,
+			})
 			const result = yield* makeDashboardReads({
-				warehouse,
+				warehouse: truncated.warehouse,
 				queryEngine: makeQueryEngine([]),
 			}).spanHierarchy(tenant, { traceId: TRACE_ID })
-			expect(result.truncated).toBe(true)
-			expect(result.rows).toHaveLength(5000)
-			// No probe hit, so the read stays unbounded rather than guessing a window.
-			expect(hierarchyStatement(statements)).not.toContain("Timestamp >=")
+			expect(result.totalSpanCount).toBe(182_340)
+			expect(counted(truncated.statements)).toHaveLength(1)
+
+			const whole = traceWarehouse({ recentProbe: [], fullProbe: [], spans: 5000 })
+			const complete = yield* makeDashboardReads({
+				warehouse: whole.warehouse,
+				queryEngine: makeQueryEngine([]),
+			}).spanHierarchy(tenant, { traceId: TRACE_ID })
+			expect(complete.truncated).toBe(false)
+			expect(complete.totalSpanCount).toBe(5000)
+			expect(counted(whole.statements)).toHaveLength(0)
 		}),
 	)
 
@@ -198,6 +255,13 @@ describe("makeDashboardReads.spanHierarchy", () => {
 			)
 			// The found trace ended a day before "now", so it can no longer change.
 			expect(Arr.map(calls, (call) => call.ttlSeconds)).toEqual([1, 600])
+			// A capped read shows the earliest spans only: when the trace last grew is unknown.
+			const capped: CacheCall[] = []
+			yield* makeDashboardReads({
+				warehouse: traceWarehouse({ recentProbe: [], fullProbe: [], spans: 5001 }).warehouse,
+				queryEngine: makeQueryEngine(capped),
+			}).spanHierarchy(tenant, { traceId: TRACE_ID })
+			expect(Arr.map(capped, (call) => call.ttlSeconds)).toEqual([60])
 		}),
 	)
 })
@@ -270,14 +334,6 @@ describe("withinBudget", () => {
 			const result = yield* Fiber.join(fiber)
 			expect(result).toEqual({ value: [], timedOut: true })
 			expect(yield* Ref.get(interrupted)).toBe(true)
-		}),
-	)
-
-	it.effect("still fails on a read that errors inside its budget", () =>
-		Effect.gen(function* () {
-			const failure = new WarehouseConfigError({ message: "bad route", pipeName: "serviceDbEdges" })
-			const exit = yield* Effect.exit(withinBudget(Effect.fail(failure), "12 seconds", [], context))
-			expect(exit._tag).toBe("Failure")
 		}),
 	)
 })

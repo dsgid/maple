@@ -13,16 +13,18 @@
  *
  * Tinybird deletes don't cascade to materialized views, so every trace-derived
  * datasource is deleted on its own. The list is checked against the MV lineage at
- * startup: a new MV fed by `traces` fails the run until it is added below.
+ * startup: a new MV fed by `traces` fails the run until it is added below. Every
+ * listed datasource must be live in the workspace: one whose deploy is not promoted
+ * yet fails the dry run count, naming it, and nothing is deleted.
  *
  * Rollup tables can't be split below their bucket, so their range widens to whole
  * minutes/hours: other spans in the edge buckets lose their aggregates too.
  */
 import { setTimeout as sleep } from "node:timers/promises"
-import { Option, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+import { Number as Num, DateTime, Option, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
 import * as Materializations from "../packages/domain/src/tinybird/materializations"
 
-type Grain = "raw" | "minute" | "hour" | "day"
+type Grain = "raw" | "minute" | "hour" | "day" | "month"
 
 interface Target {
 	readonly name: string
@@ -46,6 +48,7 @@ const hour = (name: string, extra?: string): Target => ({
 	...(extra !== undefined && { extra }),
 })
 const day = (name: string): Target => ({ name, timeColumn: "Day", grain: "day" })
+const month = (name: string, extra: string): Target => ({ name, timeColumn: "Month", grain: "month", extra })
 
 const TRACE_SCOPES = "AttributeScope IN ('span', 'resource')"
 
@@ -70,6 +73,8 @@ const TARGETS: ReadonlyArray<Target> = [
 	// Shared with logs: the purged hours lose their log counts too.
 	hour("user_activity_hourly"),
 	day("user_activity_daily"),
+	// A user's days are one bitmask per month: the purged months lose every span and log day.
+	month("user_active_days", "Origin = 'telemetry'"),
 	hour("attribute_keys_hourly", TRACE_SCOPES),
 	hour("attribute_values_hourly", TRACE_SCOPES),
 	raw("product_events", "Source = 'trace'"),
@@ -81,6 +86,7 @@ const TARGETS: ReadonlyArray<Target> = [
 	raw("scanner_requests"),
 	raw("ci_runs"),
 	raw("ci_jobs"),
+	raw("span_links"),
 	raw("service_map_spans"),
 	raw("service_map_children"),
 	raw("service_overview_spans"),
@@ -97,7 +103,7 @@ const KEPT = new Set(["service_usage", "source_usage_hourly"])
 const JOB_FED = new Set(["service_map_edges_hourly", "service_address_resolutions_hourly"])
 
 const POLL_MS = 5_000
-const JOB_TIMEOUT_MS = 2 * 60 * 60 * 1_000
+const JOB_TIMEOUT_MS = Num.multiply(Num.multiply(Num.multiply(2, 60), 60), 1_000)
 
 const fail = (message: string): never => {
 	console.error(`✗ ${message}`)
@@ -106,7 +112,7 @@ const fail = (message: string): never => {
 
 const arg = (flag: string): string | undefined => {
 	const i = process.argv.indexOf(flag)
-	return i === -1 ? undefined : process.argv[i + 1]
+	return i === -1 ? undefined : process.argv[Num.increment(i)]
 }
 
 const parseInstant = (flag: string): Date => {
@@ -114,9 +120,9 @@ const parseInstant = (flag: string): Date => {
 	// Require an explicit zone: a bare local time would silently shift the range.
 	if (!/(Z|[+-]\d{2}:\d{2})$/.test(value))
 		fail(`${flag} needs an explicit timezone (Z or ±hh:mm): ${value}`)
-	const date = new Date(value)
-	if (Number.isNaN(date.getTime())) fail(`${flag} is not a valid timestamp: ${value}`)
-	return date
+	const date = DateTime.make(value)
+	if (Option.isNone(date)) return fail(`${flag} is not a valid timestamp: ${value}`)
+	return DateTime.toDateUtc(date.value)
 }
 
 const decodeMvLineage = Schema.decodeUnknownOption(
@@ -154,21 +160,44 @@ const checkCoverage = () => {
 	}
 }
 
-const floorTo = (date: Date, ms: number) => new Date(Math.floor(date.getTime() / ms) * ms)
-const ceilTo = (date: Date, ms: number) => new Date(Math.ceil(date.getTime() / ms) * ms)
+const GRAIN_MS = { raw: 1, minute: 60_000, hour: 3_600_000, day: 86_400_000 } satisfies Record<
+	Exclude<Grain, "month">,
+	number
+>
 
-const GRAIN_MS = { raw: 1, minute: 60_000, hour: 3_600_000, day: 86_400_000 } satisfies Record<Grain, number>
+const monthStart = (date: Date, months: number) =>
+	DateTime.toDateUtc(
+		DateTime.makeUnsafe(Date.UTC(date.getUTCFullYear(), Num.sum(date.getUTCMonth(), months), 1)),
+	)
+
+const floorTo = (date: Date, grain: Grain) =>
+	grain === "month"
+		? monthStart(date, 0)
+		: DateTime.toDateUtc(
+				DateTime.makeUnsafe(
+					Num.multiply(
+						Math.floor(Num.divideUnsafe(date.getTime(), GRAIN_MS[grain])),
+						GRAIN_MS[grain],
+					),
+				),
+			)
+const ceilTo = (date: Date, grain: Grain) => {
+	const floor = floorTo(date, grain)
+	if (floor.getTime() === date.getTime()) return date
+	return grain === "month"
+		? monthStart(date, 1)
+		: DateTime.toDateUtc(DateTime.makeUnsafe(Num.sum(floor.getTime(), GRAIN_MS[grain])))
+}
 
 const chTime = (date: Date) =>
 	`toDateTime64('${Str.replace("Z", "")(Str.replace("T", " ")(date.toISOString()))}', 3, 'UTC')`
 
 const conditionFor = (target: Target, orgId: string, from: Date, to: Date) => {
-	const grain = GRAIN_MS[target.grain]
 	return Arr.join(
 		[
 			`OrgId = '${orgId}'`,
-			`${target.timeColumn} >= ${chTime(floorTo(from, grain))}`,
-			`${target.timeColumn} < ${chTime(ceilTo(to, grain))}`,
+			`${target.timeColumn} >= ${chTime(floorTo(from, target.grain))}`,
+			`${target.timeColumn} < ${chTime(ceilTo(to, target.grain))}`,
 			...(target.extra === undefined ? [] : [target.extra]),
 		],
 		" AND ",
@@ -188,6 +217,8 @@ const tinybird = async <S extends Schema.Decoder<unknown>>(
 	schema: S,
 	path: string,
 	init?: Omit<RequestInit, "headers">,
+	// What the request is about, for the failure: a POST's statement is in its body, not its path.
+	subject?: string,
 ): Promise<S["Type"]> => {
 	const response = await fetch(Str.startsWith("http")(path) ? path : `${host}${path}`, {
 		...init,
@@ -195,16 +226,20 @@ const tinybird = async <S extends Schema.Decoder<unknown>>(
 	})
 	const body = await response.text()
 	if (!response.ok)
-		fail(`${init?.method ?? "GET"} ${path} → ${response.status}: ${Str.slice(0, 500)(body)}`)
+		fail(
+			`${subject === undefined ? "" : `${subject}: `}${init?.method ?? "GET"} ${path} → ${response.status}: ${Str.slice(0, 500)(body)}`,
+		)
 	return Schema.decodeSync(Schema.fromJsonString(schema))(body)
 }
 
 const countRows = async (target: Target, condition: string): Promise<number> => {
 	const sql = `SELECT count() AS n FROM ${target.name} WHERE ${condition} FORMAT JSON`
-	const result = await tinybird(SqlCount, "/v0/sql", {
-		method: "POST",
-		body: new URLSearchParams({ q: sql }),
-	})
+	const result = await tinybird(
+		SqlCount,
+		"/v0/sql",
+		{ method: "POST", body: new URLSearchParams({ q: sql }) },
+		`count ${target.name}`,
+	)
 	return Number(result.data[0]?.n ?? 0)
 }
 
@@ -213,8 +248,8 @@ const deleteRows = async (target: Target, condition: string) => {
 		method: "POST",
 		body: new URLSearchParams({ delete_condition: condition }),
 	})
-	const deadline = Date.now() + JOB_TIMEOUT_MS
-	while (Date.now() < deadline) {
+	const deadline = Num.sum(DateTime.nowUnsafe().epochMilliseconds, JOB_TIMEOUT_MS)
+	while (DateTime.nowUnsafe().epochMilliseconds < deadline) {
 		await sleep(POLL_MS)
 		const { status, error } = await tinybird(JobStatus, job.job_url)
 		if (status === "done") return
@@ -222,7 +257,9 @@ const deleteRows = async (target: Target, condition: string) => {
 			fail(`Delete job ${job.job_id} on ${target.name} ended "${status}"${error ? `: ${error}` : ""}`)
 		}
 	}
-	fail(`Delete job ${job.job_id} on ${target.name} still running after ${JOB_TIMEOUT_MS / 60_000} min`)
+	fail(
+		`Delete job ${job.job_id} on ${target.name} still running after ${Num.divideUnsafe(JOB_TIMEOUT_MS, 60_000)} min`,
+	)
 }
 
 const orgId = arg("--org") ?? fail("Missing --org <orgId>")
@@ -245,7 +282,7 @@ const plan: Array<{ target: Target; condition: string; rows: number }> = []
 for (const target of TARGETS) {
 	const condition = conditionFor(target, orgId, from, to)
 	const rows = await countRows(target, condition)
-	total += rows
+	total = Num.sum(total, rows)
 	plan.push({ target, condition, rows })
 	console.log(
 		`${Str.padEnd(36)(target.name)} ${Str.padStart(12)(String(rows))}  ${target.grain === "raw" ? "" : `(whole ${target.grain}s)`}`,
@@ -267,6 +304,6 @@ for (const { target, condition, rows } of plan) {
 }
 console.log("\nVerifying…")
 let remaining = 0
-for (const { target, condition } of plan) remaining += await countRows(target, condition)
+for (const { target, condition } of plan) remaining = Num.sum(remaining, await countRows(target, condition))
 if (remaining > 0) fail(`${remaining} matching rows remain (ingest may have written into the range); re-run.`)
 console.log(`✓ Purged ${total} rows for ${orgId} on ${host}`)

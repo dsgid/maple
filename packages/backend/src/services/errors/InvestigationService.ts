@@ -2,6 +2,7 @@ import type { Permission } from "@maple/domain/policy"
 // BOUNDARY: This module intentionally carries opaque values; callers decode them before domain use.
 import { randomUUID } from "node:crypto"
 import {
+	type AlertFlowRunId,
 	type AiTriageIncidentKind,
 	AiTriageResult,
 	InvestigationCreateRequest,
@@ -28,8 +29,13 @@ import { decideManualStatusChange, INVESTIGATION_TRANSITIONS } from "@maple/doma
 import { productEventSpanAttributes } from "@maple/domain/tinybird/product-event-attributes"
 
 import * as PG from "@maple-dev/effect-orm/postgres"
-import { AnomalyIncidents, Investigations, type InvestigationRow } from "@maple/db/tables"
+import { Investigations, type InvestigationRow } from "@maple/db/tables"
 import { DateTime, Array as Arr, Clock, Context, Effect, Layer, Option, Schema, String as Str } from "effect"
+import { setAnomalyTriageStatus } from "@maple/backend/services/alerts/anomaly/triage-status"
+import {
+	recordDiagnosisReady,
+	wakeFlowRunsAfterCommit,
+} from "@maple/backend/services/alerts/alert-flow-routing"
 import {
 	applyDiagnosisWrites,
 	applyInconclusiveWrites,
@@ -196,7 +202,7 @@ export class InvestigationService extends Context.Service<InvestigationService, 
 
 			const dbExecute = makeDbExecute(database, "InvestigationService", makePersistenceError)
 
-			const iso = (ms: number) => decodeIsoSync(new Date(ms).toISOString())
+			const iso = (ms: number) => decodeIsoSync(DateTime.formatIso(DateTime.makeUnsafe(ms)))
 
 			const fallbackSnapshot = (subject: InvestigationSubject) =>
 				new InvestigationSubjectSnapshot({
@@ -387,20 +393,8 @@ export class InvestigationService extends Context.Service<InvestigationService, 
 					),
 				)
 				if (first === undefined) return Effect.void
-				// Settling only moves a triage not yet settled (a diagnosis can beat the detector's
-				// `pending`), so a late or manual change cannot overwrite one. A restart re-arms it.
 				return dbExecute((db) =>
-					db.run(
-						PG.update(AnomalyIncidents)
-							.set({ triageStatus, updatedAt: nowMs })
-							.where(($) => [
-								$.orgId.eq(orgId),
-								$.id.in_(first, ...rest),
-								triageStatus === "pending"
-									? undefined
-									: $.triageStatus.in_("none", "pending"),
-							]),
-					),
+					setAnomalyTriageStatus(db, orgId, [first, ...rest], triageStatus, nowMs),
 				).pipe(Effect.ignore({ log: "Warn", message: "Failed to settle anomaly triage status" }))
 			}
 
@@ -832,6 +826,19 @@ export class InvestigationService extends Context.Service<InvestigationService, 
 						request.partial === true ? "inconclusive" : "diagnosed",
 						nowMs,
 					)
+					const wokenRunIds = yield* dbExecute((db) =>
+						recordDiagnosisReady(db, orgId, id, nowMs),
+					).pipe(
+						Effect.tap((runIds) =>
+							Effect.annotateCurrentSpan({ "maple.alert_flow.woken_runs": runIds.length }),
+						),
+						Effect.catchCause((cause) =>
+							Effect.logWarning("Failed to wake alert flow runs for diagnosis", cause).pipe(
+								Effect.as<ReadonlyArray<AlertFlowRunId>>([]),
+							),
+						),
+					)
+					yield* wakeFlowRunsAfterCommit(orgId, wokenRunIds)
 				}
 
 				// Deliberately does NOT meter. `request.inputTokens`/`outputTokens` are persisted onto

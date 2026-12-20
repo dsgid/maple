@@ -1,23 +1,23 @@
 import { InfraPresenceRequest, type InfraSurfaceLiteral } from "@maple/domain/http"
-import { formatWarehouseDateTime } from "@maple/query-engine"
-import { Array as Arr, Effect, Option, Record } from "effect"
+import { formatWarehouseDateTime } from "@maple/query-client"
+import { Number as Num, Array as Arr, Effect, Option, Record } from "effect"
 import * as AsyncData from "@maple/views/data/async-data"
 import { MapleInternalApiClient } from "../platform/api-clients"
-import type { NavSurface } from "../native/root/shell/nav"
+import type { NavSurface } from "../root/shell/nav"
 import type { TimeWindow } from "./time-range"
 
 // The infra surfaces: the presence probe plus the four
 // integration statuses. The shell and the pages read the probe through one cache entry per window.
 
 /** The last hour, snapped to five minutes so the key holds still. */
-const PRESENCE_WINDOW_MS = 60 * 60 * 1000
-const PRESENCE_BUCKET_MS = 5 * 60 * 1000
+const PRESENCE_WINDOW_MS = Num.multiply(Num.multiply(60, 60), 1000)
+const PRESENCE_BUCKET_MS = Num.multiply(Num.multiply(5, 60), 1000)
 
 /** The window the infra surfaces probe when given none. */
 export const lastHourWindow = (nowMs: number): TimeWindow => {
-	const end = Math.floor(nowMs / PRESENCE_BUCKET_MS) * PRESENCE_BUCKET_MS
+	const end = Num.multiply(Math.floor(Num.divideUnsafe(nowMs, PRESENCE_BUCKET_MS)), PRESENCE_BUCKET_MS)
 	return {
-		startTime: formatWarehouseDateTime(end - PRESENCE_WINDOW_MS),
+		startTime: formatWarehouseDateTime(Num.subtract(end, PRESENCE_WINDOW_MS)),
 		endTime: formatWarehouseDateTime(end),
 	}
 }

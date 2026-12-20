@@ -1,4 +1,6 @@
 import {
+	Number as Num,
+	DateTime,
 	Array as Arr,
 	Clock,
 	Context,
@@ -33,6 +35,7 @@ import { ProductEventsIngestKey } from "@maple/infra/secrets"
  * Wire contract (mirrors `/v1/sessionEvents` sanitising): `name` ≤ 128 chars,
  * not `$`-prefixed; ≤ 32 attributes, key ≤ 64, value ≤ 1024. Excess is trimmed
  * here so a malformed emit degrades to a shorter row rather than a 400.
+ * `group_set_once` properties are held to the same caps.
  */
 
 export class ProductEventsError extends Schema.TaggedError<ProductEventsError>()(
@@ -61,12 +64,17 @@ export interface ProductEventInput {
 	readonly userId?: string | undefined
 	readonly groupId?: string | undefined
 	readonly attributes?: Readonly<Record<string, string>> | undefined
+	/**
+	 * Account properties written on `groupId` only where they have no value yet (the events
+	 * API's `group_set_once`), so every event of that org can be broken down by them.
+	 */
+	readonly groupSetOnce?: Readonly<Record<string, string>> | undefined
 	/** Epoch ms; defaults to now. Webhooks pass the provider's own timestamp. */
 	readonly timestamp?: number | undefined
 }
 
 /** The Worker that emitted the event. */
-export type ProductEventServiceName = "maple-api" | "maple-ai" | "maple-alerting"
+export type ProductEventServiceName = "maple-api" | "maple-ai" | "maple-alerting" | "maple-pollers"
 
 /** One NDJSON line as the ingest gateway expects it. Exported for tests. */
 export interface ProductEventLine {
@@ -77,6 +85,7 @@ export interface ProductEventLine {
 	readonly user_id?: string
 	readonly group_id?: string
 	readonly attributes?: Record<string, string>
+	readonly group_set_once?: Record<string, string>
 }
 
 export interface ProductEventsApi {
@@ -109,7 +118,7 @@ const sanitizeAttributes = (
 		if (key.length === 0 || key.length > MAX_ATTRIBUTE_KEY) continue
 		if (typeof value !== "string" || value.length === 0) continue
 		out[key] = value.length > MAX_ATTRIBUTE_VALUE ? Str.slice(0, MAX_ATTRIBUTE_VALUE)(value) : value
-		count += 1
+		count = Num.increment(count)
 	}
 	return count === 0 ? undefined : out
 }
@@ -121,16 +130,18 @@ export const toProductEventLine = (
 	serviceName: ProductEventServiceName = "maple-api",
 ): ProductEventLine => {
 	const attributes = sanitizeAttributes(event.attributes)
+	const hasGroup = event.groupId !== undefined && event.groupId.length > 0
+	// The gateway ignores an account property without an account; it is left off the line instead.
+	const groupSetOnce = hasGroup ? sanitizeAttributes(event.groupSetOnce) : undefined
 	return {
 		name: Str.slice(0, MAX_NAME_LENGTH)(event.name),
-		timestamp: new Date(event.timestamp ?? nowMs).toISOString(),
+		timestamp: DateTime.formatIso(DateTime.makeUnsafe(event.timestamp ?? nowMs)),
 		source: "server",
 		service_name: serviceName,
 		...(event.userId !== undefined && event.userId.length > 0 ? { user_id: event.userId } : undefined),
-		...(event.groupId !== undefined && event.groupId.length > 0
-			? { group_id: event.groupId }
-			: undefined),
+		...(hasGroup ? { group_id: event.groupId } : undefined),
 		...(attributes !== undefined ? { attributes } : undefined),
+		...(groupSetOnce !== undefined ? { group_set_once: groupSetOnce } : undefined),
 	}
 }
 

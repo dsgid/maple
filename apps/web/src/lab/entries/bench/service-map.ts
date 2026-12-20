@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Command, Component, Mount, Subscription, UiSchema } from "@effect/ui"
-import { BrowserHost, Html } from "@effect/ui/html"
+import { Command, Component, Mount, Subscription, UiSchema } from "effect/ui"
+import { BrowserHost, Html } from "effect/ui/html"
 import {
 	BENCH_CLOUDFLARE_SERVICES,
 	type BenchParams as LegacyBenchParams,
@@ -180,10 +178,10 @@ const ServiceMapBench = Html.component({
 		),
 	],
 	view: (h, model) =>
-		h.div.class("relative h-screen w-screen").children(
+		h.div.class("relative h-dvh w-screen").children(
 			GroupSwitch(h, model.params.groups),
 			h.div
-				.attrs({ class: "h-screen w-screen bg-background", "data-testid": "service-map-bench" })
+				.attrs({ class: "h-dvh w-screen bg-background", "data-testid": "service-map-bench" })
 				.onMount(
 					AttachBenchHarness().pipe(
 						Mount.map((message) => BenchMessage.RequestedHarnessCamera({ message })),

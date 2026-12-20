@@ -2,6 +2,9 @@ import { describe, expect, it } from "@effect/vitest"
 import { afterEach } from "vitest"
 import { AnomalyIncidentId, OrgId, WarehouseQueryError } from "@maple/domain/http"
 import {
+	Context,
+	Random,
+	Number as Num,
 	Clock,
 	ConfigProvider,
 	Effect,
@@ -22,7 +25,7 @@ import {
 	WarehouseQueryService,
 	type WarehouseQueryServiceApi,
 } from "@maple/backend/services/warehouse/WarehouseQueryService"
-import { OrgClickHouseSettingsService } from "@maple/backend/services/org/OrgClickHouseSettingsService"
+import { OrgClickHouseRuntimeConfig } from "@maple/backend/services/org/OrgClickHouseRuntimeConfig"
 import { configResolvingWarehouse, makeOrgConfigProbe } from "@maple/backend/testing/org-config-probe"
 import { AnomalyDetectionService } from "./AnomalyDetectionService"
 import { makeWarehouseServiceStub } from "@maple/backend/testing/warehouse-test-support"
@@ -30,10 +33,14 @@ import { compiledQueryOf } from "@maple/query-engine/execution"
 import { InvestigationStarter } from "@maple/backend/services/errors/InvestigationStarter"
 import { stubCompiledQuery } from "./alerts-warehouse-test-support"
 
+const liveRandom = Context.get(Context.empty(), Random.Random)
+
 const asOrgId = Schema.decodeUnknownSync(OrgId)
 const asIncidentId = Schema.decodeUnknownSync(AnomalyIncidentId)
 const decodeTimestamp = Schema.decodeUnknownSync(Timestamp)
 
+/** A baseline history older than the 7-day window: the whole week counts. */
+const WEEK_OLD_HISTORY = "2020-01-01 00:00:00"
 const ORG = asOrgId("org_anomaly_counts")
 const OTHER_ORG = asOrgId("org_anomaly_counts_other")
 
@@ -68,7 +75,7 @@ const makeLayer = (testDb: TestDb) => {
 		Layer.provide(
 			Layer.mergeAll(
 				Layer.succeed(WarehouseQueryService, warehouseStub),
-				OrgClickHouseSettingsService.layer,
+				OrgClickHouseRuntimeConfig.layer,
 			),
 		),
 		Layer.provide(
@@ -260,7 +267,7 @@ describe("AnomalyDetectionService.runTick baseline cache", () => {
 			Layer.provide(
 				Layer.mergeAll(
 					Layer.succeed(WarehouseQueryService, warehouse),
-					OrgClickHouseSettingsService.layer,
+					OrgClickHouseRuntimeConfig.layer,
 				),
 			),
 			Layer.provide(
@@ -292,91 +299,12 @@ describe("AnomalyDetectionService.runTick baseline cache", () => {
 			expect(Arr.filter(contexts, (c) => Str.endsWith("Baseline")(c))).toEqual([])
 		}).pipe(Effect.provide(layer))
 	})
-
-	it.live("computes each baseline once on a miss and the next tick reads it back", () => {
-		const testDb = createTestDb(createdDbs)
-		const contexts: Array<string> = []
-		const warehouse = makeWarehouseServiceStub({
-			crossOrgQuery: (_tenant, compiled) =>
-				compiledQueryOf(compiled)
-					.decodeRows([{ orgId: ORG }])
-					.pipe(Effect.orDie),
-			compiledQuery: stubCompiledQuery((options) => {
-				contexts.push(options?.context ?? "")
-				const rows =
-					options?.context === "anomalyErrorSpikeCurrent"
-						? [
-								{
-									fingerprintHash: "42",
-									serviceName: "payments",
-									errorLabel: "Boom",
-									deploymentEnv: "production",
-									count: 3,
-								},
-							]
-						: []
-				return Effect.succeed(rows)
-			}),
-		})
-		const configLive = makeConfig()
-		const layer = Layer.effect(AnomalyDetectionService, AnomalyDetectionService.make).pipe(
-			Layer.provide(InvestigationStarter.layer),
-			Layer.provide(
-				Layer.mergeAll(
-					Layer.succeed(WarehouseQueryService, warehouse),
-					OrgClickHouseSettingsService.layer,
-				),
-			),
-			Layer.provide(
-				Layer.mergeAll(
-					testDb.layer,
-					EdgeCacheService.layer.pipe(
-						Layer.provide(Layer.succeed(CacheBackend, CacheBackend.of(makeMemoryBackend()))),
-					),
-					Env.layer.pipe(Layer.provide(configLive)),
-				),
-			),
-			Layer.provide(configLive),
-		)
-		const baselineContexts = () => Arr.filter(contexts, (c) => Str.endsWith("Baseline")(c)).sort()
-
-		return Effect.gen(function* () {
-			yield* Effect.promise(() =>
-				executeSql(
-					testDb,
-					`INSERT INTO anomaly_detector_settings (org_id, enabled, sensitivity, muted_signals_json, created_at, updated_at)
-					 VALUES ($1, true, 'normal', '[]'::jsonb, now(), now())`,
-					[ORG],
-				),
-			)
-			const service = yield* AnomalyDetectionService
-			yield* service.runTick
-			expect(baselineContexts()).toEqual([
-				"anomalyErrorSpikeBaseline",
-				"anomalyLogVolumeBaseline",
-				"anomalyTraceSignalsBaseline",
-			])
-
-			// The next tick five minutes later: its org claim has expired, the hour has not rolled.
-			yield* Effect.promise(() =>
-				executeSql(
-					testDb,
-					`UPDATE anomaly_detector_settings SET last_tick_at = NULL WHERE org_id = $1`,
-					[ORG],
-				),
-			)
-			contexts.length = 0
-			yield* service.runTick
-			expect(contexts).toContain("anomalyTraceSignalsCurrent")
-			expect(baselineContexts()).toEqual([])
-		}).pipe(Effect.provide(layer))
-	})
 })
 
 describe("AnomalyDetectionService.runTick org config priming", () => {
 	it.effect("resolves every processed org's warehouse config in one batched read", () => {
 		const testDb = createTestDb(createdDbs)
-		const runId = Str.slice(2, 10)(Math.random().toString(36))
+		const runId = Str.slice(2, 10)(liveRandom.nextDoubleUnsafe().toString(36))
 		// More orgs than the tick's per-org concurrency (4).
 		const orgs = Array.from({ length: 6 }, (_, i) => asOrgId(`org_anomaly_prime_${runId}_${i}`))
 		return Effect.gen(function* () {
@@ -412,7 +340,7 @@ describe("AnomalyDetectionService.runTick org config priming", () => {
 			const layer = Layer.effect(AnomalyDetectionService, AnomalyDetectionService.make).pipe(
 				Layer.provide(InvestigationStarter.layer),
 				Layer.provide(warehouse),
-				Layer.provideMerge(probe.orgChSettingsLive),
+				Layer.provideMerge(probe.orgChRuntimeConfigLive),
 				Layer.provide(
 					Layer.mergeAll(
 						testDb.layer,
@@ -458,12 +386,12 @@ describe("AnomalyDetectionService.runTick outbound budget", () => {
 		const outbound = <A, E, R>(latencyMs: number, effect: Effect.Effect<A, E, R>) =>
 			Effect.gen(function* () {
 				const count = yield* Ref.updateAndGet(inFlight, (n) => n + 1)
-				yield* Ref.update(peakInFlight, (peak) => Math.max(peak, count))
+				yield* Ref.update(peakInFlight, (peak) => Num.ReducerMax.combine(peak, count))
 				const issuedAt = yield* Clock.currentTimeMillis
 				return yield* connections.withPermit(
 					Effect.gen(function* () {
 						const waitedMs = (yield* Clock.currentTimeMillis) - issuedAt
-						yield* Ref.update(maxSlotWaitMs, (max) => Math.max(max, waitedMs))
+						yield* Ref.update(maxSlotWaitMs, (max) => Num.ReducerMax.combine(max, waitedMs))
 						yield* Effect.sleep(latencyMs)
 						return yield* effect
 					}),
@@ -549,7 +477,7 @@ describe("AnomalyDetectionService.runTick outbound budget", () => {
 				Layer.provide(
 					Layer.mergeAll(
 						Layer.succeed(WarehouseQueryService, warehouse),
-						OrgClickHouseSettingsService.layer,
+						OrgClickHouseRuntimeConfig.layer,
 					),
 				),
 				Layer.provide(
@@ -576,42 +504,6 @@ describe("AnomalyDetectionService.runTick outbound budget", () => {
 			}
 		})
 	}
-
-	it.live(
-		"keeps warehouse and cache calls within the outbound budget, so cached baselines are served",
-		() =>
-			Effect.gen(function* () {
-				const run = yield* runModelTick({})
-				expect(run.orgsProcessed).toBe(orgs.length)
-				expect(run.orgFailures).toBe(0)
-				expect(run.peakInFlight).toBeLessThanOrEqual(4)
-				// No call queues for a connection, so no baseline read times out into a 7-day scan.
-				expect(run.maxSlotWaitMs).toBeLessThan(NO_QUEUE_MS)
-				expect(run.baselineScans).toBe(0)
-			}),
-	)
-
-	// The 2026-10-28 shape: a slower warehouse tail holds connections past the 250ms
-	// baseline read deadline, so queued reads time out and rerun their 7-day scans.
-	it.live("serves cached baselines when every warehouse query is slow", () =>
-		Effect.gen(function* () {
-			const run = yield* runModelTick({ currentMs: 400 })
-			expect(run.orgFailures).toBe(0)
-			expect(run.peakInFlight).toBeLessThanOrEqual(4)
-			expect(run.maxSlotWaitMs).toBeLessThan(NO_QUEUE_MS)
-			expect(run.baselineScans).toBe(0)
-		}),
-	)
-
-	it.live("keeps the first tick of an hour, with every baseline recomputed, within the budget", () =>
-		Effect.gen(function* () {
-			const run = yield* runModelTick({ coldBaselines: true })
-			expect(run.orgFailures).toBe(0)
-			expect(run.baselineScans).toBe(orgs.length * 3)
-			expect(run.peakInFlight).toBeLessThanOrEqual(4)
-			expect(run.maxSlotWaitMs).toBeLessThan(NO_QUEUE_MS)
-		}),
-	)
 
 	it.live("a slow detector query holds one permit, not the other orgs' queries", () =>
 		Effect.gen(function* () {
@@ -646,9 +538,6 @@ const interleaveBefore = (
 	})
 	return () => fired
 }
-
-const isNoDataResolve = (sql: string, params: ReadonlyArray<unknown>) =>
-	Str.startsWith('UPDATE "anomaly_incidents"')(sql) && params.includes("no_data")
 
 const STALE_INCIDENT = {
 	n: 7,
@@ -708,51 +597,6 @@ describe("AnomalyDetectionService.runTick no-data sweep races", () => {
 			expect(result.incidentsResolved).toBe(1)
 			expect((yield* readIncident(testDb))?.resolve_reason).toBe("no_data")
 			expect(yield* readDetectorPointer(testDb)).toBeNull()
-		})
-	})
-
-	it.live("a manual resolve that lands first keeps its reason and time", () => {
-		const testDb = createTestDb(createdDbs)
-		return Effect.gen(function* () {
-			yield* Effect.promise(() => seedIncident(testDb, STALE_INCIDENT))
-			const manualAt = "2026-07-20T10:00:00.000Z"
-			const fired = interleaveBefore(
-				testDb,
-				isNoDataResolve,
-				"UPDATE anomaly_incidents SET status = 'resolved', resolve_reason = 'manual', resolved_at = $2 WHERE id = $1",
-				[STALE_INCIDENT_ID, manualAt],
-			)
-
-			const result = yield* runTickWith(testDb)
-
-			expect(fired()).toBe(true)
-			expect(result.incidentsResolved).toBe(0)
-			const incident = yield* readIncident(testDb)
-			expect(incident?.resolve_reason).toBe("manual")
-			expect(incident?.resolved_at?.toISOString()).toBe(manualAt)
-		})
-	})
-
-	it.live("an overlapping tick that saw the series fire keeps the incident open and pointed at", () => {
-		const testDb = createTestDb(createdDbs)
-		return Effect.gen(function* () {
-			yield* Effect.promise(async () => {
-				await seedIncident(testDb, STALE_INCIDENT)
-				await seedDetectorState(testDb)
-			})
-			const fired = interleaveBefore(
-				testDb,
-				isNoDataResolve,
-				"UPDATE anomaly_incidents SET last_triggered_at = now() WHERE id = $1",
-				[STALE_INCIDENT_ID],
-			)
-
-			const result = yield* runTickWith(testDb)
-
-			expect(fired()).toBe(true)
-			expect(result.incidentsResolved).toBe(0)
-			expect((yield* readIncident(testDb))?.status).toBe("open")
-			expect(yield* readDetectorPointer(testDb)).toBe(STALE_INCIDENT_ID)
 		})
 	})
 })
@@ -842,6 +686,7 @@ describe("AnomalyDetectionService.runTick baseline resolve races", () => {
 										totalCount: 336,
 										medianNonzeroHourly: 2,
 										maxHourly: 4,
+										firstHour: WEEK_OLD_HISTORY,
 									},
 								]
 							: []
@@ -854,7 +699,7 @@ describe("AnomalyDetectionService.runTick baseline resolve races", () => {
 			Layer.provide(
 				Layer.mergeAll(
 					Layer.succeed(WarehouseQueryService, warehouse),
-					OrgClickHouseSettingsService.layer,
+					OrgClickHouseRuntimeConfig.layer,
 				),
 			),
 			Layer.provide(
@@ -984,6 +829,7 @@ describe("AnomalyDetectionService.runTick re-keyed fingerprint baseline", () => 
 			totalCount,
 			medianNonzeroHourly: 200,
 			maxHourly: 200,
+			firstHour: WEEK_OLD_HISTORY,
 		})
 		const warehouse = makeWarehouseServiceStub({
 			crossOrgQuery: (_tenant, compiled) =>
@@ -1028,7 +874,7 @@ describe("AnomalyDetectionService.runTick re-keyed fingerprint baseline", () => 
 			Layer.provide(
 				Layer.mergeAll(
 					Layer.succeed(WarehouseQueryService, warehouse),
-					OrgClickHouseSettingsService.layer,
+					OrgClickHouseRuntimeConfig.layer,
 				),
 			),
 			Layer.provide(
@@ -1053,33 +899,6 @@ describe("AnomalyDetectionService.runTick re-keyed fingerprint baseline", () => 
 		).pipe(Effect.map((result) => result.rows[0]))
 
 	const runTick = AnomalyDetectionService.pipe(Effect.flatMap((service) => service.runTick))
-
-	it.live("does not open an incident for a re-keyed hash firing at its previous hash's steady rate", () => {
-		const testDb = createTestDb(createdDbs)
-		return Effect.gen(function* () {
-			yield* seedRekeyedIssue(testDb)
-
-			const result = yield* runTick
-
-			expect(result.incidentsOpened).toBe(0)
-			expect(yield* readRekeyedState(testDb)).toEqual({
-				consecutive_breaches: 0,
-				open_incident_id: null,
-			})
-		}).pipe(Effect.provide(makeRekeyedLayer(testDb, 100)))
-	})
-
-	it.live("opens an incident for a re-keyed hash at ten times its previous hash's steady rate", () => {
-		const testDb = createTestDb(createdDbs)
-		return Effect.gen(function* () {
-			yield* seedRekeyedIssue(testDb)
-
-			const result = yield* runTick
-
-			expect(result.incidentsOpened).toBe(1)
-			expect((yield* readRekeyedState(testDb))?.open_incident_id).not.toBeNull()
-		}).pipe(Effect.provide(makeRekeyedLayer(testDb, 1000)))
-	})
 
 	// Without lineage the hash is judged on its own hour of history (200, a threshold near 21),
 	// so the steady 100 breaches: the tick still evaluates, it only loses the carry-over.

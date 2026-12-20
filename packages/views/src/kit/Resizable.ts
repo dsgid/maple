@@ -1,10 +1,8 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import { Mount } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import { Mount } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr } from "effect"
+import { Number as Num, Array as Arr } from "effect"
 import {
 	HANDLE_KEYS,
 	handleId,
@@ -13,20 +11,20 @@ import {
 	Orientation,
 	panelId,
 	resizeDrags,
-} from "../ui/resizable.helpers"
+} from "./resizable.helpers"
 import {
 	resizableHandleGripStyles,
 	resizableHandleStyles,
 	resizablePanelGroupStyles,
 	resizablePanelStyles,
-} from "../ui/resizable.styles"
+} from "./resizable.styles"
 import { styleText } from "./style-text"
 
 // `Resizable` (Effect UI): panels split by drag handles, sizes in percent of the group, as
 // `../ui/resizable` draws them. The owner keeps the group's `Model` (`init`) and folds each
 // `Message` with `update`: a drag moves the boundary by the dragged percent, arrows by 5.
 
-export { init, Message, Model, panelId, resize, update } from "../ui/resizable.helpers"
+export { init, Message, Model, panelId, resize, update } from "./resizable.helpers"
 
 /** Pointer drags on the group's own handles, reported as `StartedDrag`, `Dragged` and `EndedDrag`. */
 export const TrackResizeDrag = Mount.makeStream(
@@ -95,7 +93,7 @@ export const Resizable = <M, R = never>(
 				"aria-orientation": isHorizontal ? "vertical" : "horizontal",
 				"aria-valuemax": "100",
 				"aria-valuemin": "0",
-				"aria-valuenow": String(Math.round(model.layout[index] ?? 0)),
+				"aria-valuenow": String(Num.round(model.layout[index] ?? 0, 0)),
 				class: cn(resizableHandleStyles),
 				"data-separator":
 					model.drag?.handleIndex === index
@@ -140,7 +138,7 @@ export const Resizable = <M, R = never>(
 		.onMount(TrackResizeDrag({ orientation: model.orientation }).pipe(Mount.map(config.onMessage)))
 		.children(
 			Arr.flatMap(panels, (content, index) =>
-				index === panels.length - 1
+				index === Num.decrement(panels.length)
 					? [panel(content, index)]
 					: [panel(content, index), handle(index)],
 			),

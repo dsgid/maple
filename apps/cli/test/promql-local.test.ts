@@ -5,7 +5,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Array as Arr, Effect, Exit, Option, Schema, String as Str } from "effect"
+import { DateTime, Array as Arr, Effect, Exit, Option, Schema, String as Str } from "effect"
 import schemaSql from "@maple/local-server/schema/local-schema.sql" with { type: "text" }
 import { Chdb } from "@maple/local-server/chdb"
 import { decodeJsonEachRow } from "@maple/local-server/chdb-rows"
@@ -19,7 +19,7 @@ import { describeWithChdb } from "./libchdb-test-support"
 
 const MINUTE_MS = 60_000
 /** On the minute, an hour ago, inside every table's TTL. */
-const BASE_MS = Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS - 60 * MINUTE_MS
+const BASE_MS = Math.floor(DateTime.nowUnsafe().epochMilliseconds / MINUTE_MS) * MINUTE_MS - 60 * MINUTE_MS
 const RANGE = { startTime: formatEpochMsUTC(BASE_MS), endTime: formatEpochMsUTC(BASE_MS + 10 * MINUTE_MS) }
 
 const chTime = (ms: number): string => `'${formatEpochMsUTC(ms)}'`
@@ -57,7 +57,7 @@ const chdbExecutor = () =>
 const runLocal = async (query: string, instant = false) => {
 	const effect = Effect.gen(function* () {
 		const expr = yield* parseQuery(query, instant)
-		const window = yield* evaluationWindow({ range: RANGE, instant, step: "1m" })
+		const window = yield* evaluationWindow({ range: RANGE, instant, step: Option.some("1m") })
 		return toPromqlOutput(query, window, yield* runLocalPromql(expr, window))
 	})
 	return Effect.runPromiseExit(Effect.provideService(effect, WarehouseExecutor, chdbExecutor()))
@@ -91,44 +91,46 @@ describeWithChdb("maple promql, local mode", () => {
 	})
 
 	test("evaluates over the local store's series, scoped to the local tenant", async () => {
-		sqls.length = 0
-		const exit = await runLocal("sum by (job) (queue_depth)")
-		expect(Exit.isSuccess(exit)).toBe(true)
-		const output = Exit.isSuccess(exit) ? exit.value : undefined
-		expect(output?.resultType).toBe("matrix")
-		const series = output?.series ?? []
-		expect(Arr.map(series, (s) => [s.labels.job, s.points[s.points.length - 1]?.v])).toEqual([
-			["api", 11],
-			["worker", 10],
-		])
-		expect(series[0]?.stats).toEqual({ min: 1, avg: 6, max: 11 })
-		expect(sqls.length).toBeGreaterThan(1)
-		expect(Arr.every(sqls, (sql) => Str.includes("'local'")(sql))).toBe(true)
-	})
-
-	test("an instant query reads one value per series", async () => {
-		const exit = await runLocal("queue_depth", true)
-		const output = Exit.isSuccess(exit) ? exit.value : undefined
-		expect(output?.resultType).toBe("vector")
-		expect(output?.totalSeries).toBe(2)
-	})
-
-	test("refuses a selector that matches more than 100 metrics", async () => {
-		const exit = await runLocal('{__name__=~"many_.+"}')
-		const error = Exit.isFailure(exit) ? Option.getOrUndefined(Exit.findErrorOption(exit)) : undefined
-		expect(error?.message).toBe("a selector matches 101 metrics, at most 100")
-	})
-
-	test("lists the local tenant's Prometheus names only", async () => {
-		const names = await Effect.runPromise(
-			Effect.provideService(
-				localPromqlMetricNames({ startMs: BASE_MS, endMs: BASE_MS + 10 * MINUTE_MS }),
-				WarehouseExecutor,
-				chdbExecutor(),
-			),
-		)
-		expect(names).toContain("queue_depth")
-		expect(names).toContain("many_100")
-		expect(names).not.toContain("secret_gauge")
+		{
+			sqls.length = 0
+			const exit = await runLocal("sum by (job) (queue_depth)")
+			expect(Exit.isSuccess(exit)).toBe(true)
+			const output = Exit.isSuccess(exit) ? exit.value : undefined
+			expect(output?.resultType).toBe("matrix")
+			const series = output?.series ?? []
+			expect(Arr.map(series, (s) => [s.labels.job, s.points[s.points.length - 1]?.v])).toEqual([
+				["api", 11],
+				["worker", 10],
+			])
+			expect(series[0]?.stats).toEqual({ min: 1, avg: 6, max: 11 })
+			expect(sqls.length).toBeGreaterThan(1)
+			expect(Arr.every(sqls, (sql) => Str.includes("'local'")(sql))).toBe(true)
+		}
+		{
+			// an instant query reads one value per series
+			const exit = await runLocal("queue_depth", true)
+			const output = Exit.isSuccess(exit) ? exit.value : undefined
+			expect(output?.resultType).toBe("vector")
+			expect(output?.totalSeries).toBe(2)
+		}
+		{
+			// refuses a selector that matches more than 100 metrics
+			const exit = await runLocal('{__name__=~"many_.+"}')
+			const error = Exit.isFailure(exit) ? Option.getOrUndefined(Exit.findErrorOption(exit)) : undefined
+			expect(error?.message).toBe("a selector matches 101 metrics, at most 100")
+		}
+		{
+			// lists the local tenant's Prometheus names only
+			const names = await Effect.runPromise(
+				Effect.provideService(
+					localPromqlMetricNames({ startMs: BASE_MS, endMs: BASE_MS + 10 * MINUTE_MS }),
+					WarehouseExecutor,
+					chdbExecutor(),
+				),
+			)
+			expect(names).toContain("queue_depth")
+			expect(names).toContain("many_100")
+			expect(names).not.toContain("secret_gauge")
+		}
 	})
 })

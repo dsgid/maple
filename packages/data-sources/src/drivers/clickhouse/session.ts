@@ -1,4 +1,13 @@
-import { Array as Arr, Duration, Effect, Option, Record as Rec, Redacted, Stream } from "effect"
+import {
+	Number as Num,
+	Array as Arr,
+	Duration,
+	Effect,
+	Option,
+	Record as Rec,
+	Redacted,
+	Stream,
+} from "effect"
 import type { HttpClient } from "effect/http"
 import { type ClickHouseError, type Row, make } from "@maple-dev/effect-clickhouse-http"
 import {
@@ -25,8 +34,8 @@ export const MAX_MEMORY_BYTES = 2_000_000_000
  */
 export const readOnlySettings = (limits: QueryLimits): Readonly<Record<string, string | number>> => ({
 	readonly: 1,
-	max_execution_time: Math.max(1, Math.ceil(limits.timeoutMs / 1000)),
-	max_result_rows: limits.maxRows + 1,
+	max_execution_time: Num.ReducerMax.combine(1, Math.ceil(Num.divideUnsafe(limits.timeoutMs, 1000))),
+	max_result_rows: Num.increment(limits.maxRows),
 	max_result_bytes: limits.maxBytes,
 	result_overflow_mode: "break",
 	max_memory_usage: MAX_MEMORY_BYTES,
@@ -70,6 +79,13 @@ export const openSession = (
 	Effect.gen(function* () {
 		// Checked again on every use: the stored URL may predate a tightened rule.
 		const url = yield* Effect.fromResult(parseClickHouseUrl(connection.config.url))
+		const password = connection.secret ? Redacted.value(connection.secret) : ""
+		if (url.protocol === "http:" && password.length > 0) {
+			return yield* new DataSourceValidationError({
+				field: "url",
+				message: "ClickHouse URLs must use HTTPS when a password is configured.",
+			})
+		}
 		const client = yield* make({
 			url: url.toString(),
 			database: connection.config.database,
@@ -133,11 +149,11 @@ export const openSession = (
 							),
 					),
 					Effect.timeoutOrElse({
-						duration: Duration.millis(timeoutMs + DEADLINE_GRACE_MS),
+						duration: Duration.millis(Num.sum(timeoutMs, DEADLINE_GRACE_MS)),
 						orElse: () =>
 							Effect.fail(
 								new DataSourceTimeoutError({
-									message: `ClickHouse did not answer within ${Math.round(timeoutMs / 1000)}s`,
+									message: `ClickHouse did not answer within ${Num.round(Num.divideUnsafe(timeoutMs, 1000), 0)}s`,
 									timeoutMs,
 								}),
 							),

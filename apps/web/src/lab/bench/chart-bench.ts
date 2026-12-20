@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Command, Mount, UiSchema, type View } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Command, Mount, UiSchema, type View } from "effect/ui"
+import { Html } from "effect/ui/html"
 import * as Chart from "@maple/views/kit/charts/Chart"
 import {
 	ChartRuntime,
@@ -101,7 +99,7 @@ export const defineChartBench = (
 				.attrs({
 					...options.attributes,
 					"data-testid": options.testId,
-					class: "min-h-screen bg-background p-6 text-foreground",
+					class: "min-h-dvh bg-background p-6 text-foreground",
 				})
 				.onMount(
 					ResolveThemeColors({ tokens: [...options.tokens] }).pipe(

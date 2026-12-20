@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import {
 	pageDescriptionStyles,
@@ -11,7 +9,7 @@ import {
 	pageLayoutStyles,
 	pageTitleStyles,
 	pageTitleWrapStyles,
-} from "../ui/page-layout.styles"
+} from "./page-layout.styles"
 
 // A page's header (Effect UI): title, description and header actions, as `../ui/page-layout`.
 

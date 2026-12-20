@@ -1,12 +1,10 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * Maple Local's root: the hash route, the frame around the open page, the server probe and the
  * shared signal presence. Pages ask for navigation and the rest through `native/requests`.
  */
-import { Subscription } from "@effect/ui"
-import { Html, HtmlSubscription } from "@effect/ui/html"
-import { Effect, Option, Queue, Stream, String as Str } from "effect"
+import { Subscription } from "effect/ui"
+import { Html, HtmlSubscription } from "effect/ui/html"
+import { Number as Num, Effect, Option, Queue, Stream, String as Str } from "effect"
 import { MOBILE_QUERY } from "../env"
 import { parseLocation, parseRoute } from "../route"
 import { nextProbeDelayMs, nextServerState } from "../server/derive"
@@ -74,7 +72,7 @@ export const LocalRootNoDeps = RootDef.make({
 		const probe = (next: RootModel) =>
 			next.isProbing
 				? $.set(next)
-				: $.set({ ...next, isProbing: true, probeVersion: next.probeVersion + 1 }).run(
+				: $.set({ ...next, isProbing: true, probeVersion: Num.increment(next.probeVersion) }).run(
 						ProbeServer.make({ apiBase: $.props.env.apiBase }),
 					)
 		const toggleSidebar = () => {
@@ -108,7 +106,7 @@ export const LocalRootNoDeps = RootDef.make({
 					case "RequestedSignalPresence":
 						return model.isPresenceWanted ? model : { ...model, isPresenceWanted: true }
 					case "RefetchedInPlace":
-						return probe({ ...model, presenceVersion: model.presenceVersion + 1 })
+						return probe({ ...model, presenceVersion: Num.increment(model.presenceVersion) })
 				}
 			},
 			CompletedProbe: ({ outcome, checkedAtMs }) => {
@@ -116,7 +114,7 @@ export const LocalRootNoDeps = RootDef.make({
 				if (outcome._tag === "Rejected" && outcome.status === 401 && !$.props.env.isHosted)
 					return $.run(LoadExternal.make({ href: LOGIN_PATH }))
 				const server = nextServerState(model.server, outcome, checkedAtMs)
-				const version = model.probeVersion + 1
+				const version = Num.increment(model.probeVersion)
 				return $.set({
 					...model,
 					server: Option.some(server),

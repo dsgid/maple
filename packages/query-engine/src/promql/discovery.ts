@@ -4,21 +4,18 @@
 import { Array as Arr, Order, String as Str } from "effect"
 import type { PromqlMetadataRow } from "../ch/queries/promql"
 import { isExcludedResourceKey, normalizeLabelName } from "./labels"
-import { type CatalogMetric, type OtelMetricType, promNamesOf, unitSuffix } from "./names"
+import {
+	canonicalNamesOf,
+	canonicalPromNames,
+	type CatalogMetric,
+	type OtelMetricType,
+	unitSuffix,
+} from "@maple/query-client/promql"
+
+export { canonicalPromNames }
 
 const sortedUnique = (values: ReadonlyArray<string>): ReadonlyArray<string> =>
 	Arr.sort(Arr.dedupe(values), Order.String)
-
-/** The first name of each component of a stored metric: the one a bare selector reads it by. */
-const canonicalNamesOf = (metric: CatalogMetric): ReadonlyArray<string> =>
-	Arr.map(
-		Arr.dedupeWith(promNamesOf(metric), (a, b) => a.component === b.component),
-		(name) => name.promName,
-	)
-
-/** Every metric name the catalog answers to by default, sorted. */
-export const canonicalPromNames = (catalog: ReadonlyArray<CatalogMetric>): ReadonlyArray<string> =>
-	sortedUnique(Arr.flatMap(catalog, canonicalNamesOf))
 
 /** The raw attribute keys whose Prometheus label name is `name`. */
 export const keysForLabel = (keys: ReadonlyArray<string>, name: string): ReadonlyArray<string> =>
@@ -33,7 +30,8 @@ export const resourceKeysForLabel = (keys: ReadonlyArray<string>, name: string):
 
 /**
  * Label names when no series selector narrows them: identity labels plus datapoint and resource
- * keys. The resource rollup is fed by spans, so it can name a label no metric carries, never hide one.
+ * keys. The resource keys are those of metrics; a window that holds none lists span resources
+ * instead, which can name a label no metric carries.
  */
 export const labelNamesFrom = (
 	catalog: ReadonlyArray<CatalogMetric>,

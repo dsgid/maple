@@ -10,8 +10,6 @@ import {
 	ScrapeTargets,
 	SupabaseConnections,
 	SupabaseProjects,
-	VercelConnections,
-	VercelProjects,
 } from "@maple/db/tables"
 import {
 	AwsAccountId,
@@ -28,7 +26,7 @@ import {
 	UserId,
 } from "@maple/primitives"
 import { AwsMetricStream } from "@maple/domain/aws"
-import { Effect, Layer, Option, Schema, Array as Arr } from "effect"
+import { DateTime, Effect, Layer, Option, Schema, Array as Arr } from "effect"
 import { TestClock } from "effect/testing"
 import { Database } from "@maple/backend/platform/DatabaseLive"
 import {
@@ -56,7 +54,7 @@ const healthySource = (testDb: TestDb, orgId: string, platform: string) =>
 		const id = await insertTestSource(testDb, { orgId, platform })
 		await testDb.pglite.query(
 			"UPDATE sources SET last_poll_ok_at = $1, last_used_at = $1 WHERE id = $2",
-			[new Date(NOW - MINUTE).toISOString(), id],
+			[DateTime.formatIso(DateTime.makeUnsafe(NOW - MINUTE)), id],
 		)
 		return asSourceId(id)
 	})
@@ -110,7 +108,7 @@ describe("IntegrationInventoryService", () => {
 					// Its poller last succeeded a minute ago.
 					insertTestSource(testDb, { orgId: "org_a", platform: "railway" }).then(async (id) => {
 						await testDb.pglite.query("UPDATE sources SET last_poll_ok_at = $1 WHERE id = $2", [
-							new Date(NOW - 60_000).toISOString(),
+							DateTime.formatIso(DateTime.makeUnsafe(NOW - 60_000)),
 							id,
 						])
 						return asSourceId(id)
@@ -347,70 +345,6 @@ describe("IntegrationInventoryService", () => {
 					Arr.map(inventory.available, (a) => a.provider),
 					"gcp",
 				)
-			}).pipe(Effect.provide(IntegrationInventoryService.layer.pipe(Layer.provideMerge(testDb.layer))))
-		},
-	)
-
-	it.effect(
-		"reports a Vercel drain the poller found missing and counts only the connection's projects",
-		() => {
-			const testDb = createTestDb(createdDbs)
-			const orgId = asOrgId("org_v")
-			return Effect.gen(function* () {
-				yield* TestClock.setTime(NOW)
-				const sourceId = asSourceId(
-					yield* Effect.promise(() =>
-						insertTestSource(testDb, { orgId: "org_v", platform: "vercel" }),
-					),
-				)
-				const database = yield* Database
-				yield* database.execute((db) =>
-					Effect.all([
-						db.run(
-							PG.insertInto(VercelConnections).values({
-								id: "vc_1",
-								orgId,
-								sourceId,
-								teamId: "team_1",
-								teamSlug: "acme",
-								teamName: "Acme",
-								tokenCiphertext: "c",
-								tokenIv: "i",
-								tokenTag: "t",
-								connectedByUserId: "user_1",
-								projectScope: "all",
-								logDrainId: null,
-								traceDrainId: "drn_1",
-								logDrainState: { status: "missing", lastError: "Drain not found" },
-								traceDrainState: { status: "enabled", lastError: null },
-								lastSuccessAt: NOW - 60_000,
-								createdAt: NOW,
-								updatedAt: NOW,
-							}),
-						),
-						db.run(
-							PG.insertInto(VercelProjects).values(
-								Arr.map(["p1", "p2", "p3"], (projectId) => ({
-									id: `row_${projectId}`,
-									orgId,
-									// p3 is left from an earlier connection.
-									connectionId: projectId === "p3" ? "vc_0" : "vc_1",
-									projectId,
-									name: projectId,
-									createdAt: NOW,
-									updatedAt: NOW,
-								})),
-							),
-						),
-					]),
-				)
-				const inventory = yield* (yield* IntegrationInventoryService).list(orgId)
-				const vercel = Option.getOrUndefined(
-					Arr.findFirst(inventory.integrations, (i) => i.provider === "vercel"),
-				)
-				assert.strictEqual(vercel?.account, "Acme (2 projects)")
-				assert.strictEqual(vercel?.status, "failing")
-				assert.strictEqual(vercel?.resources[0]?.lastError, "Drain not found")
 			}).pipe(Effect.provide(IntegrationInventoryService.layer.pipe(Layer.provideMerge(testDb.layer))))
 		},
 	)

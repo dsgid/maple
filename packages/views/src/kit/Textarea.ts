@@ -1,6 +1,4 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import {
 	textareaControlChromeStyles,
@@ -8,7 +6,7 @@ import {
 	textareaLgStyles,
 	textareaSmStyles,
 	textareaStyles,
-} from "../ui/textarea.styles"
+} from "./textarea.styles"
 
 // `Textarea` (Effect UI): a multi-line text input in the kit's input frame, as `../ui/textarea`.
 // As in the original, `className` styles the `textarea-control` wrapper and `controlClassName` the

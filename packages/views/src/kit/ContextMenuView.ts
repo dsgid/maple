@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import { Array as Arr } from "effect"
 import {
@@ -13,9 +11,9 @@ import {
 	contextMenuSubTriggerIconStyles,
 	contextMenuSubTriggerStyles,
 	contextMenuTriggerStyles,
-} from "../ui/context-menu.styles"
-import { ChevronRightIcon } from "../ui/control-icons"
-import { popupId, portalId } from "../ui/overlay/popup-state.helpers"
+} from "./context-menu.styles"
+import { ChevronRightIcon } from "./control-icons"
+import { popupId, portalId } from "./overlay/popup-state.helpers"
 import { type ContextMenuKeyEntry, type ContextMenuParts, itemId, subItemId, subPopupId } from "./ContextMenu"
 import { IconTree } from "./IconTree"
 import { FocusGuard, type Content } from "./MenuView"
@@ -229,19 +227,6 @@ export type ContextMenuViewOptions<M> = Readonly<{
 	/** Classes on the menu popup. */
 	className?: string | undefined
 }>
-
-/** The trigger area before a menu exists (rows that mount one lazily); chain the events that create it. */
-export const ContextMenuIdleTrigger = <M, const C extends View.Children<M>>(
-	h: Html.H<M>,
-	options: Readonly<{ className?: string | undefined }>,
-	children: C,
-) =>
-	h.div
-		.attrs({
-			class: cn(contextMenuTriggerStyles, options.className),
-			"data-slot": "context-menu-trigger",
-		})
-		.children(children)
 
 /** The trigger area, with the menu's portal as its last child while open (raised to the top layer). */
 export const ContextMenuView = <M>(

@@ -1,12 +1,10 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import { formatErrorRate } from "@maple/ui/lib/format"
-import { health, HEALTH_COLOR } from "../../page/service-map/three/spatial-layout"
-import type { Node3D } from "../../page/service-map/three/types"
+import { health } from "../../pages/service-map/model/three/spatial-layout"
+import type { Node3D } from "../../pages/service-map/model/three/types"
 import { SERVICE_MAP_3D_TOPOLOGY } from "../service-map-3d/fixture"
 import { Lab3dMessage as Message, type Lab3dModel as Model } from "./model"
 import { Array as Arr, Order, String as Str } from "effect"
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { styleText } from "@maple/views/kit/style-text"
 import { Input } from "@maple/views/kit/Input"
 import { StatusDot } from "@maple/views/kit/StatusDot"
@@ -19,7 +17,7 @@ type H = Html.H<Message>
 export const healthDot = (h: H, node: Node3D) =>
 	StatusDot(h, { tone: "custom" }).attr(
 		"style",
-		styleText({ backgroundColor: HEALTH_COLOR[health(node.errorRate)] }),
+		styleText({ backgroundColor: `var(--map-${health(node.errorRate)})` }),
 	)
 
 const ROW_CLASS =
@@ -55,7 +53,7 @@ const header = (h: H, model: Model) =>
 				h.span.class("text-xs text-muted-foreground").children(String(topology.nodes.length)),
 			),
 		h.p.class("mt-2 text-2xs text-muted-foreground").children("Select a node to inspect its calls."),
-		Input(h, { id: "service-map-3d-find", className: "mt-4 h-8 text-xs" })
+		Input(h, { id: "service-map-3d-find", className: "mt-4 h-8 text-base sm:text-xs" })
 			.attrs({ "aria-label": "Find a service", placeholder: "Find a service…" })
 			.value(model.query)
 			.on("input", ({ value }) => Message.ChangedQuery({ value })),

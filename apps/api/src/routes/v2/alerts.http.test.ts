@@ -1,3 +1,4 @@
+import { OrganizationFeatureFlagsService } from "@maple/backend/services/org/OrganizationFeatureFlagsService"
 import { OrgProductService } from "@maple/backend/services/org/OrgProductService"
 import * as Policy from "@maple/domain/policy"
 import { LiveActivitiesService } from "@maple/backend/services/push/LiveActivitiesService"
@@ -7,8 +8,9 @@ import { MobilePushService } from "@maple/backend/services/push/MobilePushServic
 import { OrgMembershipService } from "@maple/backend/services/auth/OrgMembershipService"
 import { AlertMemberNotifier } from "@maple/backend/services/alerts/AlertMemberNotifier"
 import { ChatAlertPoster } from "@maple/backend/services/alerts/ChatAlertPoster"
-import { afterEach, assert, describe, expect, it } from "@effect/vitest"
+import { assert, describe, expect, it } from "@effect/vitest"
 import {
+	DateTime,
 	Clock,
 	ConfigProvider,
 	Context,
@@ -37,22 +39,24 @@ import { EdgeCacheService } from "@maple/cache"
 import { CacheBackendLive } from "@maple/backend/platform/CacheBackendLive"
 import { EmailService } from "@maple/backend/platform/EmailService"
 import { EnvTestLive } from "@maple/backend/testing/env-test-support"
-import { cleanupTestDbs, createTestDb, executeSql, type TestDb } from "@maple/backend/testing/test-pglite"
+import { useFreshTestDb, executeSql } from "@maple/backend/testing/test-pglite"
 import type { WarehouseQueryServiceApi } from "@maple/backend/services/warehouse/WarehouseQueryService"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
 import { ApiAuthorizationV2Live } from "@maple/backend/services/auth/ApiAuthorizationV2Live"
-import { AuditLogService } from "@maple/backend/services/audit/AuditLogService"
+import { AuditLogService, makeMemoryAuditLog } from "@maple/backend/services/audit/AuditLogService"
 import { ApiKeysService } from "@maple/backend/services/org/ApiKeysService"
 import { AuthService } from "@maple/backend/services/auth/AuthService"
 import { DashboardPersistenceService } from "@maple/backend/services/dashboards/DashboardPersistenceService"
 import { SharedDashboardService } from "@maple/backend/services/dashboards/SharedDashboardService"
 import { AlertRuntime, AlertsService } from "@maple/backend/services/alerts/AlertsService"
+import { AlertIncidentLifecycle } from "@maple/backend/services/alerts/AlertIncidentLifecycle"
 import { AlertIncidentResolver } from "@maple/backend/services/alerts/AlertIncidentResolver"
 import { UptimeAlertSource } from "@maple/backend/services/uptime/UptimeAlertSource"
 import { AnomalyAlertSource } from "@maple/backend/services/alerts/anomaly/AnomalyAlertSource"
 import { SloAlertSource } from "@maple/backend/services/slos/SloAlertSource"
 import { AuditTrailService } from "@maple/backend/services/audit-trail/AuditTrailService"
 import { CostBudgetSource } from "@maple/backend/services/cost/CostBudgetSource"
+import { AlertDestinationDelivery } from "@maple/backend/services/alerts/AlertDestinationDelivery"
 import { AlertDestinationsService } from "@maple/backend/services/alerts/AlertDestinationsService"
 import { AlertReadModelsService } from "@maple/backend/services/alerts/AlertReadModelsService"
 import { AlertRulesService } from "@maple/backend/services/alerts/AlertRulesService"
@@ -61,7 +65,7 @@ import {
 	type LinearOAuthServiceApi,
 } from "@maple/backend/services/auth/LinearOAuthService"
 import { LinearIssueTracker } from "@maple/backend/services/alerts/LinearIssueTracker"
-import { OrgClickHouseSettingsService } from "@maple/backend/services/org/OrgClickHouseSettingsService"
+import { OrgClickHouseRuntimeConfig } from "@maple/backend/services/org/OrgClickHouseRuntimeConfig"
 import { OrgMembersService, type OrgMembersServiceApi } from "@maple/backend/services/org/OrgMembersService"
 import { QueryEngineService } from "@maple/backend/services/warehouse/QueryEngineService"
 import { V2TransportErrorBoundaryLive } from "./error-envelope"
@@ -95,8 +99,7 @@ import { compiledQueryOf } from "@maple/query-engine/execution"
 import { InvestigationStarter } from "@maple/backend/services/errors/InvestigationStarter"
 import { SloReadService } from "@maple/backend/services/slos/SloReadService"
 
-const createdDbs: TestDb[] = []
-afterEach(() => cleanupTestDbs(createdDbs))
+const freshDb = useFreshTestDb()
 
 const testConfig = () =>
 	ConfigProvider.layer(
@@ -173,7 +176,7 @@ const makeHarness = (
 	/** The member directory the incident routes name people from; empty when not given. */
 	incidentDirectory?: OrgMembersServiceApi,
 ) => {
-	const testDb = createTestDb(createdDbs)
+	const testDb = freshDb()
 	const configLive = testConfig()
 	const envLive = EnvTestLive.pipe(Layer.provide(configLive))
 	const orgProductLive = OrgProductService.layer.pipe(Layer.provide(envLive))
@@ -214,8 +217,18 @@ const makeHarness = (
 	const investigationsLive = InvestigationService.layer.pipe(
 		Layer.provide(Layer.mergeAll(envLive, testDb.layer)),
 	)
-	const orgChSettingsLive = OrgClickHouseSettingsService.layer.pipe(
+	const orgChSettingsLive = OrgClickHouseRuntimeConfig.layer.pipe(
 		Layer.provide(Layer.mergeAll(envLive, testDb.layer, edgeCacheLive)),
+	)
+	const destinationDeliveryLive = Layer.effect(
+		AlertDestinationDelivery,
+		AlertDestinationDelivery.make,
+	).pipe(
+		Layer.provide(FetchHttpClient.layer),
+		Layer.provide(ChatAlertPoster.layer),
+		Layer.provide(
+			Layer.mergeAll(envLive, testDb.layer, runtimeLive, linearIssuesLive, emailLive, orgProductLive),
+		),
 	)
 	const alertDestinationsLive = Layer.effect(AlertDestinationsService, AlertDestinationsService.make).pipe(
 		Layer.provide(FetchHttpClient.layer),
@@ -226,10 +239,8 @@ const makeHarness = (
 				testDb.layer,
 				runtimeLive,
 				linearOAuthLive,
-				linearIssuesLive,
-				emailLive,
-				orgProductLive,
 				orgMembersLive,
+				destinationDeliveryLive,
 			),
 		),
 	)
@@ -251,7 +262,7 @@ const makeHarness = (
 		),
 	)
 	const alertsLive = Layer.effect(AlertsService, AlertsService.make).pipe(
-		Layer.provide(InvestigationStarter.layer),
+		Layer.provide(Layer.mergeAll(InvestigationStarter.layer, OrganizationFeatureFlagsService.allEnabled)),
 		Layer.provide(FetchHttpClient.layer),
 		Layer.provide(ChatAlertPoster.layer),
 		Layer.provide(mobilePushLive),
@@ -262,9 +273,8 @@ const makeHarness = (
 				queryEngineLive,
 				warehouseLive,
 				runtimeLive,
+				destinationDeliveryLive,
 				linearOAuthLive,
-				linearIssuesLive,
-				emailLive,
 				orgProductLive,
 				orgMembersLive,
 				orgChSettingsLive,
@@ -299,6 +309,19 @@ const makeHarness = (
 			),
 		),
 	)
+	const alertIncidentLifecycleLive = Layer.effect(AlertIncidentLifecycle, AlertIncidentLifecycle.make).pipe(
+		Layer.provide(mobilePushLive),
+		Layer.provide(
+			Layer.mergeAll(
+				envLive,
+				testDb.layer,
+				runtimeLive,
+				warehouseLive,
+				alertReadModelsLive,
+				orgProductLive,
+			),
+		),
+	)
 	const servicesLive = Layer.mergeAll(
 		ApiKeysService.layer,
 		AuthService.layer,
@@ -307,9 +330,11 @@ const makeHarness = (
 		alertDestinationsLive,
 		alertReadModelsLive,
 		alertRulesLive,
+		alertIncidentLifecycleLive,
 		alertsLive,
 	).pipe(Layer.provideMerge(Layer.mergeAll(envLive, testDb.layer)))
 
+	const auditLog = makeMemoryAuditLog()
 	const routes = HttpApiBuilder.layer(
 		HttpApi.make("MapleApiV2").add(
 			MapleApiV2.groups.alertDeliveries,
@@ -368,7 +393,7 @@ const makeHarness = (
 		),
 		Layer.provide(V2TransportErrorBoundaryLive),
 		Layer.provideMerge(ApiAuthorizationV2Live),
-		Layer.provideMerge(AuditLogService.layerMemory),
+		Layer.provideMerge(Layer.succeed(AuditLogService, auditLog)),
 		Layer.provideMerge(ApiV2RateLimiterAllowAllLayer),
 		Layer.provideMerge(servicesLive),
 	)
@@ -439,7 +464,10 @@ const makeHarness = (
 		bootstrapKey,
 		bootstrapSession,
 		request,
+		auditEntries: () => Effect.runPromise(auditLog.list(ORG, { limit: 100, offset: 0 })),
 		testDb,
+		listAuditEntries: (filters: Partial<Parameters<typeof auditLog.list>[1]> = {}) =>
+			runtime.runPromise(auditLog.list(ORG, { offset: 0, limit: 50, ...filters })),
 		dispose: async () => {
 			await disposeHandler()
 			await runtime.dispose()
@@ -1108,41 +1136,6 @@ describe("v2 alerts over HTTP", () => {
 		await harness.dispose()
 	})
 
-	it("blocks raw SQL preview for non-admin keys without querying the warehouse", async () => {
-		let warehouseCalls = 0
-		const harness = makeHarness(
-			warehouseStubWith({
-				rawSqlQuery: () => {
-					warehouseCalls += 1
-					return Effect.succeed([{ value: 42 }])
-				},
-			}),
-		)
-		// Preview needs only `alerts:read`, but replaying a raw_query rule executes
-		// user-authored ClickHouse — the same capability creating one requires. A
-		// read-only key must not get there via preview.
-		const key = await harness.bootstrapKey(["alerts:read"])
-		const response = await harness.request("POST", "/v2/alerts/rules/preview", key.secret, {
-			rule: {
-				name: "Raw preview",
-				severity: "warning",
-				signal_type: "raw_query",
-				raw_query_sql:
-					"SELECT count() AS value FROM traces WHERE $__orgFilter AND $__timeFilter(Timestamp)",
-				raw_query_reducer: "max",
-				comparator: "gt",
-				threshold: 10,
-				window_minutes: 5,
-				destination_ids: [],
-			},
-			start_time: "2026-01-01T00:00:00.000Z",
-			end_time: "2026-01-01T00:30:00.000Z",
-		})
-		expect(response.status).toBe(403)
-		expect(warehouseCalls).toBe(0)
-		await harness.dispose()
-	})
-
 	const rawPreview = {
 		rule: {
 			name: "Raw preview",
@@ -1175,27 +1168,47 @@ describe("v2 alerts over HTTP", () => {
 		expect(response.status).toBe(200)
 		expect(warehouseCalls).toBeGreaterThan(0)
 
+		const auditEntries = await harness.listAuditEntries({ action: "telemetry.read" })
+		expect(auditEntries.length).toBeGreaterThanOrEqual(1)
+		expect(auditEntries[0]?.action).toBe("telemetry.read")
+		expect(auditEntries[0]?.outcome).toBe("allowed")
+
 		const save = await harness.request("POST", "/v2/alerts/rules", key.secret, rawPreview.rule)
 		expect(save.status).toBe(403)
 		await harness.dispose()
 	})
 
-	it("refuses a raw SQL preview to a role that reads telemetry but cannot run SQL", async () => {
-		let warehouseCalls = 0
-		const harness = makeHarness(
-			warehouseStubWith({
-				rawSqlQuery: () => {
-					warehouseCalls += 1
-					return Effect.succeed([{ value: 42 }])
-				},
-			}),
-		)
-		const key = await harness.bootstrapKey(undefined, ["telemetry:read", "alerts:manage"])
-		const response = await harness.request("POST", "/v2/alerts/rules/preview", key.secret, rawPreview)
-		expect(response.status).toBe(403)
-		expect(warehouseCalls).toBe(0)
-		await harness.dispose()
-	})
+	it.each([
+		{ reason: "read-only alerts key", scopes: ["alerts:read"], permissions: undefined },
+		{
+			reason: "missing metrics scope",
+			scopes: ["alerts:write", "traces:read", "logs:read"],
+			permissions: undefined,
+		},
+		{
+			reason: "role without query:sql",
+			scopes: undefined,
+			permissions: ["telemetry:read", "alerts:manage"],
+		},
+	] as const)(
+		"refuses raw SQL preview before reaching the warehouse ($reason)",
+		async ({ scopes, permissions }) => {
+			let warehouseCalls = 0
+			const harness = makeHarness(
+				warehouseStubWith({
+					rawSqlQuery: () => {
+						warehouseCalls += 1
+						return Effect.succeed([{ value: 42 }])
+					},
+				}),
+			)
+			const key = await harness.bootstrapKey(scopes, permissions)
+			const response = await harness.request("POST", "/v2/alerts/rules/preview", key.secret, rawPreview)
+			expect(response.status).toBe(403)
+			expect(warehouseCalls).toBe(0)
+			await harness.dispose()
+		},
+	)
 
 	const errorRatePreview = {
 		rule: {
@@ -1250,7 +1263,7 @@ describe("v2 alerts over HTTP", () => {
 		end_time: "2026-01-01T00:30:00.000Z",
 	}
 
-	it("refuses a logs builder preview to a key that reads only traces", async () => {
+	it("refuses both preview and test of a logs rule to a key that reads only traces", async () => {
 		let warehouseCalls = 0
 		const harness = makeHarness(
 			warehouseStubWith({
@@ -1268,26 +1281,11 @@ describe("v2 alerts over HTTP", () => {
 			logsBuilderPreview,
 		)
 		expect(response.status).toBe(403)
-		expect(warehouseCalls).toBe(0)
-		await harness.dispose()
-	})
-
-	it("refuses a rule test to a key that cannot read the telemetry the rule queries", async () => {
-		let warehouseCalls = 0
-		const harness = makeHarness(
-			warehouseStubWith({
-				compiledQuery: (tenant, compiled) => {
-					warehouseCalls += 1
-					return noRows(tenant, compiled)
-				},
-			}),
-		)
-		const key = await harness.bootstrapKey(["alerts:write", "traces:read"])
-		const response = await harness.request("POST", "/v2/alerts/rules/test", key.secret, {
+		const tested = await harness.request("POST", "/v2/alerts/rules/test", key.secret, {
 			rule: logsBuilderPreview.rule,
 			send_notification: false,
 		})
-		expect(response.status).toBe(403)
+		expect(tested.status).toBe(403)
 		expect(warehouseCalls).toBe(0)
 		await harness.dispose()
 	})
@@ -1347,38 +1345,6 @@ describe("v2 alerts over HTTP", () => {
 			signal_type: "error_rate",
 		})
 		expect(builder.status).toBe(200)
-		await harness.dispose()
-	})
-
-	it("refuses a raw SQL preview to a key missing one telemetry family", async () => {
-		let warehouseCalls = 0
-		const harness = makeHarness(
-			warehouseStubWith({
-				rawSqlQuery: () => {
-					warehouseCalls += 1
-					return Effect.succeed([])
-				},
-			}),
-		)
-		const key = await harness.bootstrapKey(["alerts:write", "traces:read", "logs:read"])
-		const response = await harness.request("POST", "/v2/alerts/rules/preview", key.secret, {
-			rule: {
-				name: "Raw preview",
-				severity: "warning",
-				signal_type: "raw_query",
-				raw_query_sql:
-					"SELECT count() AS value FROM traces WHERE $__orgFilter AND $__timeFilter(Timestamp)",
-				raw_query_reducer: "max",
-				comparator: "gt",
-				threshold: 10,
-				window_minutes: 5,
-				destination_ids: [],
-			},
-			start_time: "2026-01-01T00:00:00.000Z",
-			end_time: "2026-01-01T00:30:00.000Z",
-		})
-		expect(response.status).toBe(403)
-		expect(warehouseCalls).toBe(0)
 		await harness.dispose()
 	})
 
@@ -1461,7 +1427,9 @@ describe("v2 alerts over HTTP", () => {
 
 	it("paginates alert checks beyond the former 2,000-row window", async () => {
 		const checkRows = Array.from({ length: 2_005 }, (_, index) => {
-			const timestamp = new Date(Date.UTC(2026, 0, 1) + (2_005 - index) * 1_000).toISOString()
+			const timestamp = DateTime.formatIso(
+				DateTime.makeUnsafe(Date.UTC(2026, 0, 1) + (2_005 - index) * 1_000),
+			)
 			return {
 				timestamp,
 				groupKey: `service=api-${Str.padStart(4, "0")(String(index))}`,
@@ -1770,6 +1738,19 @@ describe("v2 alerts over HTTP", () => {
 		expect(unacked.status).toBe(200)
 		expect(unacked.body.acknowledged_at).toBeNull()
 		expect(unacked.body.acknowledged_by).toBeNull()
+
+		const incidentAudit = Arr.filter(
+			await harness.auditEntries(),
+			(entry) => entry.resourceType === "alert_incident",
+		)
+		expect(Arr.map(incidentAudit, (entry) => entry.action).sort()).toEqual([
+			"alert_incident.acknowledged",
+			"alert_incident.unacknowledged",
+		])
+		expect(Arr.map(incidentAudit, (entry) => [entry.resourceId, entry.actorLabel])).toEqual([
+			[openId, "alerts-test"],
+			[openId, "alerts-test"],
+		])
 
 		const events = await harness.request("GET", `/v2/alerts/incidents/${openId}/events`, readOnly.secret)
 		expect(events.status).toBe(200)
@@ -2259,6 +2240,12 @@ describe("v2 alerts over HTTP", () => {
 			acknowledged_via: "mobile",
 			acknowledged_by: { user_id: "user_alerts_e2e" },
 		})
+		const widgetAudit = Arr.filter(
+			await harness.auditEntries(),
+			(entry) => entry.action === "alert_incident.acknowledged",
+		)
+		expect(widgetAudit).toHaveLength(1)
+		expect(widgetAudit[0]?.resourceId).toBe(waitingId)
 
 		// A widget answers its owner's pages only: an incident that paged someone else is not there.
 		const notMineId = encodePublicId("inc", notMine)
@@ -2387,6 +2374,12 @@ describe("v2 alerts over HTTP", () => {
 		)
 		expect(resolved.status).toBe(200)
 		expect(resolved.body.status).toBe("resolved")
+		const resolvedAudit = Arr.filter(
+			await harness.auditEntries(),
+			(entry) => entry.action === "alert_incident.resolved",
+		)
+		expect(resolvedAudit).toHaveLength(1)
+		expect(resolvedAudit[0]?.resourceId).toBe(openId)
 
 		await harness.dispose()
 	})
@@ -2803,14 +2796,18 @@ describe("v2 alerts over HTTP", () => {
 		)
 
 		// An override that holds now is said to be one, and hands back to the rotation when it ends.
-		const coverUntil = new Date(Date.now() + 2 * 60 * 60_000).toISOString()
+		const coverUntil = DateTime.formatIso(
+			DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds + 2 * 60 * 60_000),
+		)
 		const cover = await harness.request(
 			"POST",
 			`/v2/alerts/oncall_schedules/${solo.body.id}/overrides`,
 			key.secret,
 			{
 				user_id: "user_chen",
-				starts_at: new Date(Date.now() - 60_000).toISOString(),
+				starts_at: DateTime.formatIso(
+					DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds - 60_000),
+				),
 				ends_at: coverUntil,
 			},
 		)
@@ -3248,7 +3245,7 @@ describe("v2 alerts over HTTP", () => {
 		const active = await harness.request("GET", "/v2/alerts/silences?status=active", key.secret)
 		expect(active.body.data.map((silence: { id: string }) => silence.id)).toEqual([id])
 
-		const endsAt = new Date(Date.parse(created.body.ends_at) + 60 * 60_000).toISOString()
+		const endsAt = DateTime.formatIso(DateTime.makeUnsafe(Date.parse(created.body.ends_at) + 60 * 60_000))
 		const extended = await harness.request("PATCH", `/v2/alerts/silences/${id}`, key.secret, {
 			ends_at: endsAt,
 		})
@@ -3281,7 +3278,7 @@ describe("v2 alerts over HTTP", () => {
 			reason: "x",
 			matchers: { tags: ["db"] },
 			duration_minutes: 10,
-			ends_at: new Date(Date.now() + 60_000).toISOString(),
+			ends_at: DateTime.formatIso(DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds + 60_000)),
 		})
 		const tooLong = await post({
 			reason: "x",
@@ -3291,7 +3288,7 @@ describe("v2 alerts over HTTP", () => {
 		const ended = await post({
 			reason: "x",
 			matchers: { tags: ["db"] },
-			ends_at: new Date(Date.now() - 60_000).toISOString(),
+			ends_at: DateTime.formatIso(DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds - 60_000)),
 		})
 		for (const response of [noMatcher, noEnd, both, tooLong, ended]) {
 			expect(response.status).toBe(400)
@@ -3351,7 +3348,9 @@ describe("v2 alerts over HTTP", () => {
 		const manual = await harness.request("POST", "/v2/alerts/silences", key.secret, {
 			reason: "Deploy",
 			matchers: { services: ["cart"] },
-			ends_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+			ends_at: DateTime.formatIso(
+				DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds + 60 * 60_000),
+			),
 		})
 		expect(manual.status).toBe(200)
 		const filtered = await harness.request(
@@ -3424,8 +3423,12 @@ describe("v2 alerts over HTTP", () => {
 				matchers: { tags: ["db"] },
 				schedule: {
 					type: "once",
-					starts_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
-					ends_at: new Date(Date.now() - 60 * 60_000).toISOString(),
+					starts_at: DateTime.formatIso(
+						DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds - 2 * 60 * 60_000),
+					),
+					ends_at: DateTime.formatIso(
+						DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds - 60 * 60_000),
+					),
 				},
 			}),
 		])

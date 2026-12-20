@@ -1,10 +1,11 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { getHttpInfo } from "@maple/ui/lib/http"
 import { cn } from "@maple/ui/lib/utils"
+import { Badge } from "./Display"
 import { HttpMethodBadge } from "./HttpMethodBadge"
+import { Icon } from "./Icon"
 import { MiddleTruncate } from "./MiddleTruncate"
+import { Option } from "effect"
 
 // `HttpSpanLabel` (Effect UI): an HTTP span's method and route as one label;
 // a span that is not HTTP shows its name.
@@ -15,6 +16,8 @@ export type HttpSpanLabelOptions = Readonly<{
 	spanKind?: string
 	className?: string
 	textClassName?: string
+	/** Says so when the sender hid the request's path (the span panel's header). */
+	showsRedaction?: boolean
 }>
 
 const OutgoingGlyph = <M>(h: Html.H<M>) =>
@@ -34,10 +37,14 @@ const OutgoingGlyph = <M>(h: Html.H<M>) =>
 export const HttpSpanLabel = <M>(h: Html.H<M>, options: HttpSpanLabelOptions) => {
 	const info = getHttpInfo({
 		spanName: options.spanName,
-		...(options.spanAttributes === undefined
-			? undefined
-			: { spanAttributes: { ...options.spanAttributes } }),
-		...(options.spanKind === undefined ? undefined : { spanKind: options.spanKind }),
+		...Option.match(Option.fromUndefinedOr(options.spanAttributes), {
+			onNone: () => undefined,
+			onSome: (spanAttributes) => ({ spanAttributes: { ...spanAttributes } }),
+		}),
+		...Option.match(Option.fromUndefinedOr(options.spanKind), {
+			onNone: () => undefined,
+			onSome: (spanKind) => ({ spanKind }),
+		}),
 	})
 	if (info === null)
 		return h.span
@@ -56,5 +63,10 @@ export const HttpSpanLabel = <M>(h: Html.H<M>, options: HttpSpanLabelOptions) =>
 		.children(
 			HttpMethodBadge(h, { method: info.method, leading: isClient ? OutgoingGlyph(h) : undefined }),
 			MiddleTruncate(h, { text: route, tail: 16, className: options.textClassName }),
+			options.showsRedaction === true &&
+				info.isPathRedacted &&
+				Badge(h, { variant: "muted", size: "dense", weight: "normal", className: "font-sans" })
+					.attr("title", "The sender hid this request's path before Maple stored it")
+					.children(Icon(h, "LockIcon", { size: 10 }), "path redacted"),
 		)
 }

@@ -1,0 +1,7 @@
+import { copiedTitle, copyFailedTitle } from "../../kit/clipboard"
+
+/** A finished copy as a toast, worded as `page/kit/clipboard`'s `copyToast`. */
+export const copiedToast = (label: string | undefined, isOk: boolean) =>
+	isOk
+		? { type: "success" as const, title: copiedTitle(label), description: "" }
+		: { type: "error" as const, title: copyFailedTitle(label), description: "" }

@@ -6,29 +6,8 @@ import { Effect, Array as Arr } from "effect"
 import { LiveActivitiesService } from "@maple/backend/services/push/LiveActivitiesService"
 import { MobileDevicesService, type MobileDevice } from "@maple/backend/services/push/MobileDevicesService"
 import { MobilePushService } from "@maple/backend/services/push/MobilePushService"
-
-/** The keys a registration named; an absent one keeps the device's current choice. */
-const devicePreferences = (preferences: {
-	readonly critical_incidents?: boolean | undefined
-	readonly warning_incidents?: boolean | undefined
-	readonly resolved_incidents?: boolean | undefined
-	readonly new_error_issues?: boolean | undefined
-	readonly anomalies?: boolean | undefined
-}) => ({
-	...(preferences.critical_incidents === undefined
-		? undefined
-		: { criticalIncidents: preferences.critical_incidents }),
-	...(preferences.warning_incidents === undefined
-		? undefined
-		: { warningIncidents: preferences.warning_incidents }),
-	...(preferences.resolved_incidents === undefined
-		? undefined
-		: { resolvedIncidents: preferences.resolved_incidents }),
-	...(preferences.new_error_issues === undefined
-		? undefined
-		: { newErrorIssues: preferences.new_error_issues }),
-	...(preferences.anomalies === undefined ? undefined : { anomalies: preferences.anomalies }),
-})
+import { requirePerson } from "./require-person"
+import { toCamelKeys, toSnakeKeys } from "./wire-keys"
 
 const toV2 = (device: MobileDevice): V2MobileDevice => ({
 	id: device.id,
@@ -39,13 +18,7 @@ const toV2 = (device: MobileDevice): V2MobileDevice => ({
 	bundle_id: device.bundleId,
 	app_version: device.appVersion,
 	device_name: device.deviceName,
-	preferences: {
-		critical_incidents: device.preferences.criticalIncidents,
-		warning_incidents: device.preferences.warningIncidents,
-		resolved_incidents: device.preferences.resolvedIncidents,
-		new_error_issues: device.preferences.newErrorIssues,
-		anomalies: device.preferences.anomalies,
-	},
+	preferences: toSnakeKeys(device.preferences),
 	live_activities_enabled: device.liveActivityStartToken !== null,
 	enabled: device.enabled,
 	last_seen_at: isoTimestamp(device.lastSeenAtMs),
@@ -58,13 +31,14 @@ export const HttpV2MobileDevicesLive = HttpApiBuilder.group(MapleApiV2, "mobileD
 		const activities = yield* LiveActivitiesService
 		const push = yield* MobilePushService
 
-		/** The device the credential belongs to, or a 404 rather than a key. */
+		/** The caller's own device, or a 404 rather than leaking or touching another member's. */
 		const requireDevice = Effect.fn("HttpV2MobileDevices.requireDevice")(function* (
 			orgId: CurrentTenant.TenantSchema["orgId"],
+			userId: CurrentTenant.TenantSchema["userId"],
 			token: string,
 		) {
 			const device = yield* devices.find(orgId, "ios", token)
-			if (device === null) {
+			if (device === null || device.userId !== userId) {
 				return yield* new MobileDeviceNotFoundError({
 					message: "Device not registered",
 					token,
@@ -76,6 +50,7 @@ export const HttpV2MobileDevicesLive = HttpApiBuilder.group(MapleApiV2, "mobileD
 		return handlers
 			.handle("list", () =>
 				Effect.gen(function* () {
+					yield* requirePerson
 					const tenant = yield* CurrentTenant.Context
 					const rows = yield* devices.listForUser(tenant.orgId, tenant.userId)
 					return {
@@ -88,25 +63,20 @@ export const HttpV2MobileDevicesLive = HttpApiBuilder.group(MapleApiV2, "mobileD
 			)
 			.handle("register", ({ params, payload }) =>
 				Effect.gen(function* () {
+					yield* requirePerson
 					const tenant = yield* CurrentTenant.Context
+					const { preferences, ...rest } = payload
 					const device = yield* devices.register(tenant.orgId, tenant.userId, {
-						platform: payload.platform,
+						...toCamelKeys(rest),
 						token: params.token,
-						environment: payload.environment,
-						bundleId: payload.bundle_id,
-						appVersion: payload.app_version,
-						deviceName: payload.device_name,
-						liveActivityStartToken: payload.live_activity_start_token,
-						preferences:
-							payload.preferences === undefined
-								? undefined
-								: devicePreferences(payload.preferences),
+						preferences: preferences === undefined ? undefined : toCamelKeys(preferences),
 					})
 					return toV2(device)
 				}),
 			)
 			.handle("testPage", () =>
 				Effect.gen(function* () {
+					yield* requirePerson
 					const tenant = yield* CurrentTenant.Context
 					const summary = yield* push.testPage(tenant.orgId, tenant.userId)
 					return {
@@ -120,11 +90,12 @@ export const HttpV2MobileDevicesLive = HttpApiBuilder.group(MapleApiV2, "mobileD
 			)
 			.handle("registerLiveActivity", ({ params, payload }) =>
 				Effect.gen(function* () {
+					yield* requirePerson
 					const tenant = yield* CurrentTenant.Context
 					// The activity belongs to a device, and the device is what says
 					// which APNs host its tokens live on — an activity whose device is
 					// gone could never be pushed to.
-					const device = yield* requireDevice(tenant.orgId, params.token)
+					const device = yield* requireDevice(tenant.orgId, tenant.userId, params.token)
 					const activity = yield* activities.register({
 						orgId: tenant.orgId,
 						deviceId: device.id,
@@ -145,8 +116,9 @@ export const HttpV2MobileDevicesLive = HttpApiBuilder.group(MapleApiV2, "mobileD
 			)
 			.handle("endLiveActivity", ({ params }) =>
 				Effect.gen(function* () {
+					yield* requirePerson
 					const tenant = yield* CurrentTenant.Context
-					const device = yield* requireDevice(tenant.orgId, params.token)
+					const device = yield* requireDevice(tenant.orgId, tenant.userId, params.token)
 					yield* activities.endForDevice(
 						tenant.orgId,
 						device.id,
@@ -164,6 +136,7 @@ export const HttpV2MobileDevicesLive = HttpApiBuilder.group(MapleApiV2, "mobileD
 			)
 			.handle("unregister", ({ params }) =>
 				Effect.gen(function* () {
+					yield* requirePerson
 					const tenant = yield* CurrentTenant.Context
 					// One token, one platform for now; the path is platform-agnostic
 					// so Android can join without a route change.

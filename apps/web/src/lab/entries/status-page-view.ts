@@ -1,10 +1,8 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import { Array as Arr, Effect, Option } from "effect"
-import { defineNativePage } from "../../native/island"
-import { statusPageViewSpec } from "../../native/pages/status-pages/viewer"
-import { viewerIslandFixturePage } from "../../native/pages/status-pages/viewer/fixtures"
-import { VIEWER_PAGE_ID, VIEWER_STATES, type ViewerCase } from "../../native/pages/status-pages/viewer-states"
+import { defineNativePage } from "../../island"
+import { statusPageViewSpec } from "../../pages/status-pages/viewer"
+import { viewerIslandFixturePage } from "../../pages/status-pages/viewer/fixtures"
+import { VIEWER_PAGE_ID, VIEWER_STATES, type ViewerCase } from "../../pages/status-pages/viewer-states"
 import { AppRoute } from "../../route"
 import { nativeShellLab } from "../native-shell-lab"
 
@@ -48,9 +46,18 @@ const labPage = (item: Item) => {
 	return defineNativePage(
 		"StatusPageView",
 		viewerIslandFixturePage(answer, {
-			...(c.state !== undefined && { previewState: c.state }),
-			...(c.width !== undefined && { previewWidth: c.width }),
-			...(c.scheme !== undefined && { previewScheme: c.scheme }),
+			...Option.match(Option.fromUndefinedOr(c.state), {
+				onNone: () => undefined,
+				onSome: (state) => ({ previewState: state }),
+			}),
+			...Option.match(Option.fromUndefinedOr(c.width), {
+				onNone: () => undefined,
+				onSome: (width) => ({ previewWidth: width }),
+			}),
+			...Option.match(Option.fromUndefinedOr(c.scheme), {
+				onNone: () => undefined,
+				onSome: (scheme) => ({ previewScheme: scheme }),
+			}),
 		}),
 		{
 			...statusPageViewSpec,

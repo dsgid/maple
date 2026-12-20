@@ -1,27 +1,28 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
-import { JSON_TOKEN_COLOR, splitErrorText, tokenizeJson } from "@maple/ui/lib/error-body"
+import type { Html } from "effect/ui/html"
+import { JSON_TOKEN_COLOR, splitErrorText, tokenizeJson, parseErrorBody } from "@maple/ui/lib/error-body"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, String as Str } from "effect"
-import { capForDisplay, headLines, PREVIEW_MAX_CHARS } from "../lib/display-text"
-import type { CopyStatus } from "../ui/copy-button.helpers"
-import {
-	COLLAPSED_LINES,
-	LINE_HEIGHT,
-	parsedErrorBody,
-	TOKENIZE_MAX_CHARS,
-} from "../ui/error-section.helpers"
-import { TRUNCATION_NOTE_CLASS, truncationNoteText } from "../ui/logs/log-message.helpers"
+import { Number as Num, Array as Arr, String as Str } from "effect"
+import { capForDisplay, headLines, PREVIEW_MAX_CHARS, memoizeByText } from "../lib/display-text"
+import type { CopyStatus } from "./copy-button.helpers"
+import { TRUNCATION_NOTE_CLASS, truncationNoteText } from "./logs/log-message.helpers"
 import { Alert } from "./Alert"
 import { CopyButtonView } from "./CopyButton"
 import { Eyebrow } from "./Eyebrow"
 import { Icon } from "./Icon"
 import { styleText } from "./style-text"
 import type { TriggerAttributes } from "./TooltipTrigger"
-
 // `ErrorSection` (Effect UI): the error banner, its highlighted body that copies itself, the "Copy
 // as prompt" control and the Show more toggle, as `../ui/error-section` draws them.
+
+// `ErrorSection`: the error banner, its highlighted body that copies itself, the "Copy as
+// prompt" control and the Show more toggle.
+
+const COLLAPSED_LINES = 3
+const LINE_HEIGHT = 1.625
+/** Past this the body is one text node: tokenizing builds a VNode per token. */
+const TOKENIZE_MAX_CHARS = 50_000
+
+const parsedErrorBody = memoizeByText(parseErrorBody)
 
 export type ErrorSectionOptions<M> = Readonly<{
 	message: string
@@ -59,7 +60,7 @@ export const ErrorSection = <M>(h: Html.H<M>, options: ErrorSectionOptions<M>) =
 	const isClamped = isLong && !options.isExpanded
 	// Clamped, only the lines that show are built; expanded, a capped head scrolls in its own box.
 	const { shown, omitted } = isClamped
-		? capForDisplay(headLines(body.full, COLLAPSED_LINES + 1), PREVIEW_MAX_CHARS)
+		? capForDisplay(headLines(body.full, Num.increment(COLLAPSED_LINES)), PREVIEW_MAX_CHARS)
 		: capForDisplay(body.full)
 	// The crit alert's frame; `block` drops its icon grid, the banner lays out its own rows.
 	return Alert(h, { variant: "crit", role: null, className: "mx-3 my-2 block w-auto" }).children(
@@ -132,7 +133,7 @@ export const ErrorSection = <M>(h: Html.H<M>, options: ErrorSectionOptions<M>) =
 								"overflow-hidden [mask-image:linear-gradient(to_bottom,black_calc(100%-1.25em),transparent)]",
 						),
 						style: isClamped
-							? styleText({ "max-height": `${COLLAPSED_LINES * LINE_HEIGHT}em` })
+							? styleText({ "max-height": `${Num.multiply(COLLAPSED_LINES, LINE_HEIGHT)}em` })
 							: undefined,
 					})
 					.children(

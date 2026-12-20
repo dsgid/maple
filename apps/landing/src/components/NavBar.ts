@@ -1,7 +1,7 @@
 // Effect UI is a public preview: every API is experimental by design here.
 // @effect-diagnostics experimentalApiUsage:off
-import { Command, Component, Mount, UiSchema, type View } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Command, Component, Mount, UiSchema, type View } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import { LinkButton } from "@maple/views/kit/Button"
 import { ContextMenu, ContextMenuEvents } from "@maple/views/kit/ContextMenu"
@@ -16,10 +16,10 @@ import {
 	NavigationMenuView,
 } from "@maple/views/kit/NavigationMenu"
 import { styleText } from "@maple/views/kit/style-text"
-import { MapleMark } from "@maple/views/ui/control-icons"
-import type { IconNode } from "@maple/views/ui/icon-node.helpers"
-import type { IconName } from "@maple/views/ui/icons.generated"
-import { sheetTitleStyles } from "@maple/views/ui/sheet.styles"
+import { MapleMark } from "@maple/views/kit/control-icons"
+import type { IconNode } from "@maple/views/kit/icon-node.helpers"
+import type { IconName } from "@maple/views/kit/icons.generated"
+import { sheetTitleStyles } from "@maple/views/kit/sheet.styles"
 import { Effect, Queue, Schema, Stream, Array as Arr } from "effect"
 import { makeIsland } from "../effect-island/island"
 import { brandMark, markColor, type BrandMarkId } from "../lib/brand-marks"

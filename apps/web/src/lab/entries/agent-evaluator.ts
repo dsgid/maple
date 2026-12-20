@@ -1,12 +1,10 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
+import { Component } from "effect/ui"
 import { toLoadFailure } from "@maple/views/data/load-failure"
 import { Effect } from "effect"
-import { defineNativePage } from "../../native/island"
-import { agentEvaluatorPageSpec } from "../../native/pages/agent-sessions"
-import { EvaluatorPageNoDeps } from "../../native/pages/agent-sessions/evaluator/EvaluatorPage"
-import { type AgentAnswers, agentIslandLayers } from "../../native/pages/agent-sessions/fixtures"
+import { defineNativePage } from "../../island"
+import { agentEvaluatorPageSpec } from "../../pages/agent-sessions"
+import { EvaluatorPageNoDeps } from "../../pages/agent-sessions/evaluator/EvaluatorPage"
+import { type AgentAnswers, agentIslandLayers } from "../../pages/agent-sessions/fixtures"
 import { AppRoute } from "../../route"
 import { FAITHFULNESS_DETAIL, FAITHFULNESS_FAILING } from "../agent-evals-fixture"
 import { nativeShellLab } from "../native-shell-lab"

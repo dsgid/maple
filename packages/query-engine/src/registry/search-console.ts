@@ -1,3 +1,4 @@
+import * as Num from "effect/Number"
 import {
 	SEARCH_CONSOLE_LANDING_DEFAULT_LIMIT,
 	SEARCH_CONSOLE_LIST_DEFAULT_LIMIT,
@@ -6,7 +7,7 @@ import {
 	type SearchConsoleTimeseriesRequest,
 	type SearchConsoleTopPagesRequest,
 	type SearchConsoleTopQueriesRequest,
-} from "@maple/domain/http"
+} from "@maple/domain/http/query-engine"
 import type { OrgId } from "@maple/domain"
 import * as CH from "../ch"
 import { timeRangeCache } from "../runtime/cache-policy"
@@ -84,7 +85,7 @@ export const searchConsoleTopPages = defineQuery({
 		CH.compile(
 			CH.searchConsoleTopPagesQuery({
 				...sortOpts(payload),
-				limit: (payload.limit ?? SEARCH_CONSOLE_LIST_DEFAULT_LIMIT) * PAGE_OVERFETCH,
+				limit: Num.multiply(payload.limit ?? SEARCH_CONSOLE_LIST_DEFAULT_LIMIT, PAGE_OVERFETCH),
 			}),
 			params(payload, orgId),
 		),
@@ -99,7 +100,7 @@ export const searchConsoleLandingPages = defineQuery({
 			CH.searchConsoleLandingPagesQuery({
 				sortBy: payload.sortBy,
 				sortDir: payload.sortDir,
-				limit: (payload.limit ?? SEARCH_CONSOLE_LANDING_DEFAULT_LIMIT) * PAGE_OVERFETCH,
+				limit: Num.multiply(payload.limit ?? SEARCH_CONSOLE_LANDING_DEFAULT_LIMIT, PAGE_OVERFETCH),
 			}),
 			params(payload, orgId),
 		),

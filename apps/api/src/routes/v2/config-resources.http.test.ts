@@ -1,26 +1,35 @@
-import { afterEach, describe, expect, it } from "@effect/vitest"
-import { ConfigProvider, Context, Effect, Layer, ManagedRuntime, Schema } from "effect"
+import { describe, expect, it } from "@effect/vitest"
+import {
+	DateTime,
+	Array as Arr,
+	ConfigProvider,
+	Context,
+	Effect,
+	Layer,
+	ManagedRuntime,
+	Schema,
+} from "effect"
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http"
 import { HttpApi, HttpApiBuilder } from "effect/http-api"
 import { OrgId, ScrapeTargetId, UserId } from "@maple/domain/http"
 import { decodePublicId, MapleApiV2 } from "@maple/domain/http/v2"
-import { cleanupTestDbs, createTestDb, executeSql, type TestDb } from "@maple/backend/testing/test-pglite"
+import { useFreshTestDb, executeSql } from "@maple/backend/testing/test-pglite"
 
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
 import { Env } from "@maple/backend/platform/Env"
 import { ApiAuthorizationV2Live } from "@maple/backend/services/auth/ApiAuthorizationV2Live"
-import { AuditLogService } from "@maple/backend/services/audit/AuditLogService"
+import { AuditLogService, makeMemoryAuditLog } from "@maple/backend/services/audit/AuditLogService"
 import { ApiKeysService } from "@maple/backend/services/org/ApiKeysService"
 import { AuthService } from "@maple/backend/services/auth/AuthService"
 import { DashboardPersistenceService } from "@maple/backend/services/dashboards/DashboardPersistenceService"
 import { SharedDashboardService } from "@maple/backend/services/dashboards/SharedDashboardService"
 import { IngestAttributeMappingService } from "@maple/backend/services/org/IngestAttributeMappingService"
 import { OrgIngestKeysService } from "@maple/backend/services/org/OrgIngestKeysService"
-import { PlanetScaleDiscoveryService } from "@maple/backend/services/integrations/PlanetScaleDiscoveryService"
 import { PlanetScaleOAuthService } from "@maple/backend/services/auth/PlanetScaleOAuthService"
 import { SupabaseOAuthService } from "@maple/backend/services/auth/SupabaseOAuthService"
 import { RecommendationIssueService } from "@maple/backend/services/errors/RecommendationIssueService"
 import { ScrapeTargetsService } from "@maple/backend/services/integrations/ScrapeTargetsService"
+import { ScrapeTargetRuntimeService } from "@maple/backend/services/integrations/ScrapeTargetRuntimeService"
 import { V2TransportErrorBoundaryLive } from "./error-envelope"
 import {
 	ApiV2RateLimiterAllowAllLayer,
@@ -44,8 +53,7 @@ import { compiledQueryOf } from "@maple/query-engine/execution"
  * exercised with fetch Requests exactly as a client would.
  */
 
-const createdDbs: TestDb[] = []
-afterEach(() => cleanupTestDbs(createdDbs))
+const freshDb = useFreshTestDb()
 
 const testConfig = () =>
 	ConfigProvider.layer(
@@ -76,11 +84,6 @@ const warehouseStub = makeWarehouseServiceStub({
 
 /** PlanetScale integrations are only reached by `planetscale` targets. */
 const planetScaleStubs = Layer.mergeAll(
-	Layer.succeed(PlanetScaleDiscoveryService, {
-		discover: die,
-		lastError: () => Effect.succeed(null),
-		invalidate: () => Effect.void,
-	}),
 	Layer.succeed(PlanetScaleOAuthService, {
 		startConnect: die,
 		completeConnect: die,
@@ -105,14 +108,27 @@ const planetScaleStubs = Layer.mergeAll(
 	}),
 )
 
-const makeHarness = () => {
-	const testDb = createTestDb(createdDbs)
+const makeHarness = (options?: { readonly onProbe?: (orgId: OrgId, targetId: ScrapeTargetId) => void }) => {
+	const testDb = freshDb()
+	const audit = makeMemoryAuditLog()
 	const envLive = Env.layer.pipe(Layer.provide(testConfig()))
 	const warehouseLive = Layer.succeed(WarehouseQueryService, warehouseStub)
-	const scrapeTargetsLive = Layer.effect(ScrapeTargetsService, ScrapeTargetsService.make).pipe(
-		Layer.provide(FetchHttpClient.layer),
-		Layer.provide(planetScaleStubs),
-	)
+	const scrapeTargetsLive = ScrapeTargetsService.layer
+	const scrapeTargetRuntimeLive = Layer.effect(
+		ScrapeTargetRuntimeService,
+		Effect.gen(function* () {
+			const base = yield* ScrapeTargetRuntimeService.make
+			const onProbe = options?.onProbe
+			if (onProbe === undefined) return base
+			return {
+				...base,
+				probe: (orgId, targetId) =>
+					Effect.sync(() => onProbe(orgId, targetId)).pipe(
+						Effect.andThen(base.probe(orgId, targetId)),
+					),
+			}
+		}),
+	).pipe(Layer.provide(FetchHttpClient.layer), Layer.provide(planetScaleStubs))
 	const servicesLive = Layer.mergeAll(
 		ApiKeysService.layer,
 		AuthService.layer,
@@ -124,6 +140,7 @@ const makeHarness = () => {
 			Layer.provide(warehouseLive),
 		),
 		scrapeTargetsLive,
+		scrapeTargetRuntimeLive,
 	).pipe(Layer.provideMerge(Layer.mergeAll(envLive, testDb.layer)))
 
 	const routes = HttpApiBuilder.layer(
@@ -160,7 +177,7 @@ const makeHarness = () => {
 		Layer.provide(V2TransportErrorBoundaryLive),
 		Layer.provide(Phase1ResourceStubsLayer),
 		Layer.provideMerge(ApiAuthorizationV2Live),
-		Layer.provideMerge(AuditLogService.layerMemory),
+		Layer.provideMerge(Layer.succeed(AuditLogService, audit)),
 		Layer.provideMerge(ApiV2RateLimiterAllowAllLayer),
 		Layer.provideMerge(servicesLive),
 	)
@@ -232,10 +249,10 @@ const makeHarness = () => {
 		const internalId = decodePublicId("scrp", publicId)
 		if (internalId === null) throw new Error(`Invalid scrape target public ID: ${publicId}`)
 		const targetId = Schema.decodeSync(ScrapeTargetId)(internalId)
-		const now = Date.now()
+		const now = DateTime.nowUnsafe().epochMilliseconds
 		return runtime.runPromise(
 			Effect.gen(function* () {
-				const service = yield* ScrapeTargetsService
+				const service = yield* ScrapeTargetRuntimeService
 				yield* service.recordScrapeResults(
 					Array.from({ length: count }, (_, index) => ({
 						targetId,
@@ -259,6 +276,7 @@ const makeHarness = () => {
 
 	return {
 		request,
+		auditEntries: () => Effect.runPromise(audit.list(ORG, { limit: 100, offset: 0 })),
 		bootstrapKey,
 		bootstrapOtherOrgKey,
 		bootstrapMemberKey,
@@ -606,6 +624,17 @@ describe("v2 ingest_keys over HTTP", () => {
 		})
 		expect(rolledPrivate.status).toBe(200)
 		expect(rolledPrivate.body.private_key).not.toBe(initial.body.private_key)
+
+		const auditEntries = await harness.auditEntries()
+		expect(Arr.map(auditEntries, (entry) => entry.action).sort()).toEqual([
+			"ingest_key.private_read",
+			"ingest_key.rolled",
+			"ingest_key.rolled",
+		])
+		const readEntry = Arr.findFirst(auditEntries, (entry) => entry.action === "ingest_key.private_read")
+		expect(readEntry._tag === "Some" && readEntry.value.actorLabel).toBe("config-test")
+		expect(JSON.stringify(auditEntries)).not.toContain(initial.body.private_key)
+		expect(JSON.stringify(auditEntries)).not.toContain(rolledPrivate.body.private_key)
 		await harness.dispose()
 	})
 
@@ -915,6 +944,43 @@ describe("v2 scrape_targets over HTTP", () => {
 			recovery: "reconnect",
 		})
 		expect(JSON.stringify(response.body)).not.toContain("discovery_config_json")
+		await harness.dispose()
+	})
+
+	it("fires exactly one initial probe on POST /v2/scrape_targets, including disabled targets", async () => {
+		const probedTargets: Array<{ readonly orgId: string; readonly targetId: string }> = []
+		const harness = makeHarness({
+			onProbe: (orgId, targetId) => {
+				probedTargets.push({ orgId, targetId })
+			},
+		})
+		const key = await harness.bootstrapKey()
+
+		const enabled = await harness.request("POST", "/v2/scrape_targets", {
+			token: key.secret,
+			body: {
+				name: "api probed enabled",
+				url: "https://example.com:1/metrics",
+				target_type: "prometheus",
+			},
+		})
+		expect(enabled.status).toBe(200)
+
+		const disabled = await harness.request("POST", "/v2/scrape_targets", {
+			token: key.secret,
+			body: {
+				name: "api probed disabled",
+				url: "https://example.com:1/metrics-disabled",
+				target_type: "prometheus",
+				enabled: false,
+			},
+		})
+		expect(disabled.status).toBe(200)
+
+		expect(probedTargets).toEqual([
+			{ orgId: "org_config_e2e", targetId: decodePublicId("scrp", enabled.body.id) },
+			{ orgId: "org_config_e2e", targetId: decodePublicId("scrp", disabled.body.id) },
+		])
 		await harness.dispose()
 	})
 })

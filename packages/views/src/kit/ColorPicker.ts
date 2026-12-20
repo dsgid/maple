@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component, Mount } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import { Component, Mount } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import { Array as Arr, Schema } from "effect"
 import {
@@ -16,7 +14,7 @@ import {
 	TRIGGER,
 	triggerIdOf,
 	WHITE,
-} from "../ui/color-picker.helpers"
+} from "./color-picker.helpers"
 import { Input } from "./Input"
 import { styleText } from "./style-text"
 
@@ -24,7 +22,7 @@ import { styleText } from "./style-text"
 // `../ui/color-picker` draws it. The popup is a native `popover`, so the browser owns open, close,
 // Escape and presses outside; the mount owns the picker's HSV, drags, arrow keys and hex field.
 
-export { hexToHsv, type Hsv, hsvToHex, normalizeHex } from "../ui/color-hsv"
+export { hexToHsv, type Hsv, hsvToHex, normalizeHex } from "./color-hsv"
 
 /** The popup's drags, keys, hex field and presets, and its placement under the swatch while open. */
 export const TrackColorPicker = Mount.makeStream(
@@ -97,7 +95,10 @@ export const ColorPicker = <M>(h: Html.H<M>, options: ColorPickerOptions<M>) => 
 				.children(
 					h.span.attrs({
 						class: "block size-full rounded-xs",
-						style: styleText({ "background-color": options.value }),
+						style: styleText({
+							"--color-picker-color": options.value,
+							"background-color": "var(--color-picker-color)",
+						}),
 					}),
 				),
 			h.div
@@ -164,7 +165,10 @@ export const ColorPicker = <M>(h: Html.H<M>, options: ColorPickerOptions<M>) => 
 											type: "button",
 											"aria-label": preset,
 											class: PRESET,
-											style: styleText({ "background-color": preset }),
+											style: styleText({
+												"--color-picker-color": preset,
+												"background-color": "var(--color-picker-color)",
+											}),
 											"data-color-picker-preset": preset,
 										}),
 									),

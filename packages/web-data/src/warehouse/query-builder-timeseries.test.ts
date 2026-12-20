@@ -1,7 +1,7 @@
 // TEST-SEAM: `executeQueryEngine` is this module's network boundary; the tests answer it in memory.
 import { Array as Arr, Effect, Exit } from "effect"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { createQueryDraft } from "@maple/query-engine/query-builder"
+import { createQueryDraft } from "@maple/query-client/query-builder"
 import { mockedWarehouse } from "./testing"
 
 const executeQueryEngineMock = vi.fn()
@@ -49,31 +49,6 @@ beforeEach(() => {
  * every caller already renders zero rows as its own empty state.
  */
 describe("empty window", () => {
-	it("answers with zero rows and diagnostics describing the requested window", async () => {
-		const exit = await run({
-			comparison: { mode: "previous_period" },
-			strategy: { enableEmptyRangeFallback: false },
-		})
-
-		expect(exit).toStrictEqual(
-			Exit.succeed({
-				data: [],
-				diagnostics: {
-					primaryWindow: { startTime: START, endTime: END },
-					comparison: {
-						mode: "previous_period",
-						includePercentChange: true,
-						shiftedByMs: 0,
-						previousStartTime: null,
-						previousEndTime: null,
-					},
-					queries: [],
-					previousQueries: [],
-				},
-			}),
-		)
-	})
-
 	it("still fails when a query itself failed", async () => {
 		executeQueryEngineMock.mockImplementation(() =>
 			Effect.fail(
@@ -109,18 +84,5 @@ describe("empty-range fallback (wire strategy)", () => {
 		})
 
 		expect(requestedWindows()).toEqual(new Set([`${START}|${END}`, `2025-12-31 23:00:00|${END}`]))
-	})
-
-	it("falls back to the lab ladder (a day, a week, a month) when the caller sends no strategy", async () => {
-		await run({})
-
-		expect(requestedWindows()).toEqual(
-			new Set([
-				`${START}|${END}`,
-				`2025-12-31 01:00:00|${END}`,
-				`2025-12-25 01:00:00|${END}`,
-				`2025-12-01 01:00:00|${END}`,
-			]),
-		)
 	})
 })

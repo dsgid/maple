@@ -59,7 +59,7 @@ Maple stores span status codes as title-case strings. Maple's ingest converts th
 
 Set status through your SDK's status API. You don't need to convert anything yourself.
 
-Title case matters when you filter or write queries. `StatusCode = 'Error'` matches. Uppercase (`ERROR`) or lowercase (`error`) variants match zero rows.
+Title case matters when you write SQL. `StatusCode = 'Error'` matches. Uppercase (`ERROR`) or lowercase (`error`) variants match zero rows. The **Advanced filter** keys `status.code` and `span.kind` accept any casing: `status.code = error` matches.
 
 Only spans with status `Error` appear in error analytics.
 
@@ -148,7 +148,7 @@ users:  GET /v1/users  (span.kind=Server, parent_span_id=a1)
                             └──> draws an edge api → users
 ```
 
-`peer.service` does not draw edges. If the callee is not instrumented, or the caller drops `traceparent`, no edge is drawn. The call shows up at most as an external dependency on the caller's **Dependencies** tab (see rule 3).
+`peer.service` does not draw map edges. If the callee is not instrumented, or the caller drops `traceparent`, no edge is drawn. The call shows up at most as an external dependency on the caller's **Dependencies** tab (see rule 3).
 
 ### 2. Database nodes
 
@@ -165,28 +165,30 @@ Without `db.system.name`, the call is treated as an external HTTP or other depen
 
 Other outbound `Client` and `Producer` spans become external dependencies. They are listed on the calling service's **Dependencies** tab, not drawn on the map. Maple names each one from these attributes:
 
-| Call type   | Attributes                                       | Dependency name                            |
-| ----------- | ------------------------------------------------ | ------------------------------------------ |
-| Messaging   | `messaging.system`, `messaging.destination.name` | Destination name, or the system if missing |
-| RPC         | `rpc.system`, `rpc.service`                      | `rpc.service`, or the system if missing    |
-| HTTP, other | `server.address`                                 | Host                                       |
+| Call type   | Attributes                                       | Dependency name                                        |
+| ----------- | ------------------------------------------------ | ------------------------------------------------------ |
+| Messaging   | `messaging.system`, `messaging.destination.name` | Destination name, or the system if missing             |
+| RPC         | `rpc.system.name`, `rpc.method`                  | Service part of `rpc.method`, or the system if missing |
+| HTTP, other | `server.address`, `url.full`, `peer.service`     | Host, or `peer.service` when the span has no host      |
 
-HTTP client instrumentation sets `server.address` automatically.
+HTTP client instrumentation sets `server.address` automatically. Without it, Maple reads the host from `net.peer.name`, `http.host`, then `url.full`. A port is dropped, so `api.example.com:443` and `api.example.com` are one dependency. The older `rpc.system` and `rpc.service` are also accepted. A JSON-RPC call is named by `rpc.service` or by its system, because its methods (`tools/call`) hold no service. Set `peer.service` on a client span that has none of these, such as a call made through an SDK that hides the transport, and it becomes the dependency name.
 
 ### 4. Pick canonical names
 
-Keep `db.system.name`, `messaging.system` and `rpc.system` values spelled the same across services. If one service emits `db.system.name=postgresql` and another emits `PostgreSQL`, they become separate database nodes. Use the OpenTelemetry well-known values where one exists.
+Keep `messaging.system`, `rpc.system.name` and `peer.service` values spelled the same across services. If one service emits `messaging.system=kafka` and another emits `Kafka`, they become separate dependencies. Use the OpenTelemetry well-known values where one exists.
+
+Database systems are the exception. Maple lowercases `db.system.name` and folds the older values into the current ones, so `PostgreSQL`, `postgres` and `postgresql`, or `mssql` and `microsoft.sql_server`, are one node.
 
 ## Database queries
 
 Besides the service map, these attributes drive the log chips and the AI error-debug prompt context.
 
-| Attribute                                   | What Maple does with it                                                                                         |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `db.system.name` (legacy `db.system`)       | Scored 70 in log chips; with `db.namespace`, keys the service map database node; toned `emphasis` in log chips. |
-| `db.namespace`                              | Names the database node on the service map.                                                                     |
-| `db.query.text` (legacy `db.statement`)     | Scored 70; rendered in span detail; included as context in the error-debug prompt.                              |
-| `db.operation.name` (legacy `db.operation`) | Scored 70 (for example `"SELECT"`, `"INSERT"`).                                                                 |
+| Attribute                                   | What Maple does with it                                                                                    |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `db.system.name` (legacy `db.system`)       | Scored 70 in log chips; with `db.namespace`, keys the service map database node; highlighted in log chips. |
+| `db.namespace`                              | Names the database node on the service map.                                                                |
+| `db.query.text` (legacy `db.statement`)     | Scored 70; rendered in span detail; included as context in the error-debug prompt.                         |
+| `db.operation.name` (legacy `db.operation`) | Scored 70 (for example `"SELECT"`, `"INSERT"`).                                                            |
 
 ## Caching
 
@@ -211,7 +213,7 @@ These attributes drive the error banner in the log detail panel and the highest-
 | `error.message`     | Same as `exception.message` (legacy fallback).                       |
 | `error.type`        | Same as `exception.type` (legacy fallback).                          |
 
-Any attribute matching `exception.*` scores 100 (top of the log chips) and is toned `crit` (red).
+Any attribute matching `exception.*` scores 100 (top of the log chips) and is highlighted in red.
 
 If the message runs past 3 lines or 160 characters, the banner collapses by default and shows a **Show more** toggle.
 
@@ -222,9 +224,9 @@ For gRPC and other RPC frameworks.
 | Attribute              | What Maple does with it                                                     |
 | ---------------------- | --------------------------------------------------------------------------- |
 | `rpc.system`           | Names RPC dependencies when `rpc.service` is missing.                       |
-| `rpc.service`          | Scored 68 in log chips; toned `emphasis`. Names RPC dependencies.           |
-| `rpc.method`           | Scored 68; toned `emphasis`.                                                |
-| `rpc.grpc.status_code` | Scored 90 (just below HTTP status). Non-zero values are toned `crit` (red). |
+| `rpc.service`          | Scored 68 in log chips (highlighted). Names RPC dependencies.               |
+| `rpc.method`           | Scored 68 in log chips (highlighted).                                       |
+| `rpc.grpc.status_code` | Scored 90 (just below HTTP status). Non-zero values are highlighted in red. |
 
 ## User identity
 
@@ -240,14 +242,14 @@ These attributes promote user and customer context to the log chips, so it's vis
 
 `SeverityText` drives the per-row text color in the log list and the trace detail timeline.
 
-| SeverityText | SeverityNumber | Color theme    |
-| ------------ | -------------- | -------------- |
-| `TRACE`      | 1-4            | severity-trace |
-| `DEBUG`      | 5-8            | severity-debug |
-| `INFO`       | 9-12           | severity-info  |
-| `WARN`       | 13-16          | severity-warn  |
-| `ERROR`      | 17-20          | severity-error |
-| `FATAL`      | 21-24          | severity-fatal |
+| SeverityText | SeverityNumber | Display treatment            |
+| ------------ | -------------- | ---------------------------- |
+| `TRACE`      | 1-4            | Muted gray                   |
+| `DEBUG`      | 5-8            | Subtle secondary             |
+| `INFO`       | 9-12           | Standard neutral             |
+| `WARN`       | 13-16          | Amber warning                |
+| `ERROR`      | 17-20          | Red error + detail banner    |
+| `FATAL`      | 21-24          | Red critical + detail banner |
 
 `ERROR` and `FATAL` severities also show the error banner at the top of the log detail panel.
 
@@ -310,7 +312,7 @@ Common aliases are folded together (`node`/`nodejs`, `go`/`golang`). Keep the va
 
 ## Filter aliases
 
-In Maple's WHERE-clause search bar (trace list, log search, dashboard widgets), you can type a short alias and it resolves to the canonical attribute:
+In Maple's WHERE-clause **Advanced filter** (`F` on the trace list and log explorer, plus dashboard widgets), you can type a short alias and it resolves to the canonical attribute:
 
 | Alias                | Resolves to                                       |
 | -------------------- | ------------------------------------------------- |
@@ -367,7 +369,7 @@ Resource attributes appear in chips only if they're in the promoted set (`deploy
 
 ## Metrics
 
-Maple accepts OTLP metrics at `/v1/metrics`: sums (counters), gauges, histograms and exponential histograms. Summary data points are not supported and are dropped at ingest.
+Maple accepts OTLP metrics at `/v1/metrics`: sums (counters), gauges, histograms and exponential histograms. A Summary is stored as two sums, `<name>_count` and `<name>_sum`, and a gauge named `<name>` with a `quantile` attribute. [Maple Local](/docs/local-mode) drops Summary points.
 
 Every unique combination of attribute values on a metric is its own time series. Keep IDs, raw URLs and other unbounded values off metric attributes; the [metric cardinality guide](/guides/metric-cardinality) shows how to find and fix them.
 
@@ -376,3 +378,10 @@ For exact RED (rate, error, duration) metrics alongside sampled traces, derive m
 ## Data retention
 
 How long each signal is kept depends on your plan. See [Retention](/docs/reference/retention).
+
+## Next steps
+
+- [Instrument your application](/docs/instrumentation): OpenTelemetry setup guides by language and runtime.
+- [Traces](/docs/explore/traces): filter traces using canonical attributes and aliases.
+- [Service map](/docs/explore/service-map): how `db.system.name` and trace context build the dependency graph.
+- [Redaction and privacy](/docs/ingestion/redaction): scrub sensitive attributes before export.

@@ -1,5 +1,5 @@
-import { Clock, Effect, Schema, Array as Arr } from "effect"
-import { formatWarehouseDateTime } from "@maple/query-engine"
+import { Number as Num, Clock, Effect, Schema, Array as Arr } from "effect"
+import { formatWarehouseDateTime } from "@maple/query-client"
 import {
 	DeploymentEnvironment,
 	ReleasesListRequest,
@@ -7,17 +7,17 @@ import {
 	ServiceNamespace,
 	type ReleaseRow,
 } from "@maple/domain/http"
-import { MapleInternalHttp } from "./warehouse-services"
 import { toEnvFilter } from "./custom-charts"
 import { toIsoBucket } from "./timeseries-utils"
-import { WarehouseDateTimeString, decodeInput, runWarehouseQuery } from "./effect-utils"
+import { WarehouseDateTimeString, decodeInput } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
 
 const dateTimeString = WarehouseDateTimeString
 
-const DEFAULT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+const DEFAULT_WINDOW_MS = Num.multiply(Num.multiply(Num.multiply(Num.multiply(7, 24), 60), 60), 1000)
 
 const defaultWindow = (nowMs: number) => ({
-	startTime: formatWarehouseDateTime(nowMs - DEFAULT_WINDOW_MS),
+	startTime: formatWarehouseDateTime(Num.subtract(nowMs, DEFAULT_WINDOW_MS)),
 	endTime: formatWarehouseDateTime(nowMs),
 })
 
@@ -65,19 +65,16 @@ const getReleasesEffect = Effect.fn("QueryEngine.getReleases")(function* ({
 	const startTime = input.startTime ?? fallback.startTime
 	const endTime = input.endTime ?? fallback.endTime
 
-	const result = yield* runWarehouseQuery("releasesList", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.releasesList({
-				payload: new ReleasesListRequest({
-					startTime,
-					endTime,
-					environments: toEnvFilter(input.environments),
-					namespaces: input.namespaces,
-					services: input.services,
-					excludedEnvironments: toEnvFilter(input.excludedEnvironments),
-				}),
-			})
+	const result = yield* runInternalHttp("releasesList", (client) =>
+		client.queryEngine.releasesList({
+			payload: new ReleasesListRequest({
+				startTime,
+				endTime,
+				environments: toEnvFilter(input.environments),
+				namespaces: input.namespaces,
+				services: input.services,
+				excludedEnvironments: toEnvFilter(input.excludedEnvironments),
+			}),
 		}),
 	)
 

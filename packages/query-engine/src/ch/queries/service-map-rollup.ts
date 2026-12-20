@@ -12,17 +12,22 @@
 // test in `service-map.test.ts` asserts the alias set — so rows flow straight
 // into `ingest` with no reshaping.
 
-import { Schema, Effect, Array as Arr } from "effect"
+import { Number as Num, Schema, Effect, Array as Arr } from "effect"
 import type { CompiledQuery } from "@maple-dev/effect-orm/clickhouse"
 import { compile } from "@maple-dev/effect-orm/clickhouse"
 import { utcAsWireString } from "./utc-bridge"
 import * as CH from "@maple-dev/effect-orm/expr"
 import { param } from "@maple-dev/effect-orm/clickhouse"
 import { from, fromQuery } from "@maple-dev/effect-orm/clickhouse"
-import { OrgId } from "@maple/domain"
+import { OrgId } from "@maple/primitives"
 import * as Datasources from "@maple/domain/tinybird/datasources"
 import { orgIdParam, utcSecondsParam } from "../tables"
 import { deploymentEnvExpr } from "@maple/domain/tinybird/semconv-renames"
+import {
+	EXTERNAL_TARGET_HOST_PRESENT_SQL,
+	EXTERNAL_TARGET_HOST_SQL,
+} from "@maple/domain/tinybird/external-edge-sql"
+import * as T from "@maple-dev/effect-orm/clickhouse"
 import { serviceMapEdgeJoinQuery } from "./service-map"
 import { CHNumber } from "../schema"
 import type { QueryBuilderError } from "@maple-dev/effect-orm/clickhouse"
@@ -42,7 +47,7 @@ export const serviceMapRollupCandidateHours = (
 	currentHourMs: number,
 ): ReadonlyArray<number> => {
 	const hours: number[] = []
-	for (let h = oldestHourMs; h < currentHourMs; h += SERVICE_MAP_ROLLUP_HOUR_MS) hours.push(h)
+	for (let h = oldestHourMs; h < currentHourMs; h = Num.sum(h, SERVICE_MAP_ROLLUP_HOUR_MS)) hours.push(h)
 	return hours
 }
 
@@ -50,7 +55,8 @@ export const serviceMapRollupCandidateHours = (
 export const serviceMapHourSet = (rows: ReadonlyArray<ServiceMapEdgesExistingHour>): ReadonlySet<number> =>
 	new Set(Arr.map(rows, (row) => row.hourTs))
 
-const hasHour = (hours: ReadonlySet<number>, hourMs: number): boolean => hours.has(Math.floor(hourMs / 1000))
+const hasHour = (hours: ReadonlySet<number>, hourMs: number): boolean =>
+	hours.has(Math.floor(Num.divideUnsafe(hourMs, 1000)))
 
 /** Candidates not yet sealed in `service_map_edges_hourly`. */
 export const serviceMapRollupMissingHours = (
@@ -70,7 +76,7 @@ export const serviceMapResolutionRepairHours = (
 export const serviceMapRollupHourParams = (orgId: OrgId, hourMs: number): ServiceMapEdgesRollupParams => ({
 	orgId,
 	hourStart: formatWarehouseDateTime(hourMs),
-	hourEnd: formatWarehouseDateTime(hourMs + SERVICE_MAP_ROLLUP_HOUR_MS),
+	hourEnd: formatWarehouseDateTime(Num.sum(hourMs, SERVICE_MAP_ROLLUP_HOUR_MS)),
 })
 
 /** Params for the existing-hours probes over `[oldestHourMs, currentHourMs)`. */
@@ -213,14 +219,18 @@ export function serviceMapEdgesRollupSQL(
 	)
 }
 
-// Emits one row per resolved `(SourceService, parent.server.address) →
-// child.ServiceName` triple per hour. Used by `serviceExternalEdgesSQL`'s
-// LEFT ANTI JOIN to suppress internal-service HTTP overlap from the
-// Dependencies tab's "external" view.
+// Emits one row per resolved `(SourceService, parent host) → child.ServiceName`
+// triple per hour. Used by `serviceExternalEdgesSQL`'s anti-join to suppress
+// internal-service HTTP overlap from the Dependencies tab's "external" view.
+//
+// The parent host is `EXTERNAL_TARGET_HOST_SQL`, the text the external edge
+// view names an `http` target with: a call named by `net.peer.name` or a URL
+// resolves under the same string it is listed under. `ParentServerAddress`
+// keeps its column name; it holds that host.
 //
 // Reads raw `traces` (not `service_map_spans`) because the projection MV
-// doesn't carry SpanAttributes; we need `server.address` on the parent. Runs
-// once per completed hour from `ServiceMapRollupService.processOrg`.
+// doesn't carry SpanAttributes; the host is derived from them. Runs once per
+// completed hour from `ServiceMapRollupService.processOrg`.
 
 /** One resolved address-to-service mapping bucket — mirrors the columns of
  * `service_address_resolutions_hourly`. */
@@ -237,7 +247,7 @@ export function serviceMapResolutionsRollupSQL(
 	params: ServiceMapEdgesRollupParams,
 ): Effect.Effect<CompiledQuery<ServiceAddressResolutionsHourlyOutput>, QueryBuilderError> {
 	// Parent side: Client/Producer spans, projecting just what the join + outer
-	// SELECT needs. The map lookups (`server.address`, `deployment.environment`)
+	// SELECT needs. The map lookups (the host, `deployment.environment`)
 	// happen here so the outer query reads them as plain columns instead of
 	// re-evaluating the map per output row.
 	const parents = from(Datasources.traces)
@@ -247,7 +257,7 @@ export function serviceMapResolutionsRollupSQL(
 			TraceId: $.TraceId,
 			SpanId: $.SpanId,
 			ServiceName: $.ServiceName,
-			ServerAddress: $.SpanAttributes.get("server.address"),
+			ServerAddress: CH.rawExpr(EXTERNAL_TARGET_HOST_SQL, T.string),
 			DeploymentEnv: deploymentEnvExpr($.ResourceAttributes),
 		}))
 		.where(($) => [
@@ -255,7 +265,9 @@ export function serviceMapResolutionsRollupSQL(
 			$.Timestamp.gte(param.dateTime("hourStart")),
 			$.Timestamp.lt(param.dateTime("hourEnd")),
 			$.OrgId.eq(orgIdParam),
-			$.SpanAttributes.get("server.address").neq(""),
+			// Key presence first: the URL patterns then run only on spans that can name a host.
+			CH.rawCond(EXTERNAL_TARGET_HOST_PRESENT_SQL),
+			CH.rawCond(`${EXTERNAL_TARGET_HOST_SQL} != ''`),
 		])
 
 	// Child side: Server/Consumer spans. Only the columns needed to JOIN on

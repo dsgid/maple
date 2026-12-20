@@ -1,0 +1,82 @@
+// Cloudflare on the detail page: its header actions, the multi-account disconnect, and the popup
+// attempt and close the card hears through its props.
+import { Component } from "effect/ui"
+import { Array as Arr, Effect } from "effect"
+import { expect, it } from "vitest"
+import { ShowToast } from "../../../app-requests"
+
+import { FAILURE } from "../detail/piece-states"
+
+import { CompleteOAuthReturn, DisconnectIntegration, TrackIntegration } from "../detail/detail-commands"
+import { button, givenHub, givenHubStory, run } from "../hub-scene"
+import { ALL_ABSENT } from "../hub-states"
+import { IntegrationsHubMessage as Msg, RetryStatuses } from "../hub-messages"
+import { CF_LIVE, CF_MULTI } from "./cloudflare-fixtures-data"
+
+it("Cloudflare on the detail page", async () => {
+	// a connected grant offers Reconnect and Disconnect in the header; several accounts, Disconnect all
+	await expect(
+		run(
+			Effect.gen(function* () {
+				const s = yield* givenHub({
+					statuses: { ...ALL_ABSENT, cloudflare: { ok: CF_LIVE } },
+					integration: "cloudflare",
+				})
+				s.expect(button("Reconnect")).toExist()
+				s.expect(button("Disconnect")).toExist()
+				const t = yield* givenHub({
+					statuses: { ...ALL_ABSENT, cloudflare: { ok: CF_MULTI } },
+					integration: "cloudflare",
+				})
+				t.expect(button("Disconnect all")).toExist()
+			}),
+		),
+	).resolves.toBeUndefined()
+
+	// disconnecting several accounts removes every one, and tracks it as Cloudflare
+	await expect(
+		run(
+			Effect.gen(function* () {
+				const s = yield* givenHubStory({
+					statuses: { ...ALL_ABSENT, cloudflare: { ok: CF_MULTI } },
+					integration: "cloudflare",
+				})
+				s.resolve(CompleteOAuthReturn, null)
+				s.send(Msg.ClickedDisconnect())
+				s.send(Msg.ConfirmedDisconnect()).expectExact(DisconnectIntegration)
+				expect(s.pending[0]?.command.args).toEqual({ integration: "cloudflare-multi" })
+				s.resolve(DisconnectIntegration, "cloudflare-multi")
+				expect(Arr.map(s.pending, (pending) => pending.command.args)).toEqual([
+					{ type: "success", title: "Cloudflare accounts disconnected", description: "" },
+					{ event: "integration_disconnected", provider: "cloudflare" },
+					{ names: ["cloudflare"] },
+				])
+				s.resolve(ShowToast, Component.noop)
+				s.resolve(TrackIntegration, Component.noop)
+				s.resolve(RetryStatuses, Component.noop)
+			}),
+		),
+	).resolves.toBeUndefined()
+	await expect(
+		run(
+			Effect.gen(function* () {
+				const s = yield* givenHubStory({
+					statuses: { ...ALL_ABSENT, cloudflare: { ok: CF_LIVE } },
+					integration: "cloudflare",
+				})
+				s.resolve(CompleteOAuthReturn, null)
+				s.send(Msg.ClickedDisconnect())
+				s.send(Msg.ConfirmedDisconnect()).expectExact(DisconnectIntegration)
+				expect(s.pending[0]?.command.args).toEqual({ integration: "cloudflare" })
+				s.fail(DisconnectIntegration, FAILURE).expectExact(
+					ShowToast.make({
+						type: "error",
+						title: "Couldn't disconnect Cloudflare",
+						description: FAILURE.message,
+					}),
+				)
+				s.resolve(ShowToast, Component.noop)
+			}),
+		),
+	).resolves.toBeUndefined()
+})

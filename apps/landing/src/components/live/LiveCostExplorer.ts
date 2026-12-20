@@ -1,7 +1,7 @@
 // Effect UI is a public preview: every API is experimental by design here.
 // @effect-diagnostics experimentalApiUsage:off
-import { Command, Component, Mount, UiSchema, type View } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Command, Component, Mount, UiSchema, type View } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { currencyUnit, formatPercent } from "@maple/ui/lib/format"
 import { cn } from "@maple/ui/lib/utils"
 import { BAR_CHART_TOKENS, BarChart } from "@maple/views/kit/charts/BarChart"
@@ -9,8 +9,8 @@ import * as Chart from "@maple/views/kit/charts/Chart"
 import { ResolveThemeColors, ThemeColors } from "@maple/views/kit/charts/ChartEnv"
 import { styleText } from "@maple/views/kit/style-text"
 import { ariaSort } from "@maple/views/kit/Table"
-import { tableRowLinkStyles } from "@maple/views/ui/table.styles"
-import { Array as Arr, Effect, Option, Schema } from "effect"
+import { tableRowLinkStyles } from "@maple/views/kit/table.styles"
+import { Number as Num, Array as Arr, Effect, Option, Schema } from "effect"
 import { makeIsland } from "../../effect-island/island"
 import {
 	type BreakdownRow,
@@ -140,7 +140,7 @@ const figures = (h: H, data: CostView) =>
 			tile(h, [
 				StatFigure(h, {
 					label: "Change",
-					value: formatMoneyChange(data.cost - data.previousCost),
+					value: formatMoneyChange(Num.subtract(data.cost, data.previousCost)),
 					caption: HStack(h, { gap: "1.5", as: "span", inline: true }).children(
 						Delta(h, { current: data.cost, previous: data.previousCost, invert: true }),
 						`against the ${DAYS} days before`,
@@ -151,7 +151,7 @@ const figures = (h: H, data: CostView) =>
 			tile(h, [
 				StatFigure(h, {
 					label: "Average per day",
-					value: formatMoney(data.cost / DAYS),
+					value: formatMoney(Num.divideUnsafe(data.cost, DAYS)),
 					caption: "Per UTC day",
 					size: "md",
 				}),
@@ -202,10 +202,10 @@ const preview = (h: H, data: CostView) => {
 	const totals = Arr.map(data.chartRows, (row) =>
 		Arr.reduce(data.seriesColors, 0, (sum, [name]) => {
 			const point = row[name]
-			return sum + (typeof point === "number" ? point : 0)
+			return Num.sum(sum, typeof point === "number" ? point : 0)
 		}),
 	)
-	const max = Math.max(1, ...totals)
+	const max = Num.ReducerMax.combineAll([1, ...totals])
 	return h.div
 		.class("absolute inset-0 flex items-end gap-1 pt-2 pb-14 pl-12 pr-1")
 		.attr("aria-hidden", "true")
@@ -225,7 +225,7 @@ const preview = (h: H, data: CostView) => {
 							return h.div.attr(
 								"style",
 								styleText({
-									height: `${((typeof point === "number" ? point : 0) / max) * 100}%`,
+									height: `${Num.multiply(Num.divideUnsafe(typeof point === "number" ? point : 0, max), 100)}%`,
 									"background-color": color,
 								}),
 							)
@@ -352,14 +352,16 @@ const row = (h: H, model: LiveCostExplorerModel, data: CostView, entry: Breakdow
 				),
 			),
 			NumericTableCell(h).children(formatMoney(entry.cost)),
-			NumericTableCell(h, ROOMY).children(formatPercent(entry.cost / data.cost, { floor: 0.001 })),
+			NumericTableCell(h, ROOMY).children(
+				formatPercent(Num.divideUnsafe(entry.cost, data.cost), { floor: 0.001 }),
+			),
 			NumericTableCell(h, ROOMY).children(
 				Typography(h, { tone: "muted" }).children(formatMoney(entry.previousCost)),
 			),
 			NumericTableCell(h, LAST).children(
 				HStack(h, { gap: "2", justify: "end" }).children(
 					Typography(h, { className: "hidden md:inline" }).children(
-						formatMoneyChange(entry.cost - entry.previousCost),
+						formatMoneyChange(Num.subtract(entry.cost, entry.previousCost)),
 					),
 					Delta(h, {
 						current: entry.cost,

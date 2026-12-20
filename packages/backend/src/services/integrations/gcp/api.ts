@@ -22,6 +22,8 @@ import {
 } from "@maple/domain/gcp-metrics"
 import type { GcpConnectorId, GcpProjectId } from "@maple/primitives"
 import {
+	Number as Num,
+	DateTime,
 	Duration,
 	Effect,
 	Layer,
@@ -172,8 +174,8 @@ const googleDetailOf = (parsed: unknown) => {
 
 const googleDetail = (body: string) => googleDetailOf(Option.getOrNull(decodeJsonBody(body)))
 
-// The SDK keeps the envelope's gRPC `status` (or `code` on an unmapped status), `message` and
-// `details`; the same reading applies to them as to a whole body.
+// The SDK's status classes keep the parsed envelope as `body`; read it as a whole body. Other
+// errors keep the gRPC `status` (or `code` on an unmapped status), `message` and `details`.
 const decodeSdkRefusal = Schema.decodeUnknownOption(
 	Schema.Struct({
 		status: Schema.optionalKey(Schema.Unknown),
@@ -182,17 +184,24 @@ const decodeSdkRefusal = Schema.decodeUnknownOption(
 		details: Schema.optionalKey(Schema.Unknown),
 	}),
 )
+const decodeSdkEnvelope = Schema.decodeUnknownOption(
+	Schema.Struct({ body: Schema.Struct({ error: Schema.Record(Schema.String, Schema.Unknown) }) }),
+)
 
 const sdkGoogleDetail = (error: VendorSdk.SdkFailure) =>
-	Option.match(decodeSdkRefusal(error), {
-		onNone: () => "||",
-		onSome: (refusal) =>
-			googleDetailOf({
-				error: {
-					status: typeof refusal.status === "string" ? refusal.status : refusal.code,
-					message: refusal.message,
-					details: refusal.details,
-				},
+	Option.match(decodeSdkEnvelope(error), {
+		onSome: ({ body }) => googleDetailOf(body),
+		onNone: () =>
+			Option.match(decodeSdkRefusal(error), {
+				onNone: () => "||",
+				onSome: (refusal) =>
+					googleDetailOf({
+						error: {
+							status: typeof refusal.status === "string" ? refusal.status : refusal.code,
+							message: refusal.message,
+							details: refusal.details,
+						},
+					}),
 			}),
 	})
 
@@ -328,7 +337,7 @@ export const fetchMapleAccessToken = Effect.fnUntraced(function* (
 	signer: Effect.Success<ReturnType<typeof importServiceAccountKey>>,
 	nowMs: number,
 ) {
-	const issuedAt = Math.floor(nowMs / 1000)
+	const issuedAt = Math.floor(Num.divideUnsafe(nowMs, 1000))
 	const assertion = yield* signJwt(
 		signer.key,
 		RS256,
@@ -338,7 +347,7 @@ export const fetchMapleAccessToken = Effect.fnUntraced(function* (
 			scope: IAM_SCOPE,
 			aud: TOKEN_URL,
 			iat: issuedAt,
-			exp: issuedAt + TOKEN_LIFETIME_SECONDS,
+			exp: Num.sum(issuedAt, TOKEN_LIFETIME_SECONDS),
 		},
 	).pipe(
 		Effect.mapError(
@@ -362,7 +371,8 @@ export const fetchMapleAccessToken = Effect.fnUntraced(function* (
 	return response.access_token
 })
 
-const ImpersonatedToken = Schema.Struct({ accessToken: Schema.RedactedFromValue(Schema.String) })
+// The SDK marks the token sensitive and hands it over already `Redacted`.
+const ImpersonatedToken = Schema.Struct({ accessToken: Schema.Redacted(Schema.String) })
 
 /** A connector's reader account, signed in. Its project pays the quota for what it reads. */
 export interface GcpReader {
@@ -395,7 +405,8 @@ export const impersonateReader = Effect.fnUntraced(function* (
 			ImpersonatedToken,
 			IamCredentials.generateAccessTokenProjectsServiceAccounts({
 				name: `projects/-/serviceAccounts/${account}`,
-				body: { scope: [READER_SCOPE], lifetime: `${TOKEN_LIFETIME_SECONDS}s` },
+				scope: [READER_SCOPE],
+				lifetime: `${TOKEN_LIFETIME_SECONDS}s`,
 			}),
 			{ method: "POST", operation: "impersonating the reader" },
 		)
@@ -468,7 +479,7 @@ export interface GcpTimeSeriesQuery {
 
 /** A point per minute; a top group's one point covers the whole window. */
 export const gcpAlignmentMs = (query: Pick<GcpTimeSeriesQuery, "group" | "startMs" | "endMs">) =>
-	query.group.top === undefined ? 60_000 : query.endMs - query.startMs
+	query.group.top === undefined ? 60_000 : Num.subtract(query.endMs, query.startMs)
 
 /**
  * One page of one metric type over `[startMs, endMs]` for everything in the scope, aligned per
@@ -493,9 +504,9 @@ export const listTimeSeriesPage = (
 		listTimeSeriesOf(query.scope)({
 			name: query.scope,
 			filter: `metric.type = "${query.metric.type}" AND resource.type = "${query.group.resourceType}"`,
-			"interval.startTime": new Date(query.startMs).toISOString(),
-			"interval.endTime": new Date(query.endMs).toISOString(),
-			"aggregation.alignmentPeriod": `${gcpAlignmentMs(query) / 1000}s`,
+			"interval.startTime": DateTime.formatIso(DateTime.makeUnsafe(query.startMs)),
+			"interval.endTime": DateTime.formatIso(DateTime.makeUnsafe(query.endMs)),
+			"aggregation.alignmentPeriod": `${Num.divideUnsafe(gcpAlignmentMs(query), 1000)}s`,
 			"aggregation.perSeriesAligner": gcpMetricAligner(query.metric),
 			"aggregation.crossSeriesReducer": query.metric.reducer,
 			"aggregation.groupByFields": [

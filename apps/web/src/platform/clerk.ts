@@ -237,6 +237,8 @@ export interface ClerkGlobal extends ClerkResources {
 	readonly unmountTaskSetupMFA: (element: HTMLDivElement) => void
 	readonly setActive: (params: { readonly organization: string | null }) => Promise<void>
 	readonly signOut: () => Promise<void>
+	/** Adds the development instance's browser token to a cross-origin URL; production returns it as is. */
+	readonly buildUrlWithAuth?: (url: string) => string
 	/** Clerk's re-verification modal, what `useReverification` opens (absent on a stub). */
 	readonly __internal_openReverification?: (props: {
 		readonly afterVerification: () => void
@@ -263,11 +265,13 @@ export const ClerkOrganization = Schema.Struct({
 	isRegionOpen: Schema.Boolean,
 	flags: Schema.Struct({
 		aiAutoTriage: Schema.Boolean,
+		alertFlows: Schema.Boolean,
 		dataSources: Schema.Boolean,
+		deployments: Schema.Boolean,
 		llmEvals: Schema.Boolean,
-		profiling: Schema.Boolean,
 		securityAudit: Schema.Boolean,
 		securityPosture: Schema.Boolean,
+		smartAlertsShadow: Schema.Boolean,
 	}),
 })
 export type ClerkOrganization = typeof ClerkOrganization.Type
@@ -310,6 +314,12 @@ export const organizationFlagsOf = (publicMetadata: unknown): OrganizationFeatur
 	...APP.enabledFeatures,
 })
 
+/** The flags as the snapshot carries them: the optional pilot flag read as on or off. */
+const clerkFlagsOf = (publicMetadata: unknown): ClerkOrganization["flags"] => {
+	const flags = organizationFlagsOf(publicMetadata)
+	return { ...flags, smartAlertsShadow: flags.smartAlertsShadow === true }
+}
+
 const toOrganization = (organization: ClerkOrganizationResource, nowMs: number): ClerkOrganization => ({
 	id: OrgId.make(organization.id),
 	name: organization.name,
@@ -322,7 +332,7 @@ const toOrganization = (organization: ClerkOrganizationResource, nowMs: number):
 		organization.createdAt?.getTime(),
 		nowMs,
 	),
-	flags: organizationFlagsOf(organization.publicMetadata),
+	flags: clerkFlagsOf(organization.publicMetadata),
 })
 
 const activeMembership = (resources: ClerkResources): Option.Option<ClerkUserMembership> =>

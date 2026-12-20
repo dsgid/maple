@@ -12,6 +12,7 @@ import * as Subagent from "@yielded/agent/subagent"
 import { SubagentReservationsMemoryLive } from "@yielded/agent/subagent-reservations"
 import * as Output from "@yielded/agent/output"
 import {
+	Number as Num,
 	Clock,
 	Duration,
 	Effect,
@@ -23,11 +24,11 @@ import {
 	String as Str,
 } from "effect"
 import { LanguageModel, Prompt, type Tool, Toolkit } from "effect/ai"
-import type { ResolvedModel } from "../../platform/Llm"
+import type { ResolvedModel } from "@maple/ai-platform/llm"
 import { MODEL_RETRIES } from "../budgets"
 import type { ChildFindings } from "./child-findings"
 import { accumulateUsage, type RunUsage } from "../usage"
-import { reportedCost } from "../../platform/reported-cost"
+import { reportedCost } from "@maple/ai-platform/reported-cost"
 
 export const REVIEW_FILES = "review_files"
 
@@ -53,12 +54,14 @@ const PARENT_FINISH = Duration.seconds(90)
  * the parent is left too little time to verify and submit.
  */
 export const fanoutTimeRefusal = (leftMs: number): string | undefined => {
-	const needed =
-		Duration.toMillis(WORKER_DURATION) + Duration.toMillis(JOIN_GRACE) + Duration.toMillis(PARENT_FINISH)
+	const needed = Num.sum(
+		Num.sum(Duration.toMillis(WORKER_DURATION), Duration.toMillis(JOIN_GRACE)),
+		Duration.toMillis(PARENT_FINISH),
+	)
 	if (leftMs >= needed) return undefined
 	return (
-		`Not started: ${Math.max(0, Math.floor(leftMs / 1000))} s are left in this review and a group needs ` +
-		`${Math.ceil(needed / 1000)} s. Read the most important of these files yourself with pr_file_diff, ` +
+		`Not started: ${Num.ReducerMax.combine(0, Math.floor(Num.divideUnsafe(leftMs, 1000)))} s are left in this review and a group needs ` +
+		`${Math.ceil(Num.divideUnsafe(needed, 1000))} s. Read the most important of these files yourself with pr_file_diff, ` +
 		"then call submit_review; files left unread are named on the review."
 	)
 }
@@ -90,7 +93,7 @@ const ReviewFilesResult = Schema.Struct({
 	budgetExhausted: Schema.Boolean,
 })
 
-export const PR_REVIEW_WORKER_PROMPT = `You review a group of files from one pull request for Maple's code reviewer, who delegated them to you and files the review. Review only the files you are given.
+export const PR_REVIEW_WORKER_PROMPT = `You review a group of files from one pull request for Maple's code reviewer, who delegated them to you and files the review. Review only the files you are given. The reviewer already listed the changed files and read the pull request's commits, comments and checks: never call pr_changed_files or pr_context.
 
 Read each file's diff with pr_file_diff (all of them in one call), read what a suspected defect depends on with sandbox_grep or a narrow sandbox_read_file (pass the head SHA as \`ref\`: without it they read the tracked branch, where a file this pull request adds does not exist), and report only defects the diff introduces that you confirmed. Every call re-sends this whole conversation: read the diffs once, batch the context reads you need into one or two more calls, and answer. A group should take a handful of calls, not dozens. Where the new logic is self-contained (a parser, a regex, a split, arithmetic), try the inputs most likely to break it (empty, Unicode that case folding changes, the metacharacters of wherever the value lands) and run them with sandbox_exec (\`node -e\`) when you have it. Categories: correctness, security, performance, observability (a gap in traces, logs or metrics, with the maple-audit check id such as SPAN-03, MAP-01, STAT-01, LOG-01, RES-01), convention (a broken written repository rule), tests, maintainability (only logic that must stay in sync and will drift). View, form and copy code gets the same correctness review: an edit lost on one way out (Escape, a click outside, a mode or step switch), text wrong for a state the view can reach, an \`aria-label\` that drops information the visible text carries, widths that do not fit at the narrowest viewport or with the longest allowed value, and a client copy of a server rule that disagrees with it. Never style or taste. Never a hedge.
 
@@ -218,7 +221,7 @@ export const buildReviewFanout = <Tools extends Record<string, Tool.Any>>(
 		prepareInput: (parameters) =>
 			Clock.currentTimeMillis.pipe(
 				Effect.flatMap((now) => {
-					const late = fanoutTimeRefusal(deadlineMs - now)
+					const late = fanoutTimeRefusal(Num.subtract(deadlineMs, now))
 					return late === undefined ? groupInput(parameters) : Effect.fail(late)
 				}),
 			),

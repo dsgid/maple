@@ -33,11 +33,11 @@ import type {
 import {
 	DEFAULT_STATUS_PAGE_THEME,
 	isActiveIncident,
-	statusPageAddress,
 	toPublicStatusPageSnapshot,
 } from "@maple/domain/status-page"
 import { Clock, Effect, Option, Array as Arr, String as Str } from "effect"
 import { auditDiff, diffAuditChanges } from "@/routes/v2/audit-changes"
+import { toCamelKeys } from "@/routes/v2/wire-keys"
 import { recordHttpAudit } from "@maple/backend/services/audit/AuditLogService"
 import { timestampMs } from "@maple/backend/platform/time"
 import * as Policy from "@maple/domain/policy"
@@ -51,7 +51,7 @@ import {
 	StatusPageCustomDomainsService,
 	type StatusPageCustomDomainView,
 } from "@maple/backend/services/status-pages/StatusPageCustomDomainsService"
-import { StatusPageStore } from "@maple/backend/services/status-pages/StatusPageStore"
+import { cleanDeletedPageEdge } from "@maple/backend/services/status-pages/edge-cleanup"
 
 // Page settings and components need `status_pages:edit`: they change what the public sees about
 // the whole org. The page password and visibility decide who can read the page, so they need
@@ -290,42 +290,13 @@ export const HttpV2StatusPagesLive = HttpApiBuilder.group(MapleApiV2, "statusPag
 					yield* Policy.check(tenant.permissions, "status_pages:edit", (denial) =>
 						V2InsufficientPermissions.make(denial.message),
 					)
+					const { theme, publish, ...rest } = payload
 					const created = yield* service.create(tenant.orgId, {
-						name: payload.name,
-						slug: payload.slug,
-						...(payload.description === undefined
+						...toCamelKeys(rest),
+						...(theme === undefined
 							? undefined
-							: { description: payload.description }),
-						...(payload.website_url === undefined
-							? undefined
-							: { websiteUrl: payload.website_url }),
-						...(payload.logo_url === undefined ? undefined : { logoUrl: payload.logo_url }),
-						...(payload.logo_dark_url === undefined
-							? undefined
-							: { logoDarkUrl: payload.logo_dark_url }),
-						...(payload.favicon_url === undefined
-							? undefined
-							: { faviconUrl: payload.favicon_url }),
-						...(payload.support_url === undefined
-							? undefined
-							: { supportUrl: payload.support_url }),
-						...(payload.privacy_url === undefined
-							? undefined
-							: { privacyUrl: payload.privacy_url }),
-						...(payload.terms_url === undefined ? undefined : { termsUrl: payload.terms_url }),
-						...(payload.theme === undefined
-							? undefined
-							: { theme: { ...DEFAULT_STATUS_PAGE_THEME, ...payload.theme } }),
-						...(payload.show_powered_by === undefined
-							? undefined
-							: { showPoweredBy: payload.show_powered_by }),
-						...(payload.auto_incidents === undefined
-							? undefined
-							: { autoIncidents: payload.auto_incidents }),
-						...(payload.components === undefined
-							? undefined
-							: { components: payload.components }),
-						draft: payload.publish === false,
+							: { theme: { ...DEFAULT_STATUS_PAGE_THEME, ...theme } }),
+						draft: publish === false,
 						createdBy: tenant.userId,
 					})
 					yield* recordHttpAudit("status_page.created", {
@@ -378,41 +349,8 @@ export const HttpV2StatusPagesLive = HttpApiBuilder.group(MapleApiV2, "statusPag
 					)
 					const current = yield* service.get(tenant.orgId, params.id)
 					yield* checkVisibilityChange(tenant.permissions, current.visibility, payload.visibility)
-					const updated = yield* service.update(tenant.orgId, params.id, {
-						...(payload.name === undefined ? undefined : { name: payload.name }),
-						...(payload.slug === undefined ? undefined : { slug: payload.slug }),
-						...(payload.description === undefined
-							? undefined
-							: { description: payload.description }),
-						...(payload.website_url === undefined
-							? undefined
-							: { websiteUrl: payload.website_url }),
-						...(payload.logo_url === undefined ? undefined : { logoUrl: payload.logo_url }),
-						...(payload.logo_dark_url === undefined
-							? undefined
-							: { logoDarkUrl: payload.logo_dark_url }),
-						...(payload.favicon_url === undefined
-							? undefined
-							: { faviconUrl: payload.favicon_url }),
-						...(payload.support_url === undefined
-							? undefined
-							: { supportUrl: payload.support_url }),
-						...(payload.privacy_url === undefined
-							? undefined
-							: { privacyUrl: payload.privacy_url }),
-						...(payload.terms_url === undefined ? undefined : { termsUrl: payload.terms_url }),
-						// Omitted theme fields keep the page's current values.
-						...(payload.theme === undefined ? undefined : { theme: payload.theme }),
-						...(payload.show_powered_by === undefined
-							? undefined
-							: { showPoweredBy: payload.show_powered_by }),
-						...(payload.auto_incidents === undefined
-							? undefined
-							: { autoIncidents: payload.auto_incidents }),
-						...(payload.visibility === undefined
-							? undefined
-							: { visibility: payload.visibility }),
-					})
+					// Omitted theme fields keep the page's current values.
+					const updated = yield* service.update(tenant.orgId, params.id, toCamelKeys(payload))
 					yield* recordHttpAudit("status_page.updated", {
 						resourceId: updated.id,
 						changes: pageAuditDiff(payload, toV2StatusPage(current), toV2StatusPage(updated)),
@@ -430,49 +368,12 @@ export const HttpV2StatusPagesLive = HttpApiBuilder.group(MapleApiV2, "statusPag
 					const current = yield* service.get(tenant.orgId, params.id)
 					const domain = yield* customDomains.get(tenant.orgId, params.id)
 					const deleted = yield* service.remove(tenant.orgId, params.id)
-					// Best effort: the row is gone, so the page must not stay up; a failure is logged.
-					// Cloudflare's side of a custom domain goes with the cleanup queue's next drain.
-					const store = yield* Effect.serviceOption(StatusPageStore)
-					if (Option.isSome(store)) {
-						// Routes only while they still name this page: slugs and hostnames free up at once.
-						const hostname = domain.domain?.hostname ?? null
-						// The page's address, and the bare-slug key a page published before slugs were per org kept.
-						const dropRoute = (address: string) =>
-							store.value
-								.readSlugRoute(address)
-								.pipe(
-									Effect.flatMap((owner) =>
-										owner === deleted
-											? store.value.deleteRoutes({ address, hostnames: [] })
-											: Effect.void,
-									),
-								)
-						yield* store.value.deletePage(deleted).pipe(
-							Effect.andThen(
-								Effect.flatMap(statusPageAddress(tenant.orgId, current.slug), dropRoute),
-							),
-							Effect.andThen(dropRoute(current.slug)),
-							Effect.andThen(
-								hostname === null
-									? Effect.succeed(null)
-									: store.value.readHostRoute(hostname),
-							),
-							Effect.flatMap((owner) =>
-								hostname !== null && owner === deleted
-									? store.value.deleteHostRoute(hostname)
-									: Effect.void,
-							),
-							Effect.catch((error) =>
-								Effect.logWarning("Status page edge data not deleted").pipe(
-									Effect.annotateLogs({
-										"maple.status_page.id": deleted,
-										"error.type": error._tag,
-										"error.message": error.message,
-									}),
-								),
-							),
-						)
-					}
+					yield* cleanDeletedPageEdge({
+						orgId: tenant.orgId,
+						pageId: deleted,
+						slug: current.slug,
+						hostname: domain.domain?.hostname ?? null,
+					})
 					yield* recordHttpAudit("status_page.deleted", {
 						resourceId: deleted,
 						metadata: { name: current.name, slug: current.slug },

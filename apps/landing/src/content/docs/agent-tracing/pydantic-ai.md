@@ -37,7 +37,7 @@ Point the exporter at Maple. For an EU organization, use `https://ingest.eu.mapl
 
 ```bash
 export OTEL_EXPORTER_OTLP_ENDPOINT="https://ingest.maple.dev"
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer YOUR_INGEST_KEY"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20YOUR_INGEST_KEY"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
 ```
 
@@ -171,3 +171,4 @@ If Pydantic AI prints an `observability: off` banner on the first run, `tracing.
 
 - [Agent Sessions overview](/docs/agent-sessions/overview)
 - [Instrument a Python application](/docs/guides/instrumentation-python)
+- [All agent tracing guides](/docs/agent-tracing): compare supported frameworks, provider SDKs, and gateways.

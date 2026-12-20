@@ -3,14 +3,60 @@
 The rules the dashboard (`apps/web`), Maple Local (`apps/local-ui`) and their kit (`packages/views`,
 `packages/ui`) follow. Tokens live in
 `packages/ui/src/styles/tokens.css`; the `maple/*` lint rules named below enforce them in CI
-(`scripts/oxlint-plugins/design-rules.mjs`, `ui-kit-rules.mjs` and `consistency-rules.mjs`, registered
-in `maple.mjs`). A rule you need to break gets a new token, not an
-exception at the call site.
+(`scripts/oxlint-plugins/design-rules.mjs`, `systomic-rules.mjs`, `ui-kit-rules.mjs` and
+`consistency-rules.mjs`, registered in `maple.mjs`). A rule you need to break gets a new token, not
+an exception at the call site.
+
+Run `bun run lint:ui` to check all four workspaces. The element rules follow local constants,
+relative imports, `@/`, `@maple/views/` and `@maple/ui/`, including aliases and re-exports. They
+read literal records and maps indexed by state, simple helpers (including early returns and
+switch arms), conditional classes, templates, concatenation, `cn` and arrays joined with a space.
+Each possible layout is checked separately. A row that switches to a grid can stay a raw element.
+
+Keep Tailwind utilities whole. For example, choose `active ? "bg-primary" : "bg-muted"` instead
+of interpolating a colour into a utility name. `maple/no-dynamic-utility` flags common utility
+names built from fragments, even when the suffix is unknown.
+
+`maple/style-states` checks assembled classes and inline declarations at builder calls, kit
+overrides, `styleText` calls and DOM writes. It can catch a slow fade in an error state or a
+hover style combined with a transition even when no scene renders that branch. The source
+analysis never executes the view. It bounds evaluation to 64 alternatives per expression,
+24 levels of nesting and 512 node visits. Unknown values can leave a state unresolved.
+
+`bun run lint:ui` also runs `bun run ui:variants:check`. It loads the kit's `*.styles.ts` modules
+and calls the exported `variants()` builders with defaults, each named choice and explicit
+`null` selections. It combines choices that affect interaction, motion or compound selectors.
+Keep new variant builders exported from a kit styles module so the check can discover them.
+
+For values known only when a view runs, the Vite plugin in `scripts/ui-runtime-plugin.mjs`
+checks classes and inline styles in development and Vitest. It checks Effect UI builder arguments,
+kit overrides and direct DOM writes against the shared token, motion and appearance rules. A
+violation fails the test after the view finishes rendering. Development logs the source location and
+rule once without printing runtime data. Production builds omit the plugin.
+
+In development the app root is also observed for inserted elements and changes to `class` and
+`style`. The Chromium project in `packages/views` observes the test document and drains pending
+changes at teardown. This catches writes from live updates and resize callbacks, including
+intermediate values replaced in one frame. It checks authored attributes, since computed
+styles resolve tokens to literal colours. The chart library's hidden canvas paint probe and
+its tooltip shell defaults have separate handling. The tooltip content is checked normally.
+
+Add a browser test for each new data or layout path. The log stream and donut chart tests
+exercise empty batches, refreshed data and fractional widths. Source instrumentation also
+checks for invalid numbers such as `NaNpx` before the browser drops the declaration.
+Runtime checks see only paths that run and do not inspect canvas pixels, iframe contents or
+shadow trees. Source rules still decide whether every branch can use a stack or typography component.
+Keep colours that represent data in the dedicated chart, picker, model-brand or public-page
+preview properties. Ordinary UI colours, including fixed vendor marks, use the theme tokens.
+`bun run check:tokens` also compares all 48 service identity colours to their canvas fallbacks.
+
+For stylesheets, `bun run ui:css:check` checks colours, shadows, radii, tracking, weights and explicit
+motion durations. The 300 ms limit applies to UI motion. Delays and looping loaders are separate.
 
 ## Build from the kit
 
-Pages compose the kit (`packages/views/src/ui`, each app's `src/page/kit`; index in
-`packages/views/src/ui/INDEX.md`). A control, heading or pattern a page needs and the kit lacks is built
+Pages compose the kit (`packages/views/src/kit`, each app's `src/kit`; index in
+`packages/views/src/kit/INDEX.md`). A control, heading or pattern a page needs and the kit lacks is built
 in the kit, and the pages that already hand-roll it move onto it. Outside the kit, lint bans raw
 controls, table parts, divided lists, chip-styled `code` and hand-drawn hairlines
 (`maple/no-raw-control`), links drawn as a link or a row (`maple/no-raw-link`), a `div` with a
@@ -30,7 +76,7 @@ come from its options, and a look the options lack becomes a new variant in the 
 the kit call (`maple/no-handrolled-kit-look`). These rules read Effect UI views
 (`h.div.class(…)`, `.attrs({ class })`, `.on("click", …)`) through
 `scripts/oxlint-plugins/markup.mjs` and name the kit component (`Button`, `Typography`, `HStack`). A class string repeated across 3+ page files is counted in `scripts/ui-class-patterns.json` and may
-only shrink (`bun run ui:patterns:check` in CI). The workflow is in `apps/web/CLAUDE.md`.
+only shrink (`bun run ui:patterns:check` in CI).
 
 ## Page layout
 
@@ -79,7 +125,8 @@ only shrink (`bun run ui:patterns:check` in CI). The workflow is in `apps/web/CL
 - A group, column or stat label is the `eyebrow` kit: sentence case, no tracking. Uppercase is for a
   machine tag (a badge `tag`, a log level, the `mono` eyebrow) and takes `tracking-caption` (0.08em)
   or `tracking-overline` (0.12em).
-- Tracking is a token. Display type may take `tracking-tight`; nothing else is spaced.
+- Display type may use `tracking-tight`. The account wordmark and headline use
+  `tracking-headline` (−0.03em). The italic Maple Air heading uses `tracking-italic-display` (−0.05em).
   Tailwind's `tracking-wide`, `-wider`, `-widest` are banned (`maple/tracking-tokens`).
 - Spacing moves in half steps (2px). A quarter step (`gap-0.75`, `pl-3.75`) is an odd pixel; when a
   pixel offset is the point (centring a dot on a text line, meeting a rail), write it from a scale
@@ -96,24 +143,31 @@ things that move: a popup or sheet entering, a chevron turning, a height opening
 - Never `transition-all`; name what moves (`maple/no-transition-all`).
 - Every `hover:` has an `active:` twin in the same string, so a press on touch shows what a hover
   shows (`maple/hover-needs-active`).
+- UI entrances, exits and state transitions stay at or under 300ms (`maple/max-animation-duration`).
+- Anchored popups and menus that scale in set an `origin-*` utility (`origin-(--transform-origin)` or
+  an explicit corner) so they grow from their trigger rather than their center (`maple/origin-aware-scale`).
+- Blur and backdrop-blur radii stay at or under 20px (`blur-lg`, 16px); larger glows use a radial
+  gradient instead of a heavy blur pass (`maple/max-blur`).
 
 ## Shadows and corners
 
 Depth comes from surfaces and the hairline. The only shadows are tokens, colour included
 (`maple/no-raw-shadow` bans sizes, arbitrary values and `shadow-black/10`-style colours):
 
-| Utility                                           | Use                                                                   |
-| ------------------------------------------------- | --------------------------------------------------------------------- |
-| `shadow-raised`                                   | A control or card lifted off its surface                              |
-| `shadow-popup`                                    | Menus, popovers, selects, dialogs, sheets, toasts                     |
-| `shadow-float`                                    | A bar floating over its page (the `actionBar` pill), deep in dark     |
-| `shadow-control`                                  | A control's 1px highlight (a shade in light, a line of light in dark) |
-| `shadow-accent-start`                             | The current row's leading accent bar                                  |
-| `shadow-overflow-up`                              | A sticky footer over scrolled content                                 |
-| `shadow-rule-bottom`                              | A sticky table header's bottom rule                                   |
-| `shadow-backdrop-below`                           | The surface continued under a floating action bar                     |
-| `shadow-key`                                      | A keycap (`kbd`): ring, lit top edge, bottom lip, 1px drop            |
-| `inset-shadow-highlight` / `inset-shadow-pressed` | A filled button at rest / pressed                                     |
+| Utility                                                   | Use                                                                   |
+| --------------------------------------------------------- | --------------------------------------------------------------------- |
+| `shadow-raised`                                           | A control or card lifted off its surface                              |
+| `shadow-popup`                                            | Menus, popovers, selects, dialogs, sheets, toasts                     |
+| `shadow-float`                                            | A bar floating over its page (the `actionBar` pill), deep in dark     |
+| `shadow-control`                                          | A control's 1px highlight (a shade in light, a line of light in dark) |
+| `shadow-accent-start`                                     | The current row's leading accent bar                                  |
+| `shadow-overflow-up`                                      | A sticky footer over scrolled content                                 |
+| `shadow-rule-bottom`                                      | A sticky table header's bottom rule                                   |
+| `shadow-backdrop-below`                                   | The surface continued under a floating action bar                     |
+| `shadow-boot-scan`                                        | Glow on the loading indicator                                         |
+| `shadow-air-control`, `shadow-air-hud`, `shadow-air-card` | Maple Air controls, instruments and end card                          |
+| `shadow-key`                                              | A keycap (`kbd`): ring, lit top edge, bottom lip, 1px drop            |
+| `inset-shadow-highlight` / `inset-shadow-pressed`         | A filled button at rest / pressed                                     |
 
 A filled button (`default`, `destructive`) carries `before:bg-sheen`: the `--fill-sheen` gradient,
 a faint light falling from the top edge. It drops when the button is pressed or disabled. Nothing
@@ -164,7 +218,19 @@ bordered box takes its parent's radius minus 1px: `before:rounded-lg-inset` insi
   (`maple/disabled-opacity`).
 - Focus draws one ring: solid `ring-ring` (`ring-1` inset on a row, `ring-2` on a control), or an
   input's soft halo `ring-[3px] ring-ring/24`, which needs `border-ring` to carry it (a
-  borderless control takes the solid ring). No other ring alpha (`maple/focus-ring`).
+  borderless control takes the solid ring). No other ring alpha (`maple/focus-ring`). Use
+  `focus-visible:` rather than `focus:` so mouse clicks do not draw keyboard focus styles
+  (`maple/focus-visible`).
+- Full-viewport heights use `dvh` (`h-dvh`, `min-h-dvh`, `100dvh`) rather than `h-screen` / `100vh`
+  so mobile browser toolbars do not clip the bottom (`maple/prefer-dvh`).
+- Text inputs stay at `text-base` (16px) on phones and step down at `sm:` (`text-base sm:text-ui` /
+  `text-base sm:text-xs`) so iOS Safari does not auto-zoom on focus (`maple/input-font-size`).
+- Interactive controls smaller than 24px (`size-4`–`size-5`) expand their hit target with a
+  pseudo-element (`relative after:absolute after:-inset-1` or `pointer-coarse:after:min-h-11
+  pointer-coarse:after:min-w-11`, `maple/hit-slop`).
+- Scrolling dropdowns, menus and listboxes with vertical padding set matching `scroll-py-*` so
+  keyboard navigation keeps the gap instead of scrolling items flush against the edge
+  (`maple/dropdown-scroll-padding`).
 - A tone's washes and edges use its alpha steps, never a `/NN` under 50
   (`maple/tone-alpha-steps`): `-a1` a faint wash, `-a2` a toned box's fill, `-a3` its edge, `-a4`
   a strong edge. The steps run lighter in dark (`--tone-a1`..`--tone-a3`), where a saturated
@@ -200,6 +266,6 @@ left while it loads. Every tooltip waits the one open delay, `Tooltip.OPEN_DELAY
   `errorState`, never a "Couldn't …" line in an `emptyMessage` (`maple/failure-not-empty`).
 - A picker with no hits says "No {noun} match" ("No matches" without a noun).
 - Apostrophes are straight (`'`).
-- A filtered empty says "No {noun} match these filters" (`filteredEmpty` in `packages/views/src/ui/signal-empty-state.ts`).
+- A filtered empty says "No {noun} match these filters" (`filteredEmpty` in `packages/views/src/kit/signal-empty-state.helpers.ts`).
 - Search placeholders end in "…": "Search services…".
 - A loading line ends in an ellipsis character: "Loading…", not "Loading...".

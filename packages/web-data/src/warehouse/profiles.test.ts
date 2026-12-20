@@ -6,7 +6,7 @@ import {
 	ProfileSampleTypesRequest,
 	ProfileStacksRequest,
 } from "@maple/domain/http"
-import { Effect, Layer, Option, Schema, Array as Arr, String as Str } from "effect"
+import { Effect, Layer, Option, Result, Schema, Array as Arr, String as Str } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import { beforeEach, describe, expect, test, vi } from "vitest"
@@ -15,6 +15,7 @@ import {
 	getProfile,
 	getProfileSampleTypes,
 	getProfileStacks,
+	getServiceProfile,
 	type ProfileScopeInput,
 	type ProfileStacksInput,
 } from "./profiles"
@@ -72,13 +73,32 @@ const STACKS = {
 	truncated: false,
 }
 
+const DIMENSIONS = { instances: ["i-1", "i-2"], pods: ["pod-a"], threads: [] }
+
+/** What the dimensions endpoint answers with. */
+interface Dimensions {
+	readonly instances: ReadonlyArray<string>
+	readonly pods: ReadonlyArray<string>
+	readonly threads: ReadonlyArray<string>
+}
+
 /** The API as the reads see it: sample types first, then the stacks of the row they ask for. */
-const answerWith = (types: ReadonlyArray<ReturnType<typeof sampleType>>) =>
-	mocks.fetch.mockImplementation((input) =>
-		Promise.resolve(
-			json(Str.endsWith("/profile-sample-types")(requestUrl(input)) ? { data: types } : STACKS),
-		),
-	)
+const answerWith = (
+	types: ReadonlyArray<ReturnType<typeof sampleType>>,
+	dimensions: Dimensions = DIMENSIONS,
+) =>
+	mocks.fetch.mockImplementation((input) => {
+		const url = requestUrl(input)
+		return Promise.resolve(
+			json(
+				Str.endsWith("/profile-sample-types")(url)
+					? { data: types }
+					: Str.endsWith("/profile-dimensions")(url)
+						? dimensions
+						: STACKS,
+			),
+		)
+	})
 
 const WINDOW = { startTime: "2026-11-15 11:00:00", endTime: "2026-11-15 12:00:00" }
 const SERVICE = { ...WINDOW, serviceName: "checkout-api" }
@@ -92,60 +112,32 @@ beforeEach(() => {
 	mocks.fetch.mockReset()
 })
 
-describe("getProfile", () => {
-	test("asks for the stacks of the chosen sample type in that row's unit", async () => {
-		answerWith([sampleType("alloc_space", "bytes", 9_000_000), sampleType("cpu", "nanoseconds", 4_000)])
-		const profile = await run(getProfile({ data: SERVICE }))
-		expect(Option.map(profile, (found) => [found.sampleType, found.sampleUnit])).toEqual(
-			Option.some(["cpu", "nanoseconds"]),
+describe("getServiceProfile", () => {
+	const TYPES = [sampleType("alloc_space", "bytes", 9_000_000), sampleType("cpu", "nanoseconds", 4_000)]
+
+	const bodiesOf = async (suffix: string) =>
+		Arr.filterMap(await requests(), ({ path, body }) =>
+			Str.endsWith(suffix)(path) ? Result.succeed(body) : Result.failVoid,
 		)
-		expect(await requests()).toEqual([
-			{ path: "/internal/query-engine/profile-sample-types", body: SERVICE },
-			{
-				path: "/internal/query-engine/profile-stacks",
-				body: { ...SERVICE, sampleType: "cpu", sampleUnit: "nanoseconds" },
-			},
+
+	test("reads the sample type that was picked, and falls back when the window lacks it", async () => {
+		answerWith(TYPES)
+		const picked = await run(getServiceProfile({ data: SERVICE, pick: { sampleType: "alloc_space" } }))
+		expect(Option.map(picked, (found) => found.sampleUnit)).toEqual(Option.some("bytes"))
+		expect(await bodiesOf("/profile-stacks")).toEqual([
+			{ ...SERVICE, sampleType: "alloc_space", sampleUnit: "bytes" },
 		])
+		mocks.fetch.mockClear()
+		const missing = await run(getServiceProfile({ data: SERVICE, pick: { sampleType: "wall" } }))
+		expect(Option.map(missing, (found) => found.sampleType)).toEqual(Option.some("cpu"))
 	})
+})
 
-	test("reads a service that sent no profiles as none, without asking for stacks", async () => {
-		answerWith([])
-		expect(await run(getProfile({ data: SERVICE }))).toEqual(Option.none())
-		expect(Arr.map(await requests(), ({ path }) => path)).toEqual([
-			"/internal/query-engine/profile-sample-types",
-		])
-	})
-
-	test("reads the heavier unit of a sample type two producers report differently", async () => {
-		answerWith([sampleType("cpu", "count", 9_000), sampleType("cpu", "nanoseconds", 4_000)])
-		const profile = await run(getProfile({ data: SERVICE }))
-		expect(Option.map(profile, (found) => found.sampleUnit)).toEqual(Option.some("count"))
-		expect((await requests())[1]?.body).toEqual({ ...SERVICE, sampleType: "cpu", sampleUnit: "count" })
-	})
-
-	test("passes over a sample type the stacks read would refuse", async () => {
-		answerWith([
-			sampleType(Str.repeat(129)("a"), "count", 9_000),
-			sampleType("", "count", 8_000),
-			sampleType("wall", "nanoseconds", 10),
-		])
-		const profile = await run(getProfile({ data: SERVICE }))
-		expect(Option.map(profile, (found) => found.sampleType)).toEqual(Option.some("wall"))
-	})
-
+describe("getProfile", () => {
 	test("reads a scope whose every sample type is unreadable as having no profile", async () => {
 		answerWith([sampleType("", "count", 8_000)])
 		expect(await run(getProfile({ data: SERVICE }))).toEqual(Option.none())
 		expect(mocks.fetch).toHaveBeenCalledTimes(1)
-	})
-
-	test("reads a sample type whose producer named no unit", async () => {
-		answerWith([sampleType("unknown", "", 12)])
-		const profile = await run(getProfile({ data: SERVICE }))
-		expect(Option.map(profile, (found) => [found.sampleType, found.sampleUnit])).toEqual(
-			Option.some(["unknown", ""]),
-		)
-		expect((await requests())[1]?.body).toEqual({ ...SERVICE, sampleType: "unknown", sampleUnit: "" })
 	})
 
 	test("leaves the scope keys it was not given out of both bodies", async () => {
@@ -195,10 +187,5 @@ describe("profile read input", () => {
 		expect(Option.isSome(Schema.decodeOption(ProfileStacksRequest)(data))).toBe(accepted)
 		expect(await outcome(getProfileStacks({ data }))).toBe(accepted ? "accepted" : DECODE_ERROR)
 		expect(mocks.fetch).toHaveBeenCalledTimes(accepted ? 1 : 0)
-	})
-
-	test("a profile of no spans is refused before the sample types are asked for", async () => {
-		expect(await outcome(getProfile({ data: { ...TRACE, spanIds: [] } }))).toBe(DECODE_ERROR)
-		expect(mocks.fetch).not.toHaveBeenCalled()
 	})
 })

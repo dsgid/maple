@@ -1,13 +1,11 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
+import { Component } from "effect/ui"
 import { toLoadFailure } from "@maple/views/data/load-failure"
 import { Effect } from "effect"
-import { defineNativePage } from "../../native/island"
-import { mcpSessionPageSpec } from "../../native/pages/mcp"
-import { SESSION, USER_SESSION } from "../../native/pages/mcp/fixture-data"
-import { type McpAnswers, mcpIslandLayers } from "../../native/pages/mcp/fixtures"
-import { McpSessionPageNoDeps } from "../../native/pages/mcp/McpSessionPage"
+import { defineNativePage } from "../../island"
+import { mcpSessionPageSpec } from "../../pages/mcp"
+import { SESSION, USER_SESSION } from "../../pages/mcp/fixture-data"
+import { type McpAnswers, mcpIslandLayers } from "../../pages/mcp/fixtures"
+import { McpSessionPageNoDeps } from "../../pages/mcp/McpSessionPage"
 import { AppRoute } from "../../route"
 import { nativeShellLab } from "../native-shell-lab"
 

@@ -1,12 +1,10 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
-import { Array as Arr, Option } from "effect"
-import { defineNativePage } from "../../native/island"
-import { nodesListPageSpec } from "../../native/pages/infra/nodes-list"
-import { node, NODES_STATES, type NodesAnswers } from "../../native/pages/infra/nodes-list/fixture-data"
-import { nodesIslandLayers } from "../../native/pages/infra/nodes-list/fixtures"
-import { NodesListPageNoDeps } from "../../native/pages/infra/nodes-list/NodesListPage"
+import { Component } from "effect/ui"
+import { Number as Num, Array as Arr, Option } from "effect"
+import { defineNativePage } from "../../island"
+import { nodesListPageSpec } from "../../pages/infra/nodes-list"
+import { node, NODES_STATES, type NodesAnswers } from "../../pages/infra/nodes-list/fixture-data"
+import { nodesIslandLayers } from "../../pages/infra/nodes-list/fixtures"
+import { NodesListPageNoDeps } from "../../pages/infra/nodes-list/NodesListPage"
 import { AppRoute } from "../../route"
 import { nativeShellLab } from "../native-shell-lab"
 import { LONG_HOST } from "../worst-case-fixture"
@@ -33,10 +31,10 @@ const WORST = Arr.map([0.99, 0.6, 0.01], (cpu, index) =>
 	node(`${LONG_HOST}-${index}`, cpu, {
 		kubeletVersion: "v1.31.0-eks-a737599-long-build-suffix",
 		cpuAllocatable: 192,
-		cpuUsage: cpu * 192,
+		cpuUsage: Num.multiply(cpu, 192),
 		memoryAllocatable: 1.5e12,
 		memoryUsage: 1.4e12,
-		uptime: 86_400 * 900,
+		uptime: Num.multiply(86_400, 900),
 	}),
 )
 

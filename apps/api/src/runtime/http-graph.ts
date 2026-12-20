@@ -65,6 +65,7 @@ import { AwsEventsRouter } from "@/routes/webhooks/aws-events.http"
 import { GcpSecurityEventsRouter } from "@/routes/webhooks/gcp-security.http"
 import { HttpQueryEngineLive } from "@/routes/internal/query-engine.http"
 import { HttpSessionReplaysInternalLive } from "@/routes/internal/session-replays.http"
+import { ShadowInternalRouter } from "@/routes/shadow-internal.http"
 import { ScraperInternalRouter } from "@/routes/scraper-internal.http"
 import { UptimeHeartbeatRouter, UptimeInternalRouter } from "@/routes/uptime-internal.http"
 import { ChatCallbackRouter } from "@/routes/chat-integration.http"
@@ -76,6 +77,7 @@ import { HttpV2AlertDeliveriesLive } from "@/routes/v2/alert-deliveries.http"
 import { HttpV2AlertDestinationsLive } from "@/routes/v2/alert-destinations.http"
 import { HttpV2AlertIncidentsLive } from "@/routes/v2/alert-incidents.http"
 import { HttpV2EscalationChainsLive } from "@/routes/v2/escalation-chains.http"
+import { HttpV2AlertFlowRunsLive, HttpV2AlertFlowsLive } from "@/routes/v2/alert-flows.http"
 import { HttpV2OnCallSchedulesLive } from "@/routes/v2/oncall-schedules.http"
 import { HttpV2AlertSilencesLive } from "@/routes/v2/alert-silences.http"
 import { HttpV2AlertMaintenanceWindowsLive } from "@/routes/v2/alert-maintenance-windows.http"
@@ -84,6 +86,7 @@ import { HttpV2AnomaliesLive } from "@/routes/v2/anomalies.http"
 import { HttpV2ApiKeysLive } from "@/routes/v2/api-keys.http"
 import { HttpV2AttributeMappingsLive } from "@/routes/v2/attribute-mappings.http"
 import { HttpV2SourceMapsLive } from "@/routes/v2/source-maps.http"
+import { HttpV2DeploymentsLive } from "@/routes/v2/deployments.http"
 import { HttpV2DataSourcesLive } from "@/routes/v2/data-sources.http"
 import { HttpV2IngestRulesLive } from "@/routes/v2/ingest-rules.http"
 import { HttpV2RetentionLive } from "@/routes/v2/retention.http"
@@ -98,6 +101,7 @@ import { HttpV2GcpIntegrationsLive } from "@/routes/v2/integrations-gcp.http"
 import { HttpV2PlanetScaleIntegrationsLive } from "@/routes/v2/integrations.http"
 import { HttpV2InvestigationsLive } from "@/routes/v2/investigations.http"
 import { HttpV2AgentFeedbackLive } from "@/routes/v2/agent-feedback.http"
+import { HttpV2SmartAlertsLive } from "@/routes/v2/smart-alerts.http"
 import { HttpV2McpConnectionsLive } from "@/routes/v2/mcp-connections.http"
 import { HttpV2MobileDevicesLive } from "@/routes/v2/mobile-devices.http"
 import { HttpV2OrganizationLive } from "@/routes/v2/organization.http"
@@ -254,6 +258,8 @@ const ApiV2Routes = HttpApiBuilder.layer(MapleApiV2).pipe(
 			HttpV2AlertDestinationsLive,
 			HttpV2AlertIncidentsLive,
 			HttpV2EscalationChainsLive,
+			HttpV2AlertFlowsLive,
+			HttpV2AlertFlowRunsLive,
 			HttpV2OnCallSchedulesLive,
 			HttpV2AlertSilencesLive,
 			HttpV2AlertMaintenanceWindowsLive,
@@ -266,6 +272,7 @@ const ApiV2Routes = HttpApiBuilder.layer(MapleApiV2).pipe(
 			HttpV2ErrorIssuesLive,
 			HttpV2AttributeMappingsLive,
 			HttpV2SourceMapsLive,
+			HttpV2DeploymentsLive,
 			HttpV2DataSourcesLive,
 			HttpV2IngestRulesLive,
 			HttpV2RetentionLive,
@@ -288,6 +295,7 @@ const ApiV2Routes = HttpApiBuilder.layer(MapleApiV2).pipe(
 			HttpV2MobileDevicesLive,
 			HttpV2McpConnectionsLive,
 			HttpV2AgentFeedbackLive,
+			HttpV2SmartAlertsLive,
 			HttpV2SessionReplaysLive,
 			HttpV2UsersLive,
 			HttpV2TracesLive,
@@ -318,6 +326,7 @@ const RawRoutes = rawRoutes<Layer.Success<ApiPortsLayer>>()(
 		AwsEventsRouter,
 		GcpSecurityEventsRouter,
 		ScraperInternalRouter,
+		ShadowInternalRouter,
 		UptimeInternalRouter,
 		UptimeHeartbeatRouter,
 		VcsWebhookRouter,

@@ -1,9 +1,7 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, Option, String as Str } from "effect"
-import { PRESSABLE_BASE } from "../ui/pressable.helpers"
+import { Number as Num, Array as Arr, Option, String as Str } from "effect"
+import { PRESSABLE_BASE } from "./pressable.helpers"
 import {
 	BAR_CLASS,
 	BAR_TONE,
@@ -16,7 +14,7 @@ import {
 	type TimelineBarTone,
 	timelineDays,
 	type TimelineRow,
-} from "../ui/shift-timeline.helpers"
+} from "./shift-timeline.helpers"
 import { HStack, VStack } from "./Stack"
 import { styleText } from "./style-text"
 import { tooltipTrigger } from "./TooltipTrigger"
@@ -34,7 +32,7 @@ export {
 	timelineDays,
 	type TimelineRow,
 	zonedDayStart,
-} from "../ui/shift-timeline.helpers"
+} from "./shift-timeline.helpers"
 
 export type ShiftTimelineOptions<M> = Readonly<{
 	fromMs: number
@@ -68,7 +66,7 @@ const BarView = <M>(
 				style: styleText({
 					left: `${leftPct}%`,
 					width: `calc(${widthPct}% - 2px)`,
-					"min-width": `min(${MIN_BAR_PX}px, calc(${limitPct - leftPct}% - 2px))`,
+					"min-width": `min(${MIN_BAR_PX}px, calc(${Num.subtract(limitPct, leftPct)}% - 2px))`,
 				}),
 				id: bar.id,
 				...tooltipTrigger(bar.title),
@@ -130,7 +128,7 @@ const BarView = <M>(
 export const ShiftTimeline = <M>(h: Html.H<M>, options: ShiftTimelineOptions<M>) => {
 	const { fromMs, toMs } = options
 	const days = timelineDays(fromMs, toMs, options.timeZone)
-	const now = placeBar(fromMs, toMs, options.nowMs, options.nowMs + 1)
+	const now = placeBar(fromMs, toMs, options.nowMs, Num.increment(options.nowMs))
 	const rules = h.div
 		.attrs({ "aria-hidden": "true", class: "pointer-events-none absolute inset-0" })
 		.children(

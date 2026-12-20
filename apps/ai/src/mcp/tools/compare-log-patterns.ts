@@ -13,19 +13,19 @@ import {
 import { countOf, truncate, formatNumber, topKey } from "../lib/format"
 import * as P from "../lib/params"
 import { doc } from "../lib/tool-doc"
-import { Effect, Option, Result, Schema, Array as Arr, String as Str } from "effect"
+import { Number as Num, Effect, Option, Result, Schema, Array as Arr, String as Str } from "effect"
 import { CompareLogPatternsOutput } from "@maple/domain/mcp-outputs"
 import { compareLogPatterns } from "@maple/query-engine/observability"
 import { parseWarehouseDateTime } from "@maple/query-engine"
 import { provideWarehouseExecutorFromTenant } from "@maple/backend/services/warehouse/WarehouseQueryService"
-import { LOG_SEVERITIES, logFilterScope, logFilters } from "./search-logs"
+import { LOG_LEVEL_FIELDS, logFilterArgs, logFilterScope, resolveLogFilters } from "../lib/log-filters"
 
 const TOOL = "compare_log_patterns"
 
 type Output = typeof CompareLogPatternsOutput.Type
 type Row = Output["patterns"][number]
 
-const lengthMs = (p: Period) => parseWarehouseDateTime(p.et) - parseWarehouseDateTime(p.st)
+const lengthMs = (p: Period) => Num.subtract(parseWarehouseDateTime(p.et), parseWarehouseDateTime(p.st))
 
 /** The longest run of literal tokens in a template: a body substring that finds its logs. */
 export const templateProbe = (template: string): string | undefined => {
@@ -48,7 +48,7 @@ export function registerCompareLogPatternsTool(server: McpToolRegistrar) {
 			"What changed in the logs between two windows: log templates that are new, gone, or whose share of the logs at least doubled or halved. Use after a deploy (`since_deploy` with `service`), around an incident (`around_time`), or between any two periods. Each side samples the logs nearest the boundary (the previous period's newest, the current period's oldest) and both are clustered together, so a template means the same on both sides; error-level logs cluster apart from the rest. Changes are judged on share of logs, so a traffic rise alone flags nothing.",
 		parameters: Schema.Struct({
 			since_deploy: P.optionalFlag(
-				"Compare the hour after `service`'s newest deploy (up to now) with the same length before it. The deploy is the newest version's first span; after a rollback to an older version, pass around_time instead. Overrides the period bounds",
+				"Compare the hour after `service`'s newest deploy (up to now) with the same length before it. Use around_time for rollbacks, mixed revision and version-only histories, or first observations at the trace retention boundary. Omit other period bounds",
 			),
 			around_time: P.optionalTimestamp(
 				"Compare the 30 minutes before this time with the 30 minutes after it; overrides the four period bounds",
@@ -63,10 +63,7 @@ export function registerCompareLogPatternsTool(server: McpToolRegistrar) {
 			previous_end: P.optionalTimestamp("End of the previous period (default: current_start)"),
 			service: P.service(),
 			environment: P.environment(),
-			severity: P.optionalOneOf(
-				LOG_SEVERITIES,
-				"Only logs at this severity level (matches every SDK spelling of it)",
-			),
+			...LOG_LEVEL_FIELDS,
 			search: P.optionalText("Substring of the log body, applied before clustering"),
 			sample_size: P.limit({
 				default: 5_000,
@@ -111,17 +108,18 @@ export function registerCompareLogPatternsTool(server: McpToolRegistrar) {
 				"maple.ai.service": params.service ?? "all",
 				"maple.ai.environment": environment ?? "all",
 				"maple.ai.since_deploy": params.since_deploy === true,
-				"maple.ai.window_minutes": Math.round(lengthMs(windows.current) / 60_000),
+				"maple.ai.window_minutes": Num.round(Num.divideUnsafe(lengthMs(windows.current), 60_000), 0),
 				"maple.ai.sample_size": params.sample_size,
 			})
 
+			const resolved = yield* resolveLogFilters(
+				{ ...params, environment },
+				{ startTime: windows.previous.st, endTime: windows.current.et },
+			)
 			const result = yield* compareLogPatterns({
 				before: { startTime: windows.previous.st, endTime: windows.previous.et },
 				after: { startTime: windows.current.st, endTime: windows.current.et },
-				...(params.service === undefined ? undefined : { service: params.service }),
-				...(params.severity === undefined ? undefined : { severity: params.severity }),
-				...(params.search === undefined ? undefined : { search: params.search }),
-				...(environment === undefined ? undefined : { environment }),
+				...resolved.input,
 				sampleSize: params.sample_size,
 				limit: params.limit,
 			}).pipe(provideWarehouseExecutorFromTenant(tenant), Effect.mapError(toMcpQueryError(TOOL)))
@@ -149,7 +147,7 @@ export function registerCompareLogPatternsTool(server: McpToolRegistrar) {
 				patterns: result.patterns,
 				changed: result.changed,
 				unchanged: result.unchanged,
-				filters: logFilters(params),
+				filters: resolved.filters,
 				...(environment === undefined ? undefined : { environment }),
 				...(trimmed.length === 0 ? undefined : { trimmed }),
 			}
@@ -166,22 +164,28 @@ const renderComparison = (output: Output) => {
 			"Deploy",
 			output.deploy === undefined
 				? undefined
-				: `${output.deploy.service} ${Str.slice(0, 7)(output.deploy.commitSha)} in ${output.deploy.environment}, first seen ${output.deploy.firstSeen}`,
+				: `${output.deploy.service} ${output.deploy.serviceVersion ?? Str.slice(0, 7)(output.deploy.commitSha)} in ${output.deploy.environment}, first seen ${output.deploy.firstSeen}`,
 		],
 		["Before", w(output.before)],
 		["After", w(output.after)],
-		["Environment", output.environment],
 		...logFilterScope(output.filters),
 	]
 	const deployNext =
 		output.deploy === undefined
 			? []
 			: [
-					doc.next(
-						"compare_commits",
-						{ service: output.deploy.service, environment: output.deploy.environment },
-						"list the commits this deploy shipped",
-					),
+					...(output.deploy.commitSha
+						? [
+								doc.next(
+									"compare_commits",
+									{
+										service: output.deploy.service,
+										environment: output.deploy.environment,
+									},
+									"list the commits this deploy shipped",
+								),
+							]
+						: []),
 					doc.next(
 						"compare_operations",
 						{
@@ -272,6 +276,8 @@ const renderComparison = (output: Output) => {
 						doc.next(
 							"search_logs",
 							{
+								// The filters both periods were read under, narrowed to the template.
+								...logFilterArgs(output.filters),
 								service: topKey(lead.value.serviceCounts),
 								search: probe.value,
 								start_time: output.after.timeRange.start,

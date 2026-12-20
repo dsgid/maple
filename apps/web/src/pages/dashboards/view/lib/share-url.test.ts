@@ -1,0 +1,22 @@
+import { describe, expect, test } from "vitest"
+import { embedUrl, type ShareLinkRange, shareUrl } from "./share"
+import { Record as Rec } from "effect"
+
+const LA = "America/Los_Angeles"
+const ORIGIN = "https://app.maple.dev"
+const relative = (value: string): ShareLinkRange["range"] => ({ type: "relative", value })
+const paramsOf = (url: string) => Rec.fromEntries(new URL(url).searchParams)
+
+describe("share links", () => {
+	test("a wall-clock range pins the creator's zone", () => {
+		for (const value of ["today", "1w", "7d", "1mo", "3mo"] as const) {
+			const link = { range: relative(value), timeZone: LA }
+			expect
+				.soft(paramsOf(shareUrl(ORIGIN, "tok", link)), String(value))
+				.toEqual({ range: value, tz: LA })
+			expect
+				.soft(paramsOf(embedUrl(ORIGIN, "tok", link)), String(value))
+				.toEqual({ embed: "true", range: value, tz: LA })
+		}
+	})
+})

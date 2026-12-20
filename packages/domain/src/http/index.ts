@@ -1,5 +1,6 @@
 export * from "./api"
 export * from "./ai-api"
+export * from "./security-audit-api"
 export * from "./internal-api"
 export * from "./ai-models"
 export * from "./ai-evaluations"
@@ -45,10 +46,12 @@ export * from "./device-security"
 export * from "./security-findings"
 export * from "./alerts"
 export * from "./escalation-chains"
+export * from "./alert-flows"
 export * from "./oncall-schedules"
 export * from "./alert-silences"
 export * from "./alert-maintenance-windows"
 export * from "./agent-feedback"
+export * from "./smart-alerts-shadow"
 export * from "./mcp-connections"
 export * from "./mcp-tools"
 export * from "./mobile-devices"
@@ -58,9 +61,10 @@ export * from "./billing-account"
 export * from "./chat"
 export * as CurrentTenant from "./current-tenant"
 // The tenant-resolution failures themselves, flat: `@maple/auth` raises the
-// first three and has no use for the namespace, and the 4xx registry reads only
-// flat exports. (`UnauthorizedError` already reaches the barrel through `./warehouse`.)
+// first few and has no use for the namespace, and the 4xx registry reads only
+// flat exports.
 export {
+	UnauthorizedError,
 	AuthorizationUnavailableError,
 	OrganizationAccessDeniedError,
 	OrganizationWrongRegionError,
@@ -80,6 +84,7 @@ export * from "./ingest-attribute-mappings"
 export * from "./ingest-rules"
 export * from "./ingest-keys"
 export * from "./source-maps"
+export * from "./deployments"
 export * from "./sources"
 export * from "./integrations"
 export * from "./oauth-return"

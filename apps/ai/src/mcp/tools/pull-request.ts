@@ -9,7 +9,7 @@
  * Internal audience: these read a repository's diff on the org's behalf and exist for Maple's own
  * review agent, not for MCP clients.
  */
-import { Effect, Schema, Array as Arr, String as Str } from "effect"
+import { Number as Num, Effect, Schema, Array as Arr, String as Str } from "effect"
 import {
 	annotatePatch,
 	classifyChangedFile,
@@ -19,6 +19,7 @@ import {
 	type PrChangedFileKind,
 	type PullRequestContext,
 	type PullRequestFile,
+	type TenantContext,
 } from "@maple/domain/http"
 import { PrChangedFilesOutput, PrContextOutput, PrFileDiffOutput } from "@maple/domain/mcp-outputs"
 import { CurrentMcpTenant } from "../tenant"
@@ -93,7 +94,7 @@ export const changedFilesOutput = (
 		hasPatch: file.patch !== null,
 	}))
 	const counts = new Map<ChangedFileKind, number>()
-	for (const file of classified) counts.set(file.kind, (counts.get(file.kind) ?? 0) + 1)
+	for (const file of classified) counts.set(file.kind, Num.increment(counts.get(file.kind) ?? 0))
 	return {
 		repository,
 		number,
@@ -107,7 +108,9 @@ export const changedFilesOutput = (
 /** What `pr_changed_files` reads as. */
 export const changedFilesDoc = (output: ChangedFilesOutput): ToolDoc => ({
 	title: `Pull request #${output.number} of ${output.repository}: ${output.total} changed ${output.total === 1 ? "file" : "files"}`,
-	...(output.total === 0 ? { empty: { message: "This pull request changes no files." } } : undefined),
+	...(output.total === 0
+		? { empty: { message: "This pull request changes no files." } }
+		: { untrusted: true as const }),
 	blocks:
 		output.total === 0
 			? []
@@ -124,7 +127,7 @@ export const changedFilesDoc = (output: ChangedFilesOutput): ToolDoc => ({
 						: []),
 					doc.text(`Files to review: ${output.reviewedCount}.`),
 					doc.text(
-						"Source, infra, config and test files are reviewed; generated files, docs, tooling and lockfiles are not. A file marked `no patch` is binary or too large for the provider to inline; read it with read_source_file at the head SHA if it matters.",
+						"Source, infra, config, tooling and test files are reviewed; generated files, docs and lockfiles are not. A file marked `no patch` is binary or too large for the provider to inline; read it with read_source_file at the head SHA if it matters.",
 					),
 				],
 	...(output.files.length < output.total
@@ -171,10 +174,13 @@ export const fileDiffsOutput = (
 			continue
 		}
 		const patch = file.patch === null ? null : annotatePatch(file.patch)
-		const size =
-			file.path.length +
-			(patch === null ? 200 : Arr.reduce(patch.lines, 0, (sum, line) => sum + line.length + 1))
-		if (shown.length > 0 && chars + size > MAX_BATCH_CHARS) {
+		const size = Num.sum(
+			file.path.length,
+			patch === null
+				? 200
+				: Arr.reduce(patch.lines, 0, (sum, line) => Num.increment(Num.sum(sum, line.length))),
+		)
+		if (shown.length > 0 && Num.sum(chars, size) > MAX_BATCH_CHARS) {
 			deferred.push(wanted)
 			continue
 		}
@@ -187,7 +193,7 @@ export const fileDiffsOutput = (
 			lines: patch === null ? null : patch.lines,
 			truncated: patch?.truncated ?? false,
 		})
-		chars += size
+		chars = Num.sum(chars, size)
 	}
 	deferred.push(...paths.slice(MAX_BATCH_PATHS))
 	return { repository, number, files: shown, notChanged, deferred, maxDiffLines: PR_FILE_DIFF_MAX_LINES }
@@ -202,7 +208,7 @@ const diffBlocks = (file: FileDiffOutput["files"][number], maxDiffLines: number)
 				),
 			]
 		: [
-				doc.code("", Arr.join(file.lines, "\n")),
+				doc.untrusted(Arr.join(file.lines, "\n")),
 				...(file.truncated
 					? [
 							doc.text(
@@ -216,6 +222,7 @@ const diffBlocks = (file: FileDiffOutput["files"][number], maxDiffLines: number)
 /** What `pr_file_diff` reads as. */
 export const fileDiffsDoc = (output: FileDiffOutput): ToolDoc => ({
 	title: `Pull request #${output.number} of ${output.repository}: ${output.files.length} ${output.files.length === 1 ? "diff" : "diffs"}`,
+	...(output.files.length === 0 ? undefined : { untrusted: true as const }),
 	blocks: [
 		...(Arr.some(output.files, (file) => file.lines !== null)
 			? [
@@ -286,12 +293,17 @@ export const contextOutput = (
 		line: comment.line,
 		body: clipText(comment.body, CONTEXT_COMMENT_CHARS),
 	})),
-	checks: [...context.checks].sort((a, b) => Number(failing(b.conclusion)) - Number(failing(a.conclusion))),
+	checks: [...context.checks].sort((a, b) =>
+		Num.subtract(Number(failing(b.conclusion)), Number(failing(a.conclusion))),
+	),
 })
 
 /** What `pr_context` reads as: commits, what is already said, and the head checks, failing first. */
 export const contextDoc = (output: ContextOutput): ToolDoc => ({
 	title: `Pull request #${output.number}: context`,
+	...(output.commits.length === 0 && output.comments.length === 0 && output.checks.length === 0
+		? undefined
+		: { untrusted: true as const }),
 	blocks: [
 		doc.heading(`Commits (${output.commits.length})`),
 		...(output.commits.length === 0
@@ -313,11 +325,14 @@ export const contextDoc = (output: ContextOutput): ToolDoc => ({
 		...(output.comments.length === 0
 			? []
 			: [
-					doc.list(
-						Arr.map(
-							output.comments,
-							(comment) =>
-								`@${comment.author}${comment.path === null ? "" : ` on ${comment.path}${comment.line === null ? "" : `:${comment.line}`}`}: ${comment.body}`,
+					doc.untrusted(
+						Arr.join(
+							Arr.map(
+								output.comments,
+								(comment) =>
+									`- @${comment.author}${comment.path === null ? "" : ` on ${comment.path}${comment.line === null ? "" : `:${comment.line}`}`}: ${comment.body}`,
+							),
+							"\n",
 						),
 					),
 				]),
@@ -366,24 +381,52 @@ const fromPullRequestError = (operation: string, number: number) => (error: VcsL
 			})
 		: fromVcsLookupError(operation)(error)
 
+/**
+ * One read per run and key. A run's tool calls (its `review_files` children's included) share one
+ * tenant object, and a review session is pinned to one head, so a run needs the provider's file
+ * listing and context only once, not once per `pr_file_diff`. Keyed weakly, so a finished run's
+ * reads go with it; a failed read is dropped, so the next call asks the provider again.
+ */
+export const perRun = <A, E>() => {
+	const runs = new WeakMap<TenantContext, Map<string, Effect.Effect<A, E>>>()
+	return (tenant: TenantContext, key: string, read: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+		Effect.suspend(() => {
+			const reads = runs.get(tenant) ?? new Map<string, Effect.Effect<A, E>>()
+			runs.set(tenant, reads)
+			const held = reads.get(key)
+			if (held !== undefined) return held
+			return Effect.flatMap(Effect.cached(read), (once) => {
+				const kept = once.pipe(Effect.tapError(() => Effect.sync(() => reads.delete(key))))
+				reads.set(key, kept)
+				return kept
+			})
+		})
+}
+
+const filesOfRun = perRun<ReadonlyArray<PullRequestFile>, VcsLookupError>()
+const contextOfRun = perRun<PullRequestContext, VcsLookupError>()
+
 export function registerPullRequestTools(server: McpToolRegistrar) {
 	server.define({
 		name: "pr_changed_files",
 		title: "PR Changed Files",
 		description:
-			"List every file one pull request changes, with additions, deletions and a coarse kind (source, test, generated, docs, config, infra, tooling, lockfile). Call it first when reviewing a pull request; generated files, docs, tooling and lockfiles are not reviewed. Read the rest with pr_file_diff. The repository must be the one named in the review's first message.",
+			"List every file one pull request changes, with additions, deletions and a coarse kind (source, test, generated, docs, config, infra, tooling, lockfile). Call it first when reviewing a pull request; generated files, docs and lockfiles are not reviewed. Read the rest with pr_file_diff. The repository must be the one named in the review's first message.",
 		parameters: Schema.Struct({ repository: REPOSITORY, number: NUMBER }),
 		hints: HINTS,
 		permission: "telemetry:read",
 		audience: INTERNAL,
+		untrustedOutput: true,
 		phrases: ["Listing changed files"],
 		handler: Effect.fn("McpTool.prChangedFiles")(function* ({ repository, number }) {
 			yield* checkNumber(number)
 			const tenant = yield* CurrentMcpTenant
 			const source = yield* VcsSourceService
-			const files = yield* source
-				.listPullRequestFiles(tenant.orgId, Str.trim(repository), number)
-				.pipe(Effect.mapError(fromPullRequestError("pr_changed_files", number)))
+			const files = yield* filesOfRun(
+				tenant,
+				`${Str.trim(repository)}#${number}`,
+				source.listPullRequestFiles(tenant.orgId, Str.trim(repository), number),
+			).pipe(Effect.mapError(fromPullRequestError("pr_changed_files", number)))
 			return changedFilesOutput(Str.trim(repository), number, files)
 		}),
 		render: changedFilesDoc,
@@ -398,14 +441,17 @@ export function registerPullRequestTools(server: McpToolRegistrar) {
 		hints: HINTS,
 		permission: "telemetry:read",
 		audience: INTERNAL,
+		untrustedOutput: true,
 		phrases: ["Reading the pull request"],
 		handler: Effect.fn("McpTool.prContext")(function* ({ repository, number }) {
 			yield* checkNumber(number)
 			const tenant = yield* CurrentMcpTenant
 			const source = yield* VcsSourceService
-			const context = yield* source
-				.getPullRequestContext(tenant.orgId, Str.trim(repository), number)
-				.pipe(Effect.mapError(fromPullRequestError("pr_context", number)))
+			const context = yield* contextOfRun(
+				tenant,
+				`${Str.trim(repository)}#${number}`,
+				source.getPullRequestContext(tenant.orgId, Str.trim(repository), number),
+			).pipe(Effect.mapError(fromPullRequestError("pr_context", number)))
 			return contextOutput(Str.trim(repository), number, context)
 		}),
 		render: contextDoc,
@@ -427,6 +473,7 @@ export function registerPullRequestTools(server: McpToolRegistrar) {
 		hints: HINTS,
 		permission: "telemetry:read",
 		audience: INTERNAL,
+		untrustedOutput: true,
 		phrases: ["Reading a diff"],
 		handler: Effect.fn("McpTool.prFileDiff")(function* ({ repository, number, path, paths }) {
 			yield* checkNumber(number)
@@ -450,9 +497,11 @@ export function registerPullRequestTools(server: McpToolRegistrar) {
 			}
 			const tenant = yield* CurrentMcpTenant
 			const source = yield* VcsSourceService
-			const files = yield* source
-				.listPullRequestFiles(tenant.orgId, Str.trim(repository), number)
-				.pipe(Effect.mapError(fromPullRequestError("pr_file_diff", number)))
+			const files = yield* filesOfRun(
+				tenant,
+				`${Str.trim(repository)}#${number}`,
+				source.listPullRequestFiles(tenant.orgId, Str.trim(repository), number),
+			).pipe(Effect.mapError(fromPullRequestError("pr_file_diff", number)))
 			return fileDiffsOutput(Str.trim(repository), number, files, wanted)
 		}),
 		render: fileDiffsDoc,

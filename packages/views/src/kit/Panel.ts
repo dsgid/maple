@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import {
 	panelBodyStyles,
@@ -17,13 +15,11 @@ import {
 	panelStyles,
 	panelTitleStyles,
 	panelToneStyles,
-} from "../ui/panel.styles"
-import { typographyClass } from "../ui/typography.helpers"
+} from "./panel.styles"
+import { typographyClass } from "./typography.helpers"
 
 // The flat bordered section frame (Effect UI), as `../ui/panel` draws it. `Panel`, `PanelTitle`,
 // `PanelBody` and `PanelChartBody` return their builder: the caller adds the children.
-
-export type { PanelTone } from "../ui/panel.helpers"
 
 export type PanelOptions = Readonly<{
 	padded?: boolean | "sm" | undefined
@@ -41,14 +37,19 @@ export type PanelOptions = Readonly<{
 	/** Edge to edge on the media backdrop, for a figure taken fullscreen. */
 	bleed?: boolean | undefined
 	/** The panel's own type: mono (a chart figure), small (a list row), or small and muted (a raw payload in a `pre`). */
-	text?: "mono" | "xs" | "xs-muted" | undefined
+	text?: "mono" | "xs" | "xs-muted" | "sm-muted" | undefined
 	/** Inside a link card (`group`): the sunken fill while the card is hovered. */
 	isGroupHovered?: boolean | undefined
 	/** A collapsed card that opens on press: the stronger fill under the pointer. */
 	isHoverRaised?: boolean | undefined
 }>
 
-const TEXT_STYLES = { mono: "font-mono", xs: "text-xs", "xs-muted": "text-xs text-muted-foreground" } as const
+const TEXT_STYLES = {
+	mono: "font-mono",
+	xs: "text-xs",
+	"xs-muted": "text-xs text-muted-foreground",
+	"sm-muted": "text-sm text-muted-foreground",
+} as const
 
 const JOINED_STYLES = { top: "rounded-t-none border-t-0", bottom: "rounded-b-none shadow-none" } as const
 
@@ -76,7 +77,7 @@ export const Panel = <M>(h: Html.H<M>, options: PanelOptions = {}) =>
 					? panelPaddingStyles.md
 					: null,
 			options.className,
-			options.isGroupHovered === true && "group-hover:bg-surface-sunken",
+			options.isGroupHovered === true && "group-hover:bg-surface-sunken group-active:bg-surface-sunken",
 			options.isHoverRaised === true && "hover:bg-surface-strong active:bg-surface-strong",
 			options.text === undefined ? null : TEXT_STYLES[options.text],
 			options.raised === true && "shadow-raised",

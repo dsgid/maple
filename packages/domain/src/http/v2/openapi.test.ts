@@ -1,3 +1,4 @@
+import assert from "node:assert/strict"
 import { describe, expect, it } from "@effect/vitest"
 import { Option, Schema, Struct, Array as Arr, Record as Rec, String as Str } from "effect"
 import { OpenApi } from "effect/http-api"
@@ -46,15 +47,16 @@ const schemaBranches = (schema: GeneratedOpenApiObject): ReadonlyArray<Generated
 		| undefined
 	return alternatives === undefined ? [resolved] : Arr.flatMap(alternatives, schemaBranches)
 }
+const errorTag = (branch: GeneratedOpenApiObject): string => {
+	const tag = branch.properties.error.properties._tag
+	assert.equal(tag.type, "string")
+	assert.equal(tag.enum.length, 1)
+	return tag.enum[0] as string
+}
+
 const responseErrorTags = (method: string, path: string, status: string): ReadonlyArray<string> => {
 	const response = operation(method, path).responses[status] as GeneratedOpenApiObject
-	const responseSchema = response.content["application/json"].schema as GeneratedOpenApiObject
-	return Arr.map(schemaBranches(responseSchema), (branch) => {
-		const tag = resolveSchema(branch).properties.error.properties._tag
-		expect(tag.type).toBe("string")
-		expect(tag.enum).toHaveLength(1)
-		return tag.enum[0] as string
-	})
+	return Arr.map(schemaBranches(response.content["application/json"].schema), errorTag)
 }
 
 const OpenApiOperationMetadata = Schema.Struct({
@@ -82,6 +84,7 @@ describe("MapleApiV2 OpenAPI", () => {
 		expect(surface).toEqual([
 			"DELETE /v2/alerts/destinations/{id}",
 			"DELETE /v2/alerts/escalation_chains/{id}",
+			"DELETE /v2/alerts/flows/{id}",
 			"DELETE /v2/alerts/maintenance_windows/{id}",
 			"DELETE /v2/alerts/oncall_schedules/{id}",
 			"DELETE /v2/alerts/oncall_schedules/{id}/calendar_feed",
@@ -121,6 +124,10 @@ describe("MapleApiV2 OpenAPI", () => {
 			"GET /v2/alerts/destinations/{id}",
 			"GET /v2/alerts/escalation_chains",
 			"GET /v2/alerts/escalation_chains/{id}",
+			"GET /v2/alerts/flow_runs/{id}",
+			"GET /v2/alerts/flows",
+			"GET /v2/alerts/flows/{id}",
+			"GET /v2/alerts/flows/{id}/runs",
 			"GET /v2/alerts/incidents",
 			"GET /v2/alerts/incidents/{id}",
 			"GET /v2/alerts/incidents/{id}/events",
@@ -159,6 +166,8 @@ describe("MapleApiV2 OpenAPI", () => {
 			"GET /v2/data_sources",
 			"GET /v2/data_sources/{id}",
 			"GET /v2/data_sources/{id}/catalog",
+			"GET /v2/deployments",
+			"GET /v2/deployments/{id}",
 			"GET /v2/device_credentials/{installation_id}/attestation_challenge",
 			"GET /v2/environments",
 			"GET /v2/error_issues",
@@ -223,6 +232,9 @@ describe("MapleApiV2 OpenAPI", () => {
 			"GET /v2/slos/{id}",
 			"GET /v2/slos/{id}/history",
 			"GET /v2/slos/{id}/status",
+			"GET /v2/smart_alerts/settings",
+			"GET /v2/smart_alerts/shadow",
+			"GET /v2/smart_alerts/shadow/decisions",
 			"GET /v2/source_maps",
 			"GET /v2/sources",
 			"GET /v2/sources/usage",
@@ -250,6 +262,7 @@ describe("MapleApiV2 OpenAPI", () => {
 			"GET /v2/widget_summary/pages",
 			"PATCH /v2/alerts/destinations/{id}",
 			"PATCH /v2/alerts/escalation_chains/{id}",
+			"PATCH /v2/alerts/flows/{id}",
 			"PATCH /v2/alerts/maintenance_windows/{id}",
 			"PATCH /v2/alerts/oncall_schedules/{id}",
 			"PATCH /v2/alerts/rules/{id}",
@@ -278,6 +291,10 @@ describe("MapleApiV2 OpenAPI", () => {
 			"POST /v2/alerts/destinations/telegram/chats",
 			"POST /v2/alerts/destinations/{id}/test",
 			"POST /v2/alerts/escalation_chains",
+			"POST /v2/alerts/flow_runs/{id}/cancel",
+			"POST /v2/alerts/flows",
+			"POST /v2/alerts/flows/backtest",
+			"POST /v2/alerts/flows/validate",
 			"POST /v2/alerts/incidents/{id}/acknowledge",
 			"POST /v2/alerts/incidents/{id}/resolve",
 			"POST /v2/alerts/incidents/{id}/unacknowledge",
@@ -306,6 +323,7 @@ describe("MapleApiV2 OpenAPI", () => {
 			"POST /v2/data_sources",
 			"POST /v2/data_sources/{id}/catalog/refresh",
 			"POST /v2/data_sources/{id}/test",
+			"POST /v2/deployments",
 			"POST /v2/device_tokens",
 			"POST /v2/error_issues/{id}/claim",
 			"POST /v2/error_issues/{id}/merge",
@@ -390,6 +408,7 @@ describe("MapleApiV2 OpenAPI", () => {
 			"PUT /v2/error_issues/{id}/severity",
 			"PUT /v2/mobile_devices/{token}",
 			"PUT /v2/mobile_devices/{token}/live_activities/{incident_id}",
+			"PUT /v2/smart_alerts/settings",
 			"PUT /v2/status_pages/{id}/config",
 			"PUT /v2/status_pages/{id}/custom_domain",
 			"PUT /v2/status_pages/{id}/password",
@@ -618,6 +637,9 @@ describe("MapleApiV2 OpenAPI", () => {
 	})
 
 	it("gives every error response an exhaustive literal-tag union", () => {
+		// Many operations reference the same component. Verify each union and status
+		// on every operation, and each component's field declarations once.
+		const checked = new WeakSet<GeneratedOpenApiObject>()
 		for (const [path, item] of Rec.toEntries(spec.paths ?? {})) {
 			// @effect-diagnostics-next-line preferEffectRecord:off -- not a record type; Rec.toEntries would need a cast
 			for (const [method, candidate] of Object.entries(item ?? {})) {
@@ -625,62 +647,32 @@ describe("MapleApiV2 OpenAPI", () => {
 				const op = candidate as GeneratedOpenApiObject
 				for (const status of Rec.keys(op.responses)) {
 					if (Number(status) < 400) continue
-					const response = (candidate as GeneratedOpenApiObject).responses[
-						status
-					] as GeneratedOpenApiObject
-					const responseSchema = response.content["application/json"]
-						.schema as GeneratedOpenApiObject
-					const branches = schemaBranches(responseSchema)
-					const tags = responseErrorTags(method, path, status)
-					expect(
-						tags.length,
-						`${Str.toUpperCase(method)} ${path} ${status} has tags`,
-					).toBeGreaterThan(0)
-					expect(
-						new Set(tags).size,
-						`${Str.toUpperCase(method)} ${path} ${status} tags are unique`,
-					).toBe(tags.length)
-					for (const tag of tags) {
-						expect(tag, `${Str.toUpperCase(method)} ${path} ${status} tag`).toMatch(
-							/^@maple\/http\//,
-						)
-					}
-					for (const branch of branches) {
-						const envelope = resolveSchema(branch)
+					const label = `${Str.toUpperCase(method)} ${path} ${status}`
+					const branches = schemaBranches(op.responses[status].content["application/json"].schema)
+					const tags = Arr.map(branches, errorTag)
+					assert.ok(tags.length > 0, `${label} has tags`)
+					assert.equal(new Set(tags).size, tags.length, `${label} tags are unique`)
+					const category = errorTypeForStatus(
+						Number(status) as Parameters<typeof errorTypeForStatus>[0],
+					)
+					for (const envelope of branches) {
 						const body = envelope.properties.error as GeneratedOpenApiObject
-						const label = `${Str.toUpperCase(method)} ${path} ${status}`
-						expect(envelope.required, `${label} envelope fields`).toEqual(["error"])
-						expect(envelope.additionalProperties, `${label} envelope is closed`).toBe(false)
-						expect(body.required, `${label} body fields`).toEqual([
-							"_tag",
-							"type",
-							"code",
-							"title",
-							"message",
-							"retryable",
-							"recovery",
-						])
-						expect(body.additionalProperties, `${label} body is closed`).toBe(false)
-						for (const field of ["_tag", "type", "code", "title", "retryable", "recovery"]) {
-							expect(body.properties[field].enum, `${label} ${field} is exact`).toHaveLength(1)
+						assert.deepEqual(body.properties.type.enum, [category], `${label} status category`)
+						if (checked.has(envelope)) continue
+						checked.add(envelope)
+						assert.match(errorTag(envelope), /^@maple\/http\//, `${label} tag`)
+						assert.deepEqual(envelope.required, ["error"], `${label} envelope fields`)
+						assert.equal(envelope.additionalProperties, false, `${label} envelope is closed`)
+						assert.deepEqual(
+							body.required,
+							["_tag", "type", "code", "title", "message", "retryable", "recovery"],
+							`${label} body fields`,
+						)
+						assert.equal(body.additionalProperties, false, `${label} body is closed`)
+						for (const field of ["code", "title", "retryable", "recovery"]) {
+							assert.equal(body.properties[field].enum.length, 1, `${label} ${field} is exact`)
 						}
-						expect(body.properties.message.type, `${label} message`).toBe("string")
-						expect(body.properties.type.enum, `${label} status category`).toEqual([
-							errorTypeForStatus(
-								Number(status) as
-									| 400
-									| 401
-									| 403
-									| 404
-									| 409
-									| 413
-									| 429
-									| 500
-									| 502
-									| 503
-									| 504,
-							),
-						])
+						assert.equal(body.properties.message.type, "string", `${label} message`)
 					}
 				}
 			}

@@ -10,7 +10,7 @@ import {
 	type AlertDeliveryFailure,
 	type AlertDestinationType,
 } from "@maple/domain/http"
-import { Clock, Duration, Effect, Option, String as Str } from "effect"
+import { Number as Num, Clock, Duration, Effect, Option, String as Str } from "effect"
 import { constTrue } from "effect/Function"
 import { HttpBody, HttpClient, HttpClientRequest } from "effect/http"
 import type { HttpClientResponse } from "effect/http"
@@ -36,14 +36,16 @@ export const makeDeliveryError = (message: string, destinationType?: AlertDestin
 	})
 
 /** A failure body is read only this far: the message keeps 500 chars of it. */
-const MAX_ERROR_BODY_BYTES = 16 * 1024
+const MAX_ERROR_BODY_BYTES = Num.multiply(16, 1024)
 
 /** Largest ack body a transport may `interpret` (Telegram's `{ ok }` is tiny). */
-const MAX_ACK_BODY_BYTES = 1024 * 1024
+const MAX_ACK_BODY_BYTES = Num.multiply(1024, 1024)
 
 /** Time left before `deadline` (epoch ms), never negative. */
 const remainingUntil = (deadline: number) =>
-	Effect.map(Clock.currentTimeMillis, (now) => Duration.millis(Math.max(0, deadline - now)))
+	Effect.map(Clock.currentTimeMillis, (now) =>
+		Duration.millis(Num.ReducerMax.combine(0, Num.subtract(deadline, now))),
+	)
 
 /**
  * Best-effort read of a failure body for the error message. Truncated and
@@ -165,18 +167,42 @@ const sendHttp = Effect.fn("AlertDelivery.http", { kind: "client" })(function* <
 	if (Duration.isZero(left)) return yield* timedOut
 
 	const response = yield* withinDeadline(
-		(spec.guarded ? guard(scoped) : scoped).execute(request).pipe(
-			// The client's own span records `url.full`, and Discord and
-			// Telegram carry their delivery token in the URL path. This span is the
-			// client span.
-			Effect.provideService(HttpClient.TracerDisabledWhen, constTrue),
-			Effect.catchTags({
-				"@maple/safe-fetch/UrlValidationError": (error) =>
-					Effect.fail(makeDeliveryError(error.message, transport.type, error)),
-				HttpClientError: (error) =>
-					Effect.fail(makeDeliveryError(describeHttpClientError(error), transport.type, error)),
-			}),
-		),
+		(spec.guarded
+			? guard(scoped, {
+					rejectMethodDowngrade: true,
+					rejectProtocolDowngrade: true,
+					stripCrossOriginHeaders: ["x-maple-signature"],
+				})
+			: scoped
+		)
+			.execute(request)
+			.pipe(
+				// The client's own span records `url.full`, and Discord and
+				// Telegram carry their delivery token in the URL path. This span is the
+				// client span.
+				Effect.provideService(HttpClient.TracerDisabledWhen, constTrue),
+				Effect.catchTags({
+					"@maple/safe-fetch/UrlValidationError": (error) => {
+						// Redirect loops and malformed Location headers can be transient upstream
+						// issues; keep them retryable rather than feeding destination auto-disable.
+						// Host, scheme, credential, and method-downgrade rejections stay terminal.
+						const transientRedirect =
+							error.reason === "too_many_redirects" ||
+							error.reason === "invalid_redirect_location"
+						return Effect.fail(
+							transientRedirect
+								? makeDeliveryError(error.message, transport.type, error)
+								: new AlertDeliveryRejectedError({
+										message: error.message,
+										destinationType: transport.type,
+										cause: error,
+									}),
+						)
+					},
+					HttpClientError: (error) =>
+						Effect.fail(makeDeliveryError(describeHttpClientError(error), transport.type, error)),
+				}),
+			),
 	)
 	yield* Effect.annotateCurrentSpan({ "http.response.status_code": response.status })
 	// Body reads are byte-bounded only, so they get what is left of the deadline
@@ -230,7 +256,8 @@ export const runHttpTransport = <Config>(
 	runtime: TransportRuntime,
 ): Effect.Effect<DispatchResult, AlertDeliveryFailure, HttpClient.HttpClient> =>
 	Effect.gen(function* () {
-		const deadline = (yield* Clock.currentTimeMillis) + runtime.timeoutMs
+		const currentTimeMs = yield* Clock.currentTimeMillis
+		const deadline = Num.sum(currentTimeMs, runtime.timeoutMs)
 		const interpret = transport.interpret
 		// A 2xx is not proof of delivery for every provider — Telegram answers 200
 		// with `{ ok: false }` — so a transport may claim the body.

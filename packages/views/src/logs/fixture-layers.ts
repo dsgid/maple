@@ -1,12 +1,10 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * The log queries on fixture data, for parity tests, scene tests and lab entries in both apps.
  * Each read answers with what `answers` gives it, `"never"` (still loading) or `"fail"`.
  */
 import { Effect, Layer } from "effect"
 import { type LoadFailure, toLoadFailure } from "../data/load-failure"
-import type { LogRecord } from "../ui/logs/log-row-view"
+import type { LogRecord } from "../kit/logs/log-row-view"
 import {
 	FIXTURE_ATTRIBUTE_KEYS,
 	FIXTURE_FACETS,

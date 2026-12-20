@@ -42,7 +42,7 @@ If the app uses LlamaIndex's own `llama-index-observability-otel`, remove it. Ma
 export OTEL_SERVICE_NAME=support-agent
 export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production
 export OTEL_EXPORTER_OTLP_ENDPOINT=https://ingest.maple.dev
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer YOUR_INGEST_KEY"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20YOUR_INGEST_KEY"
 ```
 
 EU organizations use `https://ingest.eu.maple.dev`. If you pass `endpoint=` to `OTLPSpanExporter` in code instead, it has to end in `/v1/traces`.
@@ -180,3 +180,4 @@ Cost shows as unpriced and streamed model calls last about 1 ms. Both are expect
 
 - [Agent Sessions overview](/docs/agent-sessions/overview): what Maple builds from these spans.
 - [OpenRouter](/docs/agent-tracing/openrouter): cost per call if your models go through OpenRouter.
+- [All agent tracing guides](/docs/agent-tracing): compare supported frameworks, provider SDKs, and gateways.

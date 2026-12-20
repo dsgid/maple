@@ -1,5 +1,3 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * The log detail sheet (Effect UI), as `../log-sheet`: a right-hand sheet for one log (hero, meta
  * strip, error banner, tabs), or with `isPage` every panel laid out for the log's own page. The
@@ -7,17 +5,17 @@
  * Attributes tab, another log in the same session keeps the tab. The panels read through
  * `LogSource` while they are on show. The Infrastructure tab is the app's: its `infrastructure` slot.
  */
-import { Command, UiSchema, View } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Command, UiSchema, View } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { writeClipboard } from "@maple/ui/lib/clipboard"
-import { Array as Arr, Effect, Schema, String as Str } from "effect"
+import { Number as Num, Array as Arr, Effect, Schema, String as Str, Option } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import type { LoadFailure } from "../../data/load-failure"
 import type { TraceSpans } from "../log-source"
 import { AttributeSource } from "../../kit/attributes/AttributesPanelMessage"
 import { AttributesPanel } from "../../kit/attributes/AttributesPanel"
 import { CopyStatus } from "../../kit/CopyButton"
-import { afterCopyStatusHold } from "../../ui/copy-button.helpers"
+import { afterCopyStatusHold } from "../../kit/copy-button.helpers"
 import { Dialog } from "../../kit/Dialog"
 import { DialogPortal, DialogTitle } from "../../kit/DialogView"
 import { Icon } from "../../kit/Icon"
@@ -25,11 +23,10 @@ import { Panel, PanelBody, PanelHeader } from "../../kit/Panel"
 import { ScrollArea } from "../../kit/ScrollArea"
 import { VStack } from "../../kit/Stack"
 import { TabsView } from "../../kit/Tabs"
-import { focusToggleGroupItem } from "../../kit/ToggleGroup"
 import { Tooltip, TooltipPortal } from "../../kit/Tooltip"
-import type { IconName } from "../../ui/icon.helpers"
-import { LogRecord } from "../../ui/logs/log-row-view"
-import { vstackClass } from "../../ui/stack.helpers"
+import type { IconName } from "../../kit/icon.helpers"
+import { LogRecord } from "../../kit/logs/log-row-view"
+import { vstackClass } from "../../kit/stack.helpers"
 import { TAB_LABELS, tabValues } from "../log-sheet/derive"
 import { contextInput, contextKey, instanceAttribute, traceLogsInput } from "../log-sheet/panels"
 import { ListLogs, ReadTraceSpans } from "../queries"
@@ -219,7 +216,9 @@ const contextArgs = (model: LogSheetModel, props: LogSheetProps, side: "before" 
 	const { log } = props
 	if (log === null || !isShowing(model, props, "context")) return undefined
 	const request = contextInput(log, scopedInstanceOf(model, log), side, props.pinnedNamespace)
-	return request === undefined ? undefined : { scope: props.scope, request }
+	return Option.getOrUndefined(
+		Option.map(Option.fromUndefinedOr(request), (request) => ({ scope: props.scope, request })),
+	)
 }
 
 const LogSheetDef = Html.component({
@@ -235,16 +234,12 @@ const LogSheetDef = Html.component({
 			dropPrevious: true,
 			args: ({ model, props }) => {
 				const trace = traceArgs(model, props)
-				return trace === undefined
-					? undefined
-					: {
-							scope: props.scope,
-							request: traceLogsInput(
-								trace.traceId,
-								trace.log.timestamp,
-								props.pinnedNamespace,
-							),
-						}
+				return Option.getOrUndefined(
+					Option.map(Option.fromUndefinedOr(trace), (trace) => ({
+						scope: props.scope,
+						request: traceLogsInput(trace.traceId, trace.log.timestamp, props.pinnedNamespace),
+					})),
+				)
 			},
 		},
 		traceSpans: {
@@ -252,9 +247,13 @@ const LogSheetDef = Html.component({
 			dropPrevious: true,
 			args: ({ model, props }) => {
 				const trace = traceArgs(model, props)
-				return trace === undefined
-					? undefined
-					: { scope: props.scope, traceId: trace.traceId, timestamp: trace.log.timestamp }
+				return Option.getOrUndefined(
+					Option.map(Option.fromUndefinedOr(trace), (trace) => ({
+						scope: props.scope,
+						traceId: trace.traceId,
+						timestamp: trace.log.timestamp,
+					})),
+				)
 			},
 		},
 		contextBefore: {
@@ -291,7 +290,7 @@ const forThisLog = (
 })
 
 const startCopy = (model: LogSheetModel, copyId: string) => {
-	const generation = model.copy.generation + 1
+	const generation = Num.increment(model.copy.generation)
 	return { copy: { id: copyId, status: "idle" as const, generation }, generation }
 }
 
@@ -558,7 +557,3 @@ export const LogSheet = LogSheetDef.make({
 	},
 	view: (h, model) => LogSheetBody(h, model, h.props, h.queries, h.slots.infrastructure),
 })
-
-/** Focus for an arrow key on the context scope toggle (`ToggleGroup`'s roving focus). */
-export const focusContextScope = (index: number) =>
-	focusToggleGroupItem("Context scope", index, LogSheetMessage.PressedContextScopeArrow({ index }))

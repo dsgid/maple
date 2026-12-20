@@ -1,6 +1,6 @@
 ---
-title: "Trace Hugging Face smolagents with OpenTelemetry"
-description: "Send smolagents runs to Maple through the OpenInference instrumentor so each conversation shows up as one Agent Session."
+title: "Trace smolagents with OpenTelemetry"
+description: "Send Hugging Face smolagents runs to Maple via OpenInference and OpenTelemetry, grouped into one Agent Session per conversation."
 group: "AI Frameworks"
 order: 25
 navLabel: "smolagents"
@@ -40,7 +40,7 @@ Point the exporter at Maple. For an EU organization, use `https://ingest.eu.mapl
 export OTEL_SERVICE_NAME=support-agent
 export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production
 export OTEL_EXPORTER_OTLP_ENDPOINT=https://ingest.maple.dev
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer YOUR_INGEST_KEY"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20YOUR_INGEST_KEY"
 ```
 
 Add a `tracing.py` and import it at the top of your entry point, before the first `agent.run()`:
@@ -146,3 +146,4 @@ Run two or three messages through `handle_message` with the same conversation id
 
 - [Agent Sessions overview](/docs/agent-sessions/overview)
 - [LiteLLM](/docs/agent-tracing/litellm) and [OpenRouter](/docs/agent-tracing/openrouter), if your models go through either gateway
+- [All agent tracing guides](/docs/agent-tracing): compare supported frameworks, provider SDKs, and gateways.

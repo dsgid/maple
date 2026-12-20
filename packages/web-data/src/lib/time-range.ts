@@ -1,11 +1,6 @@
 import { TinybirdDateTime } from "@maple/domain/query-engine"
-import {
-	isCalendarAlignedShorthand,
-	resolveRelativeRangeToWarehouse,
-	snapRangeForCache,
-	WarehouseTimeInput,
-} from "@maple/query-engine"
-import { Option, Schema, String as Str } from "effect"
+import { resolveTimeRangeWindow, WarehouseTimeInput } from "@maple/query-client"
+import { Number as Num, Option, Schema, String as Str } from "effect"
 
 export interface TimeRange {
 	startTime: string
@@ -23,12 +18,12 @@ export function snapTimestamp(value: string): string {
 	if (value.length !== 19 || value[4] !== "-" || value[10] !== " ") return value
 	const seconds = parseInt(Str.slice(17, 19)(value), 10)
 	if (Number.isNaN(seconds)) return value
-	const snapped = seconds - (seconds % CACHE_SNAP_INTERVAL_S)
-	return Str.slice(0, 17)(value) + Str.padStart(2, "0")(snapped.toString())
+	const snapped = Num.subtract(seconds, Num.remainder(seconds, CACHE_SNAP_INTERVAL_S))
+	return `${Str.slice(0, 17)(value)}${Str.padStart(2, "0")(snapped.toString())}`
 }
 
 export interface ResolveTimeRangeOptions {
-	/** The zone day-aligned presets ("today", "7d") start their day in; omitted is `resolveRelativeRangeToWarehouse`'s default. */
+	/** The zone day-aligned presets ("today", "7d") start their day in; omitted is `resolveTimeRangeWindow`'s default. */
 	readonly timeZone?: string | undefined
 	/** Floor the endpoint to the cache-key grid. Default `true`; `false` after an explicit refresh. */
 	readonly snap?: boolean | undefined
@@ -59,12 +54,15 @@ export function resolveTimeRangeAt(
 			startTime: toWarehouseBound(startTime),
 			endTime: toWarehouseBound(endTime),
 		})
-		if (Option.isSome(explicit)) return explicit.value
+		if (Option.isSome(explicit)) {
+			// Validate the wire shape first, then resolve the pair before losing
+			// fractional precision from each bound independently.
+			return resolveTimeRangeWindow({ type: "absolute", startTime, endTime }) ?? explicit.value
+		}
 	}
-	const resolved =
-		resolveRelativeRangeToWarehouse(defaultRange, nowMs, options.timeZone) ??
-		resolveRelativeRangeToWarehouse("12h", nowMs, options.timeZone)!
-	return options.snap === false
-		? resolved
-		: snapRangeForCache(resolved, { anchoredStart: isCalendarAlignedShorthand(defaultRange) })
+	const clock = { ...options, nowMs }
+	return (
+		resolveTimeRangeWindow({ type: "relative", value: defaultRange }, clock) ??
+		resolveTimeRangeWindow({ type: "relative", value: "12h" }, clock)!
+	)
 }

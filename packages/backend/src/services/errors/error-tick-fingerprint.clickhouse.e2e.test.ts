@@ -36,7 +36,7 @@ import { AuditLogService } from "@maple/backend/services/audit/AuditLogService"
 import { NotificationDispatcher } from "@maple/backend/services/alerts/NotificationDispatcher"
 import { TinybirdOrgTokenService } from "@maple/backend/services/integrations/TinybirdOrgTokenService"
 import { RetentionService } from "@maple/backend/services/retention/RetentionService"
-import { OrgClickHouseSettingsService } from "@maple/backend/services/org/OrgClickHouseSettingsService"
+import { OrgClickHouseRuntimeConfig } from "@maple/backend/services/org/OrgClickHouseRuntimeConfig"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
 import {
 	applyRealMigrations,
@@ -97,7 +97,12 @@ const spanTimestamp = () =>
 		Str.replace(
 			"Z",
 			"",
-		)(Str.replace("T", " ")(DateTime.formatIso(DateTime.makeUnsafe(Date.now() - 150_000)))),
+		)(
+			Str.replace(
+				"T",
+				" ",
+			)(DateTime.formatIso(DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds - 150_000))),
+		),
 	)
 
 /** Three of each, so every fingerprint clears the promotion threshold. */
@@ -183,7 +188,7 @@ const makeTickLayer = (database: string) => {
 		),
 	)
 	const edgeCacheLive = EdgeCacheService.layer.pipe(Layer.provide(MemoryCacheBackendLive))
-	const orgChSettingsLive = OrgClickHouseSettingsService.layer.pipe(
+	const orgChSettingsLive = OrgClickHouseRuntimeConfig.layer.pipe(
 		Layer.provide(Layer.mergeAll(envLive, databaseLive, edgeCacheLive)),
 	)
 	const retentionLive = RetentionService.layer.pipe(
@@ -425,7 +430,7 @@ describe.skipIf(!clickhouseE2eEnabled)("errors tick over the v3 fingerprint (Cli
 				return yield* Effect.gen(function* () {
 					const issueId = asIssueId(randomUUID())
 					const db = yield* Database
-					const seenAt = Date.now() - 60 * 60_000
+					const seenAt = DateTime.nowUnsafe().epochMilliseconds - 60 * 60_000
 					yield* db.execute((tx) =>
 						tx.run(
 							PG.insertInto(ErrorIssues).values({

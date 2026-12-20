@@ -2,10 +2,10 @@ import { UserId as UserIdSchema, type OrgId } from "@maple/domain/http"
 import * as PG from "@maple-dev/effect-orm/postgres"
 import { OrgClickHouseSettings, OrgIngestKeys } from "@maple/db/tables"
 import * as CH from "@maple/query-engine/ch"
-import { Clock, Cause, Context, Effect, Layer, Schema, Array as Arr } from "effect"
+import { Number as Num, Clock, Cause, Context, Effect, Layer, Schema, Array as Arr } from "effect"
 import { Database, type DatabaseError } from "@maple/backend/platform/DatabaseLive"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
-import { OrgClickHouseSettingsService } from "@maple/backend/services/org/OrgClickHouseSettingsService"
+import { OrgClickHouseRuntimeConfig } from "@maple/backend/services/org/OrgClickHouseRuntimeConfig"
 
 import { formatWarehouseDateTime } from "@maple/query-engine"
 import { summarizeCause } from "@maple/backend/platform/describe-cause"
@@ -34,7 +34,7 @@ const LOOKBACK_HOURS = CH.SERVICE_MAP_ROLLUP_LOOKBACK_HOURS
  * Discovery window for the active-org scan. Must be a SUPERSET of the per-org
  * lookback so no org that produced spans in a candidate hour is skipped.
  */
-const ACTIVE_DISCOVERY_HOURS = LOOKBACK_HOURS + 2
+const ACTIVE_DISCOVERY_HOURS = Num.sum(LOOKBACK_HOURS, 2)
 
 const ORG_CONCURRENCY = 4
 
@@ -75,13 +75,14 @@ export class ServiceMapRollupService extends Context.Service<
 	make: Effect.gen(function* () {
 		const database = yield* Database
 		const warehouse = yield* WarehouseQueryService
-		const orgChSettings = yield* OrgClickHouseSettingsService
+		const orgChSettings = yield* OrgClickHouseRuntimeConfig
 
 		const processOrg = Effect.fn("ServiceMapRollupService.processOrg")(function* (orgId: OrgId) {
 			yield* Effect.annotateCurrentSpan("orgId", orgId)
 			const tenant = systemTenant(orgId, SYSTEM_USER_ID)
-			const currentHourMs = Math.floor((yield* Clock.currentTimeMillis) / HOUR_MS) * HOUR_MS
-			const oldestHourMs = currentHourMs - LOOKBACK_HOURS * HOUR_MS
+			const currentTimeMs = yield* Clock.currentTimeMillis
+			const currentHourMs = Num.multiply(Math.floor(Num.divideUnsafe(currentTimeMs, HOUR_MS)), HOUR_MS)
+			const oldestHourMs = Num.subtract(currentHourMs, Num.multiply(LOOKBACK_HOURS, HOUR_MS))
 
 			const candidates = CH.serviceMapRollupCandidateHours(oldestHourMs, currentHourMs)
 			const windowParams = CH.serviceMapRollupWindowParams(orgId, oldestHourMs, currentHourMs)
@@ -168,8 +169,8 @@ export class ServiceMapRollupService extends Context.Service<
 			const resolutionCounts = [...Arr.map(rolledUp, (hour) => hour.resolutions), ...repaired]
 			return {
 				hoursRolledUp: rolledUp.length,
-				edgesWritten: Arr.reduce(rolledUp, 0, (sum, hour) => sum + hour.edges),
-				resolutionsWritten: Arr.reduce(resolutionCounts, 0, (sum, count) => sum + count),
+				edgesWritten: Arr.reduce(rolledUp, 0, (sum, hour) => Num.sum(sum, hour.edges)),
+				resolutionsWritten: Arr.reduce(resolutionCounts, 0, (sum, count) => Num.sum(sum, count)),
 				resolutionHoursChecked: resolutionCounts.length,
 				emptyResolutionHours: Arr.filter(resolutionCounts, (count) => count === 0).length,
 				failed: false,
@@ -198,7 +199,9 @@ export class ServiceMapRollupService extends Context.Service<
 			if (routingOrg === undefined) return undefined
 
 			const nowMs = yield* Clock.currentTimeMillis
-			const startTime = formatWarehouseDateTime(nowMs - ACTIVE_DISCOVERY_HOURS * HOUR_MS)
+			const startTime = formatWarehouseDateTime(
+				Num.subtract(nowMs, Num.multiply(ACTIVE_DISCOVERY_HOURS, HOUR_MS)),
+			)
 			return yield* warehouse
 				.crossOrgQuery(
 					systemTenant(routingOrg, SYSTEM_USER_ID),
@@ -248,7 +251,7 @@ export class ServiceMapRollupService extends Context.Service<
 			const targetOrgs =
 				active === undefined ? knownOrgs : Arr.filter(knownOrgs, (orgId) => active.has(orgId))
 			yield* Effect.annotateCurrentSpan({
-				"maple.service_map.byo_orgs_skipped": orgRows.length - knownOrgs.length,
+				"maple.service_map.byo_orgs_skipped": Num.subtract(orgRows.length, knownOrgs.length),
 				"maple.service_map.known_orgs": knownOrgs.length,
 				"maple.service_map.target_orgs": targetOrgs.length,
 				"maple.service_map.active_org_discovery": active === undefined ? "failed" : "ok",
@@ -296,11 +299,15 @@ export class ServiceMapRollupService extends Context.Service<
 
 			return {
 				orgsProcessed: targetOrgs.length,
-				hoursRolledUp: Arr.reduce(results, 0, (sum, r) => sum + r.hoursRolledUp),
-				edgesWritten: Arr.reduce(results, 0, (sum, r) => sum + r.edgesWritten),
-				resolutionsWritten: Arr.reduce(results, 0, (sum, r) => sum + r.resolutionsWritten),
-				resolutionHoursChecked: Arr.reduce(results, 0, (sum, r) => sum + r.resolutionHoursChecked),
-				emptyResolutionHours: Arr.reduce(results, 0, (sum, r) => sum + r.emptyResolutionHours),
+				hoursRolledUp: Arr.reduce(results, 0, (sum, r) => Num.sum(sum, r.hoursRolledUp)),
+				edgesWritten: Arr.reduce(results, 0, (sum, r) => Num.sum(sum, r.edgesWritten)),
+				resolutionsWritten: Arr.reduce(results, 0, (sum, r) => Num.sum(sum, r.resolutionsWritten)),
+				resolutionHoursChecked: Arr.reduce(results, 0, (sum, r) =>
+					Num.sum(sum, r.resolutionHoursChecked),
+				),
+				emptyResolutionHours: Arr.reduce(results, 0, (sum, r) =>
+					Num.sum(sum, r.emptyResolutionHours),
+				),
 				orgFailures: Arr.filter(results, (r) => r.failed).length,
 			}
 		}).pipe(Effect.withSpan("ServiceMapRollupService.runRollupTick"))
@@ -309,6 +316,6 @@ export class ServiceMapRollupService extends Context.Service<
 	}),
 }) {
 	static readonly layer = Layer.effect(this, this.make).pipe(
-		Layer.provide(Layer.mergeAll(WarehouseQueryService.layer, OrgClickHouseSettingsService.layer)),
+		Layer.provide(Layer.mergeAll(WarehouseQueryService.layer, OrgClickHouseRuntimeConfig.layer)),
 	)
 }

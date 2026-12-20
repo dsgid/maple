@@ -1,6 +1,6 @@
 ---
 title: "Effect SDK on servers"
-description: "Set up the Effect SDK on Node.js, Bun, or Deno with environment-variable auto-detection."
+description: "Set up the Maple Effect SDK on Node.js, Bun, or Deno for OpenTelemetry traces, logs, metrics, continuous profiling, and server-side track() events."
 group: "Instrumentation"
 order: 2
 navLabel: "Server"
@@ -36,22 +36,25 @@ Set `MAPLE_INGEST_KEY` to an ingest key from **Settings → Ingestion** (use the
 
 The server layer always exports. There is no disable switch. A missing ingest key does not turn export off, so a keyless app pointed at [Maple Local](/docs/local-mode) or your own OTLP collector still sends telemetry.
 
-A keyless app cannot send to Maple's hosted ingest: every request is rejected with `401`, and the SDK logs a one-time warning. For local development that exports nothing, point `MAPLE_ENDPOINT` at a sink you control, or use `MapleFlush.make`, which does nothing without a key.
+A keyless app cannot send to Maple Cloud ingest: every request is rejected with `401`, and the SDK logs a one-time warning. For local development that exports nothing without a key, point `MAPLE_ENDPOINT` at a sink you control, or import `MapleFlush` from `@maple-dev/effect-sdk/server` and call `MapleFlush.make(...)` (which buffers in memory and exports nothing when no key is set). See [Configuration reference](/docs/sdks/effect#configuration-reference) for every option.
 
 ## Environment variables
 
 The server layer reads these variables when the matching config option is not set:
 
-| Variable                      | Used for                                                                             |
-| ----------------------------- | ------------------------------------------------------------------------------------ |
-| `MAPLE_INGEST_KEY`            | Ingest key, sent as a bearer token. Omitted from requests when unset                 |
-| `MAPLE_REGION`                | `us` (default) or `eu`. Only used when no endpoint is set anywhere                   |
-| `MAPLE_ENDPOINT`              | Ingest base URL, for a proxy, collector or Maple Local. Overrides the region         |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Endpoint fallback when `MAPLE_ENDPOINT` is unset                                     |
-| `OTEL_SERVICE_NAME`           | Service name when `serviceName` is not passed. Without either, the name is `unknown` |
-| `MAPLE_ENVIRONMENT`           | Deployment environment                                                               |
-| `MAPLE_REPOSITORY_URL`        | Repository URL, emitted as `vcs.repository.url.full`                                 |
-| `OTEL_RESOURCE_ATTRIBUTES`    | Extra resource attributes as `key=value` pairs                                       |
+| Variable                      | Used for                                                                                                               |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `MAPLE_INGEST_KEY`            | Ingest key, sent as a bearer token. Omitted from requests when unset                                                   |
+| `MAPLE_REGION`                | `us` (default) or `eu`. Only used when no endpoint is set anywhere                                                     |
+| `MAPLE_ENDPOINT`              | Ingest base URL, for a proxy, collector or Maple Local. Overrides the region                                           |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Endpoint fallback when `MAPLE_ENDPOINT` is unset                                                                       |
+| `OTEL_SERVICE_NAME`           | Service name when `serviceName` is not passed. Without either, the name is `unknown`                                   |
+| `MAPLE_ENVIRONMENT`           | Deployment environment                                                                                                 |
+| `MAPLE_REPOSITORY_URL`        | Repository URL, emitted as `vcs.repository.url.full`                                                                   |
+| `OTEL_RESOURCE_ATTRIBUTES`    | Extra resource attributes as `key=value` pairs                                                                         |
+| `OTEL_TRACES_SAMPLER`         | Head sampler when `traceSampleRate` is not passed. See [Sampling](#sampling)                                           |
+| `OTEL_TRACES_SAMPLER_ARG`     | Ratio for the `traceidratio` samplers, `0` to `1`                                                                      |
+| `OTEL_EXPORTER_OTLP_HEADERS`  | Export request headers for `OTEL_EXPORTER_OTLP_ENDPOINT`, as `name=value` pairs. See [Export headers](#export-headers) |
 
 **Ingest endpoint:** `endpoint` option, then `MAPLE_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`, then the ingest for `region` or `MAPLE_REGION`, then `https://ingest.maple.dev`. Any explicit endpoint beats any region setting.
 
@@ -68,27 +71,112 @@ The server layer reads these variables when the matching config option is not se
 1. `MAPLE_ENVIRONMENT`
 2. `RAILWAY_ENVIRONMENT_NAME`
 3. `DEPLOYMENT_ENV`
-4. Falls back to `"development"`
+4. `VERCEL_ENV`
+5. `NODE_ENV`
+6. Falls back to `"development"`
 
-`VERCEL_ENV` and `NODE_ENV` are **not** read. On a platform that sets none of the three variables in the list, set `MAPLE_ENVIRONMENT` explicitly, or your telemetry lands under `development`.
+Set `MAPLE_ENVIRONMENT` explicitly whenever you want a custom environment label (for example `"staging"` when `NODE_ENV` is `"production"`).
 
 **Repository URL:** `MAPLE_REPOSITORY_URL`, then `GITHUB_SERVER_URL` + `GITHUB_REPOSITORY` (GitHub Actions), then `VERCEL_GIT_REPO_OWNER` + `VERCEL_GIT_REPO_SLUG`.
 
 The SDK also detects the **runtime** (Node.js, Bun, Deno) and **cloud provider** (Railway, Vercel, Cloudflare, Render). It adds them as `maple.runtime` and `maple.provider` resource attributes, along with `process.runtime.name` and `process.runtime.version` (for example `22.11.0` on Node.js). Cloudflare Workers and edge runtimes report no `process.runtime.version`.
 
+## Sampling
+
+Every trace is exported by default. `traceSampleRate` keeps a share of them:
+
+```typescript
+const TracerLive = Maple.layer({
+	serviceName: "my-effect-app",
+	// Keep one trace in ten.
+	traceSampleRate: 0.1,
+})
+```
+
+The decision is made once, where a trace starts, from its trace id. A span that joins an existing trace follows that trace's decision, whether its parent ran in this process or arrived in a `traceparent` header. Kept traces carry the W3C threshold (`tracestate: ot=th:...`), so Maple weights each one by the inverse of the rate and [request counts stay realistic](/docs/concepts/sampling-throughput).
+
+Without the option, `Maple.layer` and `MapleFlush.make` read the OpenTelemetry variables. The option always wins over them.
+
+| `OTEL_TRACES_SAMPLER`                      | Result                                                       |
+| ------------------------------------------ | ------------------------------------------------------------ |
+| `always_on`, `parentbased_always_on`       | Every trace (the default)                                    |
+| `always_off`, `parentbased_always_off`     | No new traces                                                |
+| `traceidratio`, `parentbased_traceidratio` | The share in `OTEL_TRACES_SAMPLER_ARG`, `1` when it is unset |
+
+A name and its `parentbased_` form behave the same, because a child always follows its parent here. Any other sampler name logs one warning and samples everything.
+
+- The weight is recorded by the service that starts the trace. A downstream service that joins it keeps the decision but not the weight, because only `traceparent` is propagated between Effect services, so its request counts are not scaled up. Sample at the edge and read rates there, or keep downstream services unsampled.
+- A dropped trace exports none of its spans, failed ones included, so error tracking sees the kept share of errors. Logs and server-side `track()` events are not sampled; a log line can name a trace that was dropped.
+- The weight Maple stores is capped at 10000, so a rate below `0.0001` undercounts.
+
+## Export headers
+
+`OTEL_EXPORTER_OTLP_HEADERS` adds headers to the trace, log, metric and profile export requests, for a collector or proxy that needs its own:
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT="https://collector.internal:4318"
+OTEL_EXPORTER_OTLP_HEADERS="X-Scope-OrgID=team-a,x-api-key=abc%20123"
+```
+
+The headers belong to that exporter: they are sent only when `OTEL_EXPORTER_OTLP_ENDPOINT` is the endpoint in use. With `MAPLE_ENDPOINT`, an `endpoint` option or the default Maple ingest they are ignored, so a credential set for another backend is never sent to Maple.
+
+Values may be URL-encoded. A pair with an invalid name or value is skipped with one warning. The headers the SDK sets itself win: an ingest key replaces an `Authorization` entry, and `content-type`, `user-agent` and `x-maple-sdk` cannot be overridden. Without an ingest key, an `Authorization` or `x-maple-ingest-key` entry authenticates the export. Server-side `track()` events do not use these headers.
+
 ## Deployment platform notes
 
-Managed platforms expose the commit SHA automatically. The **environment** is only detected on Railway. Everywhere else, set `MAPLE_ENVIRONMENT` yourself:
+Managed platforms expose the commit SHA automatically. Railway and Vercel expose the environment automatically too; everywhere else, `NODE_ENV` is used as a fallback or you can set `MAPLE_ENVIRONMENT` explicitly:
 
-| Platform         | Commit SHA env var       | Environment                                 |
-| ---------------- | ------------------------ | ------------------------------------------- |
-| Railway          | `RAILWAY_GIT_COMMIT_SHA` | `RAILWAY_ENVIRONMENT_NAME` (automatic)      |
-| Vercel           | `VERCEL_GIT_COMMIT_SHA`  | Set `MAPLE_ENVIRONMENT`                     |
-| Cloudflare Pages | `CF_PAGES_COMMIT_SHA`    | Set `MAPLE_ENVIRONMENT`                     |
-| Render           | `RENDER_GIT_COMMIT`      | Set `MAPLE_ENVIRONMENT`                     |
-| Other hosts      | `COMMIT_SHA` (set in CI) | Set `MAPLE_ENVIRONMENT` or `DEPLOYMENT_ENV` |
+| Platform         | Commit SHA env var       | Environment                                             |
+| ---------------- | ------------------------ | ------------------------------------------------------- |
+| Railway          | `RAILWAY_GIT_COMMIT_SHA` | `RAILWAY_ENVIRONMENT_NAME` (automatic)                  |
+| Vercel           | `VERCEL_GIT_COMMIT_SHA`  | `VERCEL_ENV` (automatic)                                |
+| Cloudflare Pages | `CF_PAGES_COMMIT_SHA`    | `NODE_ENV` or set `MAPLE_ENVIRONMENT`                   |
+| Render           | `RENDER_GIT_COMMIT`      | `NODE_ENV` or set `MAPLE_ENVIRONMENT`                   |
+| Other hosts      | `COMMIT_SHA` (set in CI) | `NODE_ENV`, or set `MAPLE_ENVIRONMENT`/`DEPLOYMENT_ENV` |
 
 On other hosts, set `COMMIT_SHA` in your build pipeline and `MAPLE_ENVIRONMENT` at runtime.
+
+## Continuous profiling
+
+Turn on continuous CPU profiling on Node.js (20.16+) and Bun with `profiling: true`:
+
+```typescript
+const TracerLive = Maple.layer({
+	serviceName: "my-effect-app",
+	profiling: true,
+})
+```
+
+The profiler uses `node:inspector` with no native addon, exports OTLP profiles every 60 seconds (100 Hz by default), and links each sample to the active Effect span so spans show a **Profile** tab in traces. Pass `{ window, samplingIntervalMicros, linkSpans }` to customize it. It also works with `MapleFlush.make({ profiling: true })`, and turns itself off with a one-time warning on runtimes without an inspector. See [Continuous profiling](/docs/explore/profiles) for every option and how to read flame graphs.
+
+### Profile with a custom tracer
+
+Use `Maple.profilingLayer()` if your app already sets up an OpenTelemetry provider. It exports only CPU profiles. Your provider keeps control of span creation, context propagation, sampling and trace export. You can leave its global configuration in place.
+
+The profiler reads Effect's `Tracer.Tracer` at startup. If you register a global OpenTelemetry provider, make sure your Effect layer exposes its tracer. Here, `MyTracerLive` is that layer and `program` is your application.
+
+```typescript
+import { Maple } from "@maple-dev/effect-sdk/server"
+import { Effect, Layer } from "effect"
+import { program } from "./app.js"
+import { MyTracerLive } from "./telemetry.js"
+
+const TelemetryLive = Maple.profilingLayer({
+	serviceName: "checkout",
+	window: "30 seconds",
+}).pipe(Layer.provideMerge(MyTracerLive))
+
+Effect.runPromise(program.pipe(Effect.provide(TelemetryLive)))
+```
+
+Build `TelemetryLive` once at the application root. `Layer.provideMerge` gives the profiler access to your tracer and keeps the other services from `MyTracerLive` available to your app. A plain `Layer.merge` builds the two layers independently, so the profiler can miss your tracer.
+
+Match `serviceName` and `environment` to the values on your traces. The profiler reads the [server environment variables](#environment-variables) independently of your provider.
+
+- **Shared collector.** If your collector accepts OTLP profiles over HTTP, the profiler can use the existing `OTEL_EXPORTER_OTLP_ENDPOINT`. The SDK appends `/v1development/profiles` to the base URL.
+- **Separate destination.** If that endpoint sends traces to another vendor, set `endpoint` on `Maple.profilingLayer()` to your Maple ingest URL (`https://ingest.maple.dev` or `https://ingest.eu.maple.dev`) and set `MAPLE_INGEST_KEY` to your private key. This leaves your provider's trace destination unchanged.
+
+Pass the [profiling options](/docs/explore/profiles#profiling-options) directly to `Maple.profilingLayer()`. Set `linkSpans: false` to collect service profiles without wrapping your tracer. If you already enable profiling through `Maple.layer` or `MapleFlush.make`, use that profiler on its own.
 
 ## Server-side `track()`
 
@@ -96,7 +184,7 @@ Some funnel steps only happen on the backend: a `signup_completed` in a webhook 
 
 ```typescript
 import { MapleEvents } from "@maple-dev/effect-sdk/server"
-import { Effect, Layer } from "effect"
+import { Effect } from "effect"
 
 const EventsLive = MapleEvents.layer({ serviceName: "billing" })
 
@@ -123,15 +211,17 @@ Outside an Effect runtime, `MapleEvents.makeHandle(config)` returns a plain `{ t
 You can send properties such as a user's plan or an account's seat count on any event, or on their own with `identify` and `groupIdentify`:
 
 ```typescript
-yield * events.track("plan_started", { userId, groupId: orgId, set: { plan }, groupSet: { plan } })
+const recordPlanStarted = Effect.gen(function* () {
+	const events = yield* MapleEvents.MapleEvents
+	yield* events.track("plan_started", { userId, groupId: orgId, set: { plan }, groupSet: { plan } })
 
-// After sign-in: the user's properties, and the device they used before it.
-yield *
-	events.identify(userId, {
+	// After sign-in: the user's properties, and the device they used before it.
+	yield* events.identify(userId, {
 		visitorId,
 		set: { role: "admin" },
 		setOnce: { signup_channel: "api" },
 	})
+})
 
 yield * events.groupIdentify(orgId, { seats: 12, industry: "fintech" })
 ```
@@ -156,6 +246,7 @@ Your service also appears on the **Services** page once its first spans arrive.
 ## Next steps
 
 - [Explore traces](/docs/explore/traces)
+- [Continuous profiling](/docs/explore/profiles)
 - [Track errors](/docs/errors/overview)
 - [Create alert rules](/docs/alerting/alert-rules)
 - [OpenTelemetry conventions](/docs/concepts/otel-conventions)

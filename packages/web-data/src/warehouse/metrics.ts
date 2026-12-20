@@ -1,30 +1,29 @@
-import { formatWarehouseDateTime } from "@maple/query-engine"
 import { QueryEngineExecuteRequest } from "@maple/domain/query-engine"
 import { Clock, Effect, Schema, Array as Arr } from "effect"
 import { ListMetricsRequest, MetricName, MetricsSummaryRequest, ServiceName } from "@maple/domain/http"
-import { MapleInternalHttp } from "./warehouse-services"
+import { metricTemporalities, type MetricTemporality } from "@maple/domain/tinybird/metric-temporality"
 import {
 	WarehouseDateTimeString,
 	decodeInput,
 	executeQueryEngine,
 	extractAttributeValues,
-	runWarehouseQuery,
 	wireString,
 } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
 import { QUERY_BUILDER_METRIC_TYPES } from "@maple/query-model"
+import { default24hTimeRange as defaultTimeRange } from "./timeseries-utils"
 
 const MetricTypeSchema = Schema.Literals(QUERY_BUILDER_METRIC_TYPES)
 
 const ListMetricsInputSchema = Schema.Struct({
+	...ListMetricsRequest.fields,
 	limit: Schema.optional(
 		Schema.Int.check(Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(1000)),
 	),
 	offset: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
-	service: Schema.optional(ServiceName),
 	metricType: Schema.optional(MetricTypeSchema),
 	startTime: Schema.optional(WarehouseDateTimeString),
 	endTime: Schema.optional(WarehouseDateTimeString),
-	search: Schema.optional(Schema.String),
 })
 
 export type ListMetricsInput = (typeof ListMetricsInputSchema)["Encoded"]
@@ -39,6 +38,8 @@ export interface Metric {
 	firstSeen: string
 	lastSeen: string
 	isMonotonic: boolean
+	/** The temporalities the catalog names in range: none for a gauge or hours from before the column. */
+	temporalities: ReadonlyArray<MetricTemporality>
 }
 
 function transformMetric(raw: Record<string, unknown>): Metric {
@@ -52,6 +53,7 @@ function transformMetric(raw: Record<string, unknown>): Metric {
 		firstSeen: wireString(raw.firstSeen),
 		lastSeen: wireString(raw.lastSeen),
 		isMonotonic: Boolean(raw.isMonotonic),
+		temporalities: metricTemporalities(Number(raw.temporalities ?? 0)),
 	}
 }
 
@@ -68,20 +70,13 @@ const listMetricsEffect = Effect.fn("QueryEngine.listMetrics")(function* ({
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
 
-	const result = yield* runWarehouseQuery("listMetrics", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.listMetrics({
-				payload: new ListMetricsRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-					limit: input.limit,
-					offset: input.offset,
-					service: input.service,
-					metricType: input.metricType,
-					search: input.search,
-				}),
-			})
+	const result = yield* runInternalHttp("listMetrics", (client) =>
+		client.queryEngine.listMetrics({
+			payload: new ListMetricsRequest({
+				...input,
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+			}),
 		}),
 	)
 
@@ -177,16 +172,13 @@ const getMetricsSummaryEffect = Effect.fn("QueryEngine.getMetricsSummary")(funct
 
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
-	const result = yield* runWarehouseQuery("metricsSummary", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.metricsSummary({
-				payload: new MetricsSummaryRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-					service: input.service,
-				}),
-			})
+	const result = yield* runInternalHttp("metricsSummary", (client) =>
+		client.queryEngine.metricsSummary({
+			payload: new MetricsSummaryRequest({
+				...input,
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+			}),
 		}),
 	)
 
@@ -212,13 +204,6 @@ export type GetMetricAttributeKeysInput = typeof GetMetricAttributeKeysInputSche
 
 export function getMetricAttributeKeys({ data }: { data: GetMetricAttributeKeysInput }) {
 	return getMetricAttributeKeysEffect({ data })
-}
-
-const defaultTimeRange = (nowMillis: number) => {
-	return {
-		startTime: formatWarehouseDateTime(nowMillis - 24 * 60 * 60 * 1000),
-		endTime: formatWarehouseDateTime(nowMillis),
-	}
 }
 
 const getMetricAttributeKeysEffect = Effect.fn("QueryEngine.getMetricAttributeKeys")(function* ({
@@ -250,6 +235,39 @@ const getMetricAttributeKeysEffect = Effect.fn("QueryEngine.getMetricAttributeKe
 			usageCount: Number(row.count),
 		})),
 	}
+})
+
+const GetMetricScopesInputSchema = Schema.Struct({
+	startTime: WarehouseDateTimeString,
+	endTime: WarehouseDateTimeString,
+	metricName: Schema.String,
+	metricType: MetricTypeSchema,
+})
+
+export type GetMetricScopesInput = typeof GetMetricScopesInputSchema.Type
+
+/** The instrumentation scopes (library name and version) that emitted a metric over the window. */
+export const getMetricScopes = Effect.fn("QueryEngine.getMetricScopes")(function* ({
+	data,
+}: {
+	data: GetMetricScopesInput
+}) {
+	const input = yield* decodeInput(GetMetricScopesInputSchema, data, "getMetricScopes")
+	const response = yield* executeQueryEngine(
+		"queryEngine.getMetricScopes",
+		new QueryEngineExecuteRequest({
+			startTime: input.startTime,
+			endTime: input.endTime,
+			query: {
+				kind: "metricScopes" as const,
+				source: "metrics" as const,
+				metricName: input.metricName,
+				metricType: input.metricType,
+			},
+		}),
+	)
+	const result = response.result
+	return result.kind === "metricScopes" ? result.data : []
 })
 
 const GetMetricAttributeValuesInputSchema = Schema.Struct({

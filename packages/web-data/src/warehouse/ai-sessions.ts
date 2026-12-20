@@ -1,4 +1,4 @@
-import { Clock, Effect, Schema } from "effect"
+import { Number as Num, Clock, Effect, Schema } from "effect"
 import {
 	AI_SESSION_DETAILS_MAX_SESSIONS,
 	AiEvaluationFilter,
@@ -14,10 +14,10 @@ import {
 	ListAiSessionsFacetsRequest,
 	ListAiSessionsRequest,
 } from "@maple/domain/http"
-import { MapleInternalHttp } from "./warehouse-services"
-import { WarehouseDateTimeString, decodeInput, runWarehouseQuery } from "./effect-utils"
+import { WarehouseDateTimeString, decodeInput } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
 
-import { formatWarehouseDateTime } from "@maple/query-engine"
+import { formatWarehouseDateTime } from "@maple/query-client"
 
 const ListAiSessionsInput = Schema.Struct({
 	startTime: Schema.optional(WarehouseDateTimeString),
@@ -30,6 +30,8 @@ const ListAiSessionsInput = Schema.Struct({
 	models: Schema.optional(Schema.Array(Schema.String)),
 	agentNames: Schema.optional(Schema.Array(Schema.String)),
 	toolNames: Schema.optional(Schema.Array(Schema.String)),
+	providers: Schema.optional(Schema.Array(Schema.String)),
+	operations: Schema.optional(Schema.Array(Schema.String)),
 	search: Schema.optional(Schema.String),
 	hasErrors: Schema.optional(Schema.Boolean),
 	excludeTraceSessions: Schema.optional(Schema.Boolean),
@@ -51,7 +53,9 @@ export type ListAiSessionsInput = typeof ListAiSessionsInput.Type
 
 const defaultTimeRange = (nowMs: number) => {
 	return {
-		startTime: formatWarehouseDateTime(nowMs - 24 * 60 * 60 * 1000),
+		startTime: formatWarehouseDateTime(
+			Num.subtract(nowMs, Num.multiply(Num.multiply(Num.multiply(24, 60), 60), 1000)),
+		),
 		endTime: formatWarehouseDateTime(nowMs),
 	}
 }
@@ -64,18 +68,15 @@ export const listAiSessions = Effect.fn("AiSessions.listAiSessions")(function* (
 	const input = yield* decodeInput(ListAiSessionsInput, data, "listAiSessions")
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
-	const result = yield* runWarehouseQuery("listAiSessions", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.aiSessionsInternal.list({
-				// Everything but the window passes through by name; the request
-				// schema is where each field's bounds live.
-				payload: new ListAiSessionsRequest({
-					...input,
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-				}),
-			})
+	const result = yield* runInternalHttp("listAiSessions", (client) =>
+		client.aiSessionsInternal.list({
+			// Everything but the window passes through by name; the request
+			// schema is where each field's bounds live.
+			payload: new ListAiSessionsRequest({
+				...input,
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+			}),
 		}),
 	)
 	return { data: result.data }
@@ -96,6 +97,8 @@ const AiSessionDetailsInput = Schema.Struct({
 	models: Schema.optional(Schema.Array(Schema.String)),
 	agentNames: Schema.optional(Schema.Array(Schema.String)),
 	toolNames: Schema.optional(Schema.Array(Schema.String)),
+	providers: Schema.optional(Schema.Array(Schema.String)),
+	operations: Schema.optional(Schema.Array(Schema.String)),
 	search: Schema.optional(Schema.String),
 })
 export type AiSessionDetailsInput = typeof AiSessionDetailsInput.Type
@@ -111,12 +114,9 @@ export const getAiSessionDetails = Effect.fn("AiSessions.aiSessionDetails")(func
 	data: AiSessionDetailsInput
 }) {
 	const input = yield* decodeInput(AiSessionDetailsInput, data, "aiSessionDetails")
-	const result = yield* runWarehouseQuery("aiSessionDetails", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.aiSessionsInternal.details({
-				payload: new ListAiSessionDetailsRequest(input),
-			})
+	const result = yield* runInternalHttp("aiSessionDetails", (client) =>
+		client.aiSessionsInternal.details({
+			payload: new ListAiSessionDetailsRequest(input),
 		}),
 	)
 	return { data: result.data }
@@ -136,15 +136,12 @@ export const getAiSessionsFacets = Effect.fn("AiSessions.aiSessionsFacets")(func
 	const input = yield* decodeInput(AiSessionsFacetsInput, data, "aiSessionsFacets")
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
-	const result = yield* runWarehouseQuery("aiSessionsFacets", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.aiSessionsInternal.facets({
-				payload: new ListAiSessionsFacetsRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-				}),
-			})
+	const result = yield* runInternalHttp("aiSessionsFacets", (client) =>
+		client.aiSessionsInternal.facets({
+			payload: new ListAiSessionsFacetsRequest({
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+			}),
 		}),
 	)
 	return {
@@ -154,6 +151,8 @@ export const getAiSessionsFacets = Effect.fn("AiSessions.aiSessionsFacets")(func
 		models: result.models,
 		agents: result.agents,
 		tools: result.tools,
+		providers: result.providers,
+		operations: result.operations,
 	}
 })
 
@@ -168,15 +167,12 @@ export const getAiSessionsDistributions = Effect.fn("AiSessions.aiSessionsDistri
 	const input = yield* decodeInput(AiSessionsFacetsInput, data, "aiSessionsDistributions")
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
-	const result = yield* runWarehouseQuery("aiSessionsDistributions", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.aiSessionsInternal.distributions({
-				payload: new ListAiSessionsDistributionsRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-				}),
-			})
+	const result = yield* runInternalHttp("aiSessionsDistributions", (client) =>
+		client.aiSessionsInternal.distributions({
+			payload: new ListAiSessionsDistributionsRequest({
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+			}),
 		}),
 	)
 	return {
@@ -215,23 +211,20 @@ export const getAiSessionSpans = Effect.fn("AiSessions.aiSessionSpans")(function
 }) {
 	const input = yield* decodeInput(AiSessionSpansInput, data, "aiSessionSpans")
 	yield* Effect.annotateCurrentSpan("sessionId", input.sessionId)
-	const result = yield* runWarehouseQuery("aiSessionSpans", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.aiSessionsInternal.spans({
-				payload: new GetAiSessionSpansRequest({
-					sessionId: input.sessionId,
-					// Spread rather than assigned: the payload keys are `optionalKey`,
-					// so an explicit `undefined` is not the same as an absent key.
-					...(input.startTime !== undefined && input.endTime !== undefined
-						? { startTime: input.startTime, endTime: input.endTime }
-						: undefined),
-					...(input.scope !== undefined && { scope: input.scope }),
-					...(input.after !== undefined && { after: input.after }),
-					...(input.traceIds !== undefined && { traceIds: input.traceIds }),
-					...(input.limit !== undefined && { limit: input.limit }),
-				}),
-			})
+	const result = yield* runInternalHttp("aiSessionSpans", (client) =>
+		client.aiSessionsInternal.spans({
+			payload: new GetAiSessionSpansRequest({
+				sessionId: input.sessionId,
+				// Spread rather than assigned: the payload keys are `optionalKey`,
+				// so an explicit `undefined` is not the same as an absent key.
+				...(input.startTime !== undefined && input.endTime !== undefined
+					? { startTime: input.startTime, endTime: input.endTime }
+					: undefined),
+				...(input.scope !== undefined && { scope: input.scope }),
+				...(input.after !== undefined && { after: input.after }),
+				...(input.traceIds !== undefined && { traceIds: input.traceIds }),
+				...(input.limit !== undefined && { limit: input.limit }),
+			}),
 		}),
 	)
 	return { data: result.data, nextCursor: result.nextCursor }
@@ -252,17 +245,14 @@ export const getAiSessionSummary = Effect.fn("AiSessions.aiSessionSummary")(func
 }) {
 	const input = yield* decodeInput(AiSessionSummaryInput, data, "aiSessionSummary")
 	yield* Effect.annotateCurrentSpan("sessionId", input.sessionId)
-	return yield* runWarehouseQuery("aiSessionSummary", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.aiSessionsInternal.summary({
-				payload: new GetAiSessionSummaryRequest({
-					sessionId: input.sessionId,
-					...(input.startTime !== undefined && input.endTime !== undefined
-						? { startTime: input.startTime, endTime: input.endTime }
-						: undefined),
-				}),
-			})
+	return yield* runInternalHttp("aiSessionSummary", (client) =>
+		client.aiSessionsInternal.summary({
+			payload: new GetAiSessionSummaryRequest({
+				sessionId: input.sessionId,
+				...(input.startTime !== undefined && input.endTime !== undefined
+					? { startTime: input.startTime, endTime: input.endTime }
+					: undefined),
+			}),
 		}),
 	)
 })

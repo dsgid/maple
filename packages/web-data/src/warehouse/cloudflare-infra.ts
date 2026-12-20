@@ -5,7 +5,7 @@
 // direct-integration analytics poller. Backs /infra/cloudflare. Rates are
 // derived here as 0–1 ratios (×100 only at display, per repo convention).
 
-import { Effect, Schema, Array as Arr, String as Str } from "effect"
+import { Number as Num, Effect, Schema, Array as Arr, String as Str } from "effect"
 import {
 	CloudflareInfraPlatformResourcesRequest,
 	CloudflareInfraWorkerDetailRequest,
@@ -19,8 +19,8 @@ import {
 	CloudflareInfraZoneTimeseriesRequest,
 	CloudflareTopTrafficRequest,
 } from "@maple/domain/http"
-import { MapleInternalHttp } from "./warehouse-services"
-import { WarehouseDateTimeString, decodeInput, runWarehouseQuery, wireString } from "./effect-utils"
+import { WarehouseDateTimeString, decodeInput, wireString } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
 
 const ZONE_SERVICE_PREFIX = "cloudflare/"
 const WORKER_SERVICE_PREFIX = "cloudflare-worker/"
@@ -28,7 +28,8 @@ const WORKER_SERVICE_PREFIX = "cloudflare-worker/"
 const stripPrefix = (serviceName: string, prefix: string) =>
 	Str.startsWith(prefix)(serviceName) ? Str.slice(prefix.length)(serviceName) : serviceName
 
-const ratio = (numerator: number, denominator: number) => (denominator > 0 ? numerator / denominator : 0)
+const ratio = (numerator: number, denominator: number) =>
+	denominator > 0 ? Num.divideUnsafe(numerator, denominator) : 0
 
 export interface CloudflareZoneRow {
 	serviceName: string
@@ -160,16 +161,13 @@ export const getCloudflareZones = Effect.fn("QueryEngine.getCloudflareZones")(fu
 	data: CloudflareInfraTimeRangeInput
 }) {
 	const input = yield* decodeInput(TimeRangeInputSchema, data, "getCloudflareZones")
-	const result = yield* runWarehouseQuery("cloudflareInfraZones", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.cloudflareInfraZones({
-				payload: new CloudflareInfraZonesRequest({
-					startTime: input.startTime,
-					endTime: input.endTime,
-					...cloudflareFilterPayload(input),
-				}),
-			})
+	const result = yield* runInternalHttp("cloudflareInfraZones", (client) =>
+		client.queryEngine.cloudflareInfraZones({
+			payload: new CloudflareInfraZonesRequest({
+				startTime: input.startTime,
+				endTime: input.endTime,
+				...cloudflareFilterPayload(input),
+			}),
 		}),
 	)
 	return {
@@ -192,7 +190,7 @@ export const getCloudflareZones = Effect.fn("QueryEngine.getCloudflareZones")(fu
 				requests3xx: Number(row.requests3xx ?? 0),
 				cacheHits,
 				cacheableRequests,
-				cacheHitRate: cacheableRequests > 0 ? cacheHits / cacheableRequests : null,
+				cacheHitRate: cacheableRequests > 0 ? Num.divideUnsafe(cacheHits, cacheableRequests) : null,
 				bytes: Number(row.bytes ?? 0),
 				visits: Number(row.visits ?? 0),
 				ttfbP50Ms: Number(row.ttfbP50Ms ?? 0),
@@ -213,17 +211,14 @@ export const getCloudflareZoneTimeseries = Effect.fn("QueryEngine.getCloudflareZ
 	data: CloudflareInfraTimeseriesInput
 }) {
 	const input = yield* decodeInput(TimeseriesInputSchema, data, "getCloudflareZoneTimeseries")
-	const result = yield* runWarehouseQuery("cloudflareInfraZoneTimeseries", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.cloudflareInfraZoneTimeseries({
-				payload: new CloudflareInfraZoneTimeseriesRequest({
-					startTime: input.startTime,
-					endTime: input.endTime,
-					bucketSeconds: input.bucketSeconds,
-					...cloudflareFilterPayload(input),
-				}),
-			})
+	const result = yield* runInternalHttp("cloudflareInfraZoneTimeseries", (client) =>
+		client.queryEngine.cloudflareInfraZoneTimeseries({
+			payload: new CloudflareInfraZoneTimeseriesRequest({
+				startTime: input.startTime,
+				endTime: input.endTime,
+				bucketSeconds: input.bucketSeconds,
+				...cloudflareFilterPayload(input),
+			}),
 		}),
 	)
 	return {
@@ -284,18 +279,15 @@ export const getCloudflareZoneDetail = Effect.fn("QueryEngine.getCloudflareZoneD
 	data: CloudflareZoneDetailInput
 }) {
 	const input = yield* decodeInput(ZoneDetailInputSchema, data, "getCloudflareZoneDetail")
-	const result = yield* runWarehouseQuery("cloudflareInfraZoneDetail", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.cloudflareInfraZoneDetail({
-				payload: new CloudflareInfraZoneDetailRequest({
-					serviceName: input.serviceName,
-					startTime: input.startTime,
-					endTime: input.endTime,
-					bucketSeconds: input.bucketSeconds,
-					...cloudflareFilterPayload(input),
-				}),
-			})
+	const result = yield* runInternalHttp("cloudflareInfraZoneDetail", (client) =>
+		client.queryEngine.cloudflareInfraZoneDetail({
+			payload: new CloudflareInfraZoneDetailRequest({
+				serviceName: input.serviceName,
+				startTime: input.startTime,
+				endTime: input.endTime,
+				bucketSeconds: input.bucketSeconds,
+				...cloudflareFilterPayload(input),
+			}),
 		}),
 	)
 	return {
@@ -380,11 +372,8 @@ export const getCloudflareWorkerDetail = Effect.fn("QueryEngine.getCloudflareWor
 		input.accountId === undefined || input.accountId === ""
 			? new CloudflareInfraWorkerDetailRequest(base)
 			: new CloudflareInfraWorkerDetailRequest({ ...base, accountId: input.accountId })
-	const result = yield* runWarehouseQuery("cloudflareInfraWorkerDetail", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.cloudflareInfraWorkerDetail({ payload })
-		}),
+	const result = yield* runInternalHttp("cloudflareInfraWorkerDetail", (client) =>
+		client.queryEngine.cloudflareInfraWorkerDetail({ payload }),
 	)
 	return {
 		outcomeBuckets: Arr.map(result.outcomeBuckets, (row): CloudflareWorkerOutcomeBucket => ({
@@ -418,15 +407,12 @@ export const getCloudflareWorkers = Effect.fn("QueryEngine.getCloudflareWorkers"
 	data: CloudflareInfraTimeRangeInput
 }) {
 	const input = yield* decodeInput(TimeRangeInputSchema, data, "getCloudflareWorkers")
-	const result = yield* runWarehouseQuery("cloudflareInfraWorkers", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.cloudflareInfraWorkers({
-				payload: new CloudflareInfraWorkersRequest({
-					startTime: input.startTime,
-					endTime: input.endTime,
-				}),
-			})
+	const result = yield* runInternalHttp("cloudflareInfraWorkers", (client) =>
+		client.queryEngine.cloudflareInfraWorkers({
+			payload: new CloudflareInfraWorkersRequest({
+				startTime: input.startTime,
+				endTime: input.endTime,
+			}),
 		}),
 	)
 	return {
@@ -472,18 +458,15 @@ export const getCloudflareZoneSecurity = Effect.fn("QueryEngine.getCloudflareZon
 	data: CloudflareZoneDetailInput
 }) {
 	const input = yield* decodeInput(ZoneDetailInputSchema, data, "getCloudflareZoneSecurity")
-	const result = yield* runWarehouseQuery("cloudflareInfraZoneSecurity", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.cloudflareInfraZoneSecurity({
-				payload: new CloudflareInfraZoneSecurityRequest({
-					serviceName: input.serviceName,
-					startTime: input.startTime,
-					endTime: input.endTime,
-					bucketSeconds: input.bucketSeconds,
-					...cloudflareFilterPayload(input),
-				}),
-			})
+	const result = yield* runInternalHttp("cloudflareInfraZoneSecurity", (client) =>
+		client.queryEngine.cloudflareInfraZoneSecurity({
+			payload: new CloudflareInfraZoneSecurityRequest({
+				serviceName: input.serviceName,
+				startTime: input.startTime,
+				endTime: input.endTime,
+				bucketSeconds: input.bucketSeconds,
+				...cloudflareFilterPayload(input),
+			}),
 		}),
 	)
 	return {
@@ -522,18 +505,15 @@ export const getCloudflareZoneDns = Effect.fn("QueryEngine.getCloudflareZoneDns"
 	data: CloudflareZoneDetailInput
 }) {
 	const input = yield* decodeInput(ZoneDetailInputSchema, data, "getCloudflareZoneDns")
-	const result = yield* runWarehouseQuery("cloudflareInfraZoneDns", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.cloudflareInfraZoneDns({
-				payload: new CloudflareInfraZoneDnsRequest({
-					serviceName: input.serviceName,
-					startTime: input.startTime,
-					endTime: input.endTime,
-					bucketSeconds: input.bucketSeconds,
-					...cloudflareFilterPayload(input),
-				}),
-			})
+	const result = yield* runInternalHttp("cloudflareInfraZoneDns", (client) =>
+		client.queryEngine.cloudflareInfraZoneDns({
+			payload: new CloudflareInfraZoneDnsRequest({
+				serviceName: input.serviceName,
+				startTime: input.startTime,
+				endTime: input.endTime,
+				bucketSeconds: input.bucketSeconds,
+				...cloudflareFilterPayload(input),
+			}),
 		}),
 	)
 	return {
@@ -578,15 +558,12 @@ const QUEUE_SERVICE_PREFIX = "cloudflare-queue/"
 export const getCloudflarePlatformResources = Effect.fn("QueryEngine.getCloudflarePlatformResources")(
 	function* ({ data }: { data: CloudflareInfraTimeRangeInput }) {
 		const input = yield* decodeInput(TimeRangeInputSchema, data, "getCloudflarePlatformResources")
-		const result = yield* runWarehouseQuery("cloudflareInfraPlatformResources", () =>
-			Effect.gen(function* () {
-				const client = yield* MapleInternalHttp
-				return yield* client.queryEngine.cloudflareInfraPlatformResources({
-					payload: new CloudflareInfraPlatformResourcesRequest({
-						startTime: input.startTime,
-						endTime: input.endTime,
-					}),
-				})
+		const result = yield* runInternalHttp("cloudflareInfraPlatformResources", (client) =>
+			client.queryEngine.cloudflareInfraPlatformResources({
+				payload: new CloudflareInfraPlatformResourcesRequest({
+					startTime: input.startTime,
+					endTime: input.endTime,
+				}),
 			}),
 		)
 		return {
@@ -690,20 +667,17 @@ export const getCloudflareZoneBreakdown = Effect.fn("QueryEngine.getCloudflareZo
 	data: CloudflareBreakdownInput
 }) {
 	const input = yield* decodeInput(BreakdownInputSchema, data, "getCloudflareZoneBreakdown")
-	const result = yield* runWarehouseQuery("cloudflareInfraZoneBreakdown", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.cloudflareInfraZoneBreakdown({
-				payload: new CloudflareInfraZoneBreakdownRequest({
-					serviceName: input.serviceName,
-					dimension: input.dimension,
-					startTime: input.startTime,
-					endTime: input.endTime,
-					bucketSeconds: input.bucketSeconds,
-					...(!(input.limit === undefined) ? { limit: input.limit } : undefined),
-					...cloudflareFilterPayload(input),
-				}),
-			})
+	const result = yield* runInternalHttp("cloudflareInfraZoneBreakdown", (client) =>
+		client.queryEngine.cloudflareInfraZoneBreakdown({
+			payload: new CloudflareInfraZoneBreakdownRequest({
+				serviceName: input.serviceName,
+				dimension: input.dimension,
+				startTime: input.startTime,
+				endTime: input.endTime,
+				bucketSeconds: input.bucketSeconds,
+				...(!(input.limit === undefined) ? { limit: input.limit } : undefined),
+				...cloudflareFilterPayload(input),
+			}),
 		}),
 	)
 	const rows = Arr.map(result.totals, (row) => ({
@@ -712,7 +686,7 @@ export const getCloudflareZoneBreakdown = Effect.fn("QueryEngine.getCloudflareZo
 		errors5xx: Number(row.errors5xx ?? 0),
 		bytes: Number(row.bytes ?? 0),
 	}))
-	const attributed = Arr.reduce(rows, 0, (sum, row) => sum + row.requests)
+	const attributed = Arr.reduce(rows, 0, (sum, row) => Num.sum(sum, row.requests))
 	const breakdown: CloudflareZoneBreakdown = {
 		totals: Arr.map(rows, (row): CloudflareBreakdownTotal => ({
 			...row,
@@ -725,7 +699,7 @@ export const getCloudflareZoneBreakdown = Effect.fn("QueryEngine.getCloudflareZo
 			requests: Number(row.requests ?? 0),
 		})),
 		unattributed: result.unattributed,
-		coverage: ratio(attributed, attributed + result.unattributed),
+		coverage: ratio(attributed, Num.sum(attributed, result.unattributed)),
 		coverageStart: result.coverageStart,
 		ignoredFilters: result.ignoredFilters,
 	}
@@ -748,17 +722,14 @@ export const getCloudflareZoneFacets = Effect.fn("QueryEngine.getCloudflareZoneF
 	data: CloudflareZoneFacetsInput
 }) {
 	const input = yield* decodeInput(ZoneFacetsInputSchema, data, "getCloudflareZoneFacets")
-	return yield* runWarehouseQuery("cloudflareInfraZoneFacets", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.cloudflareInfraZoneFacets({
-				payload: new CloudflareInfraZoneFacetsRequest({
-					serviceName: input.serviceName,
-					startTime: input.startTime,
-					endTime: input.endTime,
-					...cloudflareFilterPayload(input),
-				}),
-			})
+	return yield* runInternalHttp("cloudflareInfraZoneFacets", (client) =>
+		client.queryEngine.cloudflareInfraZoneFacets({
+			payload: new CloudflareInfraZoneFacetsRequest({
+				serviceName: input.serviceName,
+				startTime: input.startTime,
+				endTime: input.endTime,
+				...cloudflareFilterPayload(input),
+			}),
 		}),
 	)
 })
@@ -801,25 +772,22 @@ export const getCloudflareTopTraffic = Effect.fn("Integrations.getCloudflareTopT
 	data: CloudflareTopTrafficInput
 }) {
 	const input = yield* decodeInput(TopTrafficInputSchema, data, "getCloudflareTopTraffic")
-	const result = yield* runWarehouseQuery("cloudflareTopTraffic", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.integrations.cloudflareTopTraffic({
-				payload: new CloudflareTopTrafficRequest({
-					zoneName: input.zoneName,
-					dimension: input.dimension,
-					startTime: input.startTime,
-					endTime: input.endTime,
-					...(!(input.limit === undefined) ? { limit: input.limit } : undefined),
-					...cloudflareFilterPayload({
-						hosts: input.hosts,
-						countries: input.countries,
-						methods: input.methods,
-						cacheStatuses: input.cacheStatuses,
-					}),
-					...(input.contains ? { contains: input.contains } : undefined),
+	const result = yield* runInternalHttp("cloudflareTopTraffic", (client) =>
+		client.integrations.cloudflareTopTraffic({
+			payload: new CloudflareTopTrafficRequest({
+				zoneName: input.zoneName,
+				dimension: input.dimension,
+				startTime: input.startTime,
+				endTime: input.endTime,
+				...(!(input.limit === undefined) ? { limit: input.limit } : undefined),
+				...cloudflareFilterPayload({
+					hosts: input.hosts,
+					countries: input.countries,
+					methods: input.methods,
+					cacheStatuses: input.cacheStatuses,
 				}),
-			})
+				...(input.contains ? { contains: input.contains } : undefined),
+			}),
 		}),
 	)
 	return {

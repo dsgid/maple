@@ -1,4 +1,5 @@
 import {
+	Number as Num,
 	Clock,
 	Effect,
 	Exit,
@@ -34,7 +35,7 @@ import * as Policy from "@maple/domain/policy"
 import {
 	computeBreakdownStats,
 	computeFlags,
-	computeTimeseriesStats,
+	widgetSeriesStats,
 	percentScaleAdvice,
 	verdictFromFlags,
 	type ChartFlag,
@@ -211,13 +212,18 @@ function applyReduceToValue(
 
 	switch (aggregate) {
 		case "sum":
-			return { value: Arr.reduce(values, 0, (a, b) => a + b) }
+			return { value: Arr.reduce(values, 0, (a, b) => Num.sum(a, b)) }
 		case "avg":
-			return { value: Arr.reduce(values, 0, (a, b) => a + b) / values.length }
+			return {
+				value: Num.divideUnsafe(
+					Arr.reduce(values, 0, (a, b) => Num.sum(a, b)),
+					values.length,
+				),
+			}
 		case "min":
-			return { value: Math.min(...values) }
+			return { value: Num.ReducerMin.combineAll(values) }
 		case "max":
-			return { value: Math.max(...values) }
+			return { value: Num.ReducerMax.combineAll(values) }
 		case "first":
 			return { value: values[0] ?? null }
 		case "count":
@@ -412,6 +418,7 @@ const checkFunnelWidget = (
 }
 
 export interface InspectWidgetInput {
+	includePoints?: boolean
 	tenant: TenantContext
 	dashboardName: string
 	widget: DashboardWidget
@@ -484,7 +491,8 @@ const inspectRawSqlWidget = Effect.fn("McpInspectWidget.inspectRawSqlWidget")(fu
 		} satisfies InspectionOutcome
 	}
 
-	const durationMs = (yield* Clock.currentTimeMillis) - startedAt
+	const currentTimeMs = yield* Clock.currentTimeMillis
+	const durationMs = Num.subtract(currentTimeMs, startedAt)
 	const rendered = result.value.rows.slice(0, RAW_SQL_INSPECT_ROWS)
 	return {
 		kind: "raw_sql",
@@ -512,6 +520,7 @@ const inspectRawSqlWidget = Effect.fn("McpInspectWidget.inspectRawSqlWidget")(fu
 export const inspectWidget = Effect.fn("McpInspectWidget.inspectWidget")(
 	function* (input: InspectWidgetInput) {
 		const { tenant, widget, timeRange } = input
+		const seriesStats = widgetSeriesStats(input.includePoints === true)
 
 		// Resolved only for the widgets that run, so a curated route never lists options.
 		const resolveVariables = Effect.gen(function* () {
@@ -680,7 +689,7 @@ export const inspectWidget = Effect.fn("McpInspectWidget.inspectWidget")(
 					const result = exit.value.result
 					let stats: QueryStats = { rowCount: 0, seriesCount: 0, seriesStats: [] }
 					if (result.kind === "timeseries") {
-						stats = computeTimeseriesStats(result.data)
+						stats = seriesStats(result.data)
 					} else if (result.kind === "breakdown") {
 						stats = computeBreakdownStats(result.data)
 					}
@@ -816,7 +825,7 @@ export const inspectWidget = Effect.fn("McpInspectWidget.inspectWidget")(
 					continue
 				}
 
-				const fstats = computeTimeseriesStats(fr.data)
+				const fstats = seriesStats(fr.data)
 				let fReduced: number | null | undefined
 				if (reduceToValue && typeof reduceToValue.field === "string") {
 					const reduced = applyReduceToValue(
@@ -963,7 +972,10 @@ export function summarizeOutcome(widget: DashboardWidget, outcome: InspectionOut
 		const isBreakdown = dataSourceQuerySet(widget.dataSource)?.resultShape === "breakdown"
 		const seriesCount = Arr.reduce(outcome.data.queries, 0, (largest, query) =>
 			query.status === "ok"
-				? Math.max(largest, isBreakdown ? query.stats.rowCount : query.stats.seriesCount)
+				? Num.ReducerMax.combine(
+						largest,
+						isBreakdown ? query.stats.rowCount : query.stats.seriesCount,
+					)
 				: largest,
 		)
 		return {
@@ -1017,7 +1029,7 @@ export function summarizeOutcome(widget: DashboardWidget, outcome: InspectionOut
 					? (unresolvedVariablesNote(outcome.variables) ??
 						"Raw SQL returned no rows for this window.")
 					: slow
-						? `Raw SQL took ${(durationMs / 1000).toFixed(1)}s on its own; with every tile loading at once it may time out. Aggregate less raw data (a rollup table, fewer columns) or narrow the window.`
+						? `Raw SQL took ${Num.divideUnsafe(durationMs, 1000).toFixed(1)}s on its own; with every tile loading at once it may time out. Aggregate less raw data (a rollup table, fewer columns) or narrow the window.`
 						: `Raw SQL returned ${outcome.data.rowCount} row(s).`
 		return {
 			widgetId: widget.id,
@@ -1148,7 +1160,10 @@ export const inspectWidgetsAfterMutation = Effect.fn("McpInspectWidget.inspectWi
 		const healthyCount = countVerdict("looks_healthy")
 		const suspiciousCount = countVerdict("suspicious")
 		const brokenCount = countVerdict("broken")
-		const skippedCount = inspected.length - healthyCount - suspiciousCount - brokenCount
+		const skippedCount = Num.subtract(
+			Num.subtract(Num.subtract(inspected.length, healthyCount), suspiciousCount),
+			brokenCount,
+		)
 
 		const summary: WidgetInspectionSummary = {
 			ran: true,

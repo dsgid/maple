@@ -1,8 +1,6 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { INLINE_CODE_SIZE, INLINE_CODE_TONE, inlineCodeClassName } from "../ui/inline-code.helpers"
+import { INLINE_CODE_SIZE, INLINE_CODE_TONE, inlineCodeClassName } from "./inline-code.helpers"
 
 // `InlineCode` (Effect UI): inline monospace for identifiers inside prose, as `../ui/inline-code`.
 // It returns the `<code>` builder: the caller adds the children.

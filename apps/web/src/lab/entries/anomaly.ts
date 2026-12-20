@@ -1,10 +1,8 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 import { AnomalyIncidentNotFoundError } from "@maple/domain/http"
 import { toLoadFailure } from "@maple/views/data/load-failure"
-import { Effect } from "effect"
-import { defineNativePage } from "../../native/island"
-import { anomalyPageSpec } from "../../native/pages/anomalies"
+import { Number as Num, Effect } from "effect"
+import { defineNativePage } from "../../island"
+import { anomalyPageSpec } from "../../pages/anomalies"
 import {
 	ANOMALY_ID,
 	ANOMALY_NOW,
@@ -15,12 +13,12 @@ import {
 	LINK_ISSUES,
 	LINKED_ISSUE,
 	RESOLVED,
-} from "../../native/pages/anomalies/fixture-wire"
+} from "../../pages/anomalies/fixture-wire"
 import {
 	type AnomalyAnswers,
 	type AnomalySeed,
 	anomalyIslandFixturePage,
-} from "../../native/pages/anomalies/fixtures"
+} from "../../pages/anomalies/fixtures"
 import { AppRoute } from "../../route"
 import type { LabData } from "../lab-state"
 import { nativeShellLab } from "../native-shell-lab"
@@ -94,7 +92,7 @@ const answersOf = (item: Item, data: LabData): AnomalyAnswers => {
 const seedOf = (item: Item): AnomalySeed => {
 	switch (item) {
 		case "stale":
-			return { nowMs: ANOMALY_NOW + 30 * 86_400_000 }
+			return { nowMs: Num.sum(ANOMALY_NOW, Num.multiply(30, 86_400_000)) }
 		case "link-dialog":
 			return { nowMs: ANOMALY_NOW, linkOpen: true, linkOpening: 1 }
 		case "resolve-dialog":

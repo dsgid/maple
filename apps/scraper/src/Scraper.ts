@@ -1,5 +1,6 @@
-import { Cause, Clock, Context, Duration, Effect, Layer, Result, Array as Arr } from "effect"
-import { type InternalScrapeTarget, SOURCE_ID_ATTRIBUTE } from "@maple/domain/http"
+import { Number as Num, Cause, Clock, Context, Duration, Effect, Layer, Result, Array as Arr } from "effect"
+import type { InternalScrapeTarget } from "@maple/domain/http/scraper-internal"
+import { SOURCE_ID_ATTRIBUTE } from "@maple/domain/http/sources"
 import {
 	convertFamiliesToOtlp,
 	countSamples,
@@ -55,7 +56,10 @@ export interface ScraperApi {
  * target keeps the fetcher's own interval-wide ceiling.
  */
 export const sharedCycleFetchTimeoutMs = (scrapeIntervalSeconds: number): number =>
-	Math.min(scrapeTimeoutMs(scrapeIntervalSeconds), Math.max(1_000, scrapeIntervalSeconds * 500))
+	Num.ReducerMin.combine(
+		scrapeTimeoutMs(scrapeIntervalSeconds),
+		Num.ReducerMax.combine(1_000, Num.multiply(scrapeIntervalSeconds, 500)),
+	)
 
 export const hostFromUrl = (url: string): string =>
 	Result.getOrElse(
@@ -144,7 +148,7 @@ export class Scraper extends Context.Service<Scraper, ScraperApi>()("@maple/scra
 					request: converted.request,
 					success: {
 						samplesScraped: countSamples(parsed.families),
-						samplesExported: counts.sum + counts.gauge + counts.histogram,
+						samplesExported: Num.sum(Num.sum(counts.sum, counts.gauge), counts.histogram),
 					} satisfies ScrapeSuccess,
 				}
 			}).pipe(
@@ -210,7 +214,7 @@ export class Scraper extends Context.Service<Scraper, ScraperApi>()("@maple/scra
 					({ target, scrapedAt, fetchedAt, result }): SubTargetScrape => ({
 						target,
 						scrapedAt,
-						durationMs: fetchedAt - scrapedAt,
+						durationMs: Num.subtract(fetchedAt, scrapedAt),
 						result:
 							Result.isSuccess(result) &&
 							result.success.request !== null &&

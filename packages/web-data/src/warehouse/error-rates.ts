@@ -1,22 +1,15 @@
 import { Clock, Effect, Schema, Array as Arr } from "effect"
 import { ErrorRateByServiceRequest } from "@maple/domain/http"
-import { MapleInternalHttp } from "./warehouse-services"
-import { WarehouseDateTimeString, decodeInput, runWarehouseQuery } from "./effect-utils"
+import { WarehouseDateTimeString, decodeInput } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
+import { default24hTimeRange as defaultTimeRange } from "./timeseries-utils"
 
-import { formatWarehouseDateTime } from "@maple/query-engine"
 const GetErrorRateByServiceInput = Schema.Struct({
 	startTime: Schema.optional(WarehouseDateTimeString),
 	endTime: Schema.optional(WarehouseDateTimeString),
 })
 
 export type GetErrorRateByServiceInput = typeof GetErrorRateByServiceInput.Type
-
-const defaultTimeRange = (nowMillis: number) => {
-	return {
-		startTime: formatWarehouseDateTime(nowMillis - 24 * 60 * 60 * 1000),
-		endTime: formatWarehouseDateTime(nowMillis),
-	}
-}
 
 export const getErrorRateByService = Effect.fn("QueryEngine.getErrorRateByService")(function* ({
 	data,
@@ -27,15 +20,12 @@ export const getErrorRateByService = Effect.fn("QueryEngine.getErrorRateByServic
 
 	const now = yield* Clock.currentTimeMillis
 	const fallback = defaultTimeRange(now)
-	const result = yield* runWarehouseQuery("errorRateByService", () =>
-		Effect.gen(function* () {
-			const client = yield* MapleInternalHttp
-			return yield* client.queryEngine.errorRateByService({
-				payload: new ErrorRateByServiceRequest({
-					startTime: input.startTime ?? fallback.startTime,
-					endTime: input.endTime ?? fallback.endTime,
-				}),
-			})
+	const result = yield* runInternalHttp("errorRateByService", (client) =>
+		client.queryEngine.errorRateByService({
+			payload: new ErrorRateByServiceRequest({
+				startTime: input.startTime ?? fallback.startTime,
+				endTime: input.endTime ?? fallback.endTime,
+			}),
 		}),
 	)
 

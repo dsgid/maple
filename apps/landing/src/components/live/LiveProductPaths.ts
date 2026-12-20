@@ -1,13 +1,13 @@
 // Effect UI is a public preview: every API is experimental by design here.
 // @effect-diagnostics experimentalApiUsage:off
-import { UiSchema } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { UiSchema } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { formatNumber } from "@maple/ui/lib/format"
 import * as Chart from "@maple/views/kit/charts/Chart"
 import { PathsChart } from "@maple/views/kit/charts/PathsChart"
 import { Panel, PanelChartBody, PanelHeader } from "@maple/views/kit/Panel"
 import { Typography } from "@maple/views/kit/Typography"
-import { panelTitleStyles } from "@maple/views/ui/panel.styles"
+import { panelTitleStyles } from "@maple/views/kit/panel.styles"
 import { Schema } from "effect"
 import { makeIsland } from "../../effect-island/island"
 import { PATHS, PATHS_ANCHOR, pathsTotal } from "./live-product-data"

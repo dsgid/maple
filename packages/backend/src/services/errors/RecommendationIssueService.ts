@@ -21,12 +21,17 @@ import {
 	type OrgRecommendationIssueRow,
 } from "@maple/db/tables"
 import { CH, formatWarehouseDateTime } from "@maple/query-engine"
-import { Clock, Context, Effect, Layer, Option, Schema, Array as Arr } from "effect"
+import { DateTime, Number as Num, Clock, Context, Effect, Layer, Option, Schema, Array as Arr } from "effect"
 import { Database, type DatabaseError } from "@maple/backend/platform/DatabaseLive"
 import { makeDbExecute } from "@maple/backend/platform/db-execute"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
 
 type IssueRow = OrgRecommendationIssueRow
+
+export interface RecommendationTransitionResult {
+	readonly issues: ReadonlyArray<RecommendationIssue>
+	readonly changed: boolean
+}
 
 export interface RecommendationIssueServiceApi {
 	/** Reconciles live telemetry → persisted issues, then returns the full numbered list. */
@@ -37,7 +42,7 @@ export interface RecommendationIssueServiceApi {
 		tenant: TenantContext,
 		id: RecommendationIssueId,
 	) => Effect.Effect<
-		RecommendationIssuesListResponse,
+		RecommendationTransitionResult,
 		| RecommendationIssueNotFoundError
 		| RecommendationIssueTransitionError
 		| RecommendationIssuePersistenceError
@@ -46,7 +51,7 @@ export interface RecommendationIssueServiceApi {
 		tenant: TenantContext,
 		id: RecommendationIssueId,
 	) => Effect.Effect<
-		RecommendationIssuesListResponse,
+		RecommendationTransitionResult,
 		| RecommendationIssueNotFoundError
 		| RecommendationIssueTransitionError
 		| RecommendationIssuePersistenceError
@@ -76,10 +81,10 @@ const rowToIssue = (row: IssueRow): RecommendationIssue =>
 		...(row.canonicalKey != null ? { canonicalKey: row.canonicalKey } : undefined),
 		status: row.status,
 		usageCount: row.usageCount,
-		openedAt: decodeIsoSync(new Date(row.openedAt).toISOString()),
-		updatedAt: decodeIsoSync(new Date(row.updatedAt).toISOString()),
+		openedAt: decodeIsoSync(DateTime.formatIso(DateTime.makeUnsafe(row.openedAt))),
+		updatedAt: decodeIsoSync(DateTime.formatIso(DateTime.makeUnsafe(row.updatedAt))),
 		...(row.resolvedAt != null
-			? { resolvedAt: decodeIsoSync(new Date(row.resolvedAt).toISOString()) }
+			? { resolvedAt: decodeIsoSync(DateTime.formatIso(DateTime.makeUnsafe(row.resolvedAt))) }
 			: undefined),
 	})
 
@@ -121,7 +126,9 @@ export class RecommendationIssueService extends Context.Service<
 				: CH.attributeKeysQuery({ scope: "span" })
 			const compiled = CH.compile(query, {
 				orgId: tenant.orgId,
-				startTime: formatWarehouseDateTime(now - 24 * 60 * 60 * 1000),
+				startTime: formatWarehouseDateTime(
+					Num.subtract(now, Num.multiply(Num.multiply(Num.multiply(24, 60), 60), 1000)),
+				),
 				endTime: formatWarehouseDateTime(now),
 			})
 			const rows = yield* warehouse
@@ -290,33 +297,52 @@ export class RecommendationIssueService extends Context.Service<
 					message: `This recommendation is ${from}, so it cannot be ${to === "open" ? "reopened" : "dismissed"}.`,
 				})
 			// A repeated request (a double click, a retry) finds the issue already there.
-			if (current.status === to) return yield* listResponse(orgId)
+			if (current.status === to) {
+				const response = yield* listResponse(orgId)
+				return { issues: response.issues, changed: false }
+			}
 			const allowed: ReadonlyArray<RecommendationIssueStatus> = USER_TRANSITIONS[to]
 			if (!allowed.includes(current.status)) return yield* refuse(current.status)
 
 			const now = yield* Clock.currentTimeMillis
 			// Only from the status read: a reconcile or another user's move since then wins.
-			const moved = yield* dbExecute((db) =>
-				db.run(
-					PG.update(OrgRecommendationIssues)
-						.set({ ...fields, updatedAt: now })
-						.where(($) => [$.orgId.eq(orgId), $.id.eq(id), $.status.eq(current.status)])
-						.returning("id"),
+			// Run the transition and list reload in one transaction so a reload failure rolls back
+			// the update rather than leaving a committed transition unaudited on retry.
+			const updated = yield* dbExecute((db) =>
+				db.transaction(
+					Effect.gen(function* () {
+						const moved = yield* db.run(
+							PG.update(OrgRecommendationIssues)
+								.set({ ...fields, updatedAt: now })
+								.where(($) => [$.orgId.eq(orgId), $.id.eq(id), $.status.eq(current.status)])
+								.returning("id"),
+						)
+						if (moved.length === 0) return null
+						const rows = yield* db.run(
+							PG.from(OrgRecommendationIssues)
+								.select()
+								.where(($) => [$.orgId.eq(orgId)])
+								.orderBy(["number", "asc"]),
+						)
+						return Arr.map(rows, rowToIssue)
+					}),
 				),
 			)
-			if (moved.length === 0) {
-				const latest = yield* dbExecute((db) =>
-					db.run(
-						PG.from(OrgRecommendationIssues)
-							.select("status")
-							.where(($) => [$.orgId.eq(orgId), $.id.eq(id)])
-							.limit(1),
-					),
-				)
-				const status = latest[0]?.status
-				if (status !== undefined && status !== to) return yield* refuse(status)
+			if (updated !== null) {
+				return { issues: updated, changed: true }
 			}
-			return yield* listResponse(orgId)
+			const latest = yield* dbExecute((db) =>
+				db.run(
+					PG.from(OrgRecommendationIssues)
+						.select("status")
+						.where(($) => [$.orgId.eq(orgId), $.id.eq(id)])
+						.limit(1),
+				),
+			)
+			const status = latest[0]?.status
+			if (status !== undefined && status !== to) return yield* refuse(status)
+			const response = yield* listResponse(orgId)
+			return { issues: response.issues, changed: false }
 		})
 
 		// Dismissal closes the issue like reconcile's applied/resolved do, so it stamps resolvedAt too.

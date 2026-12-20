@@ -41,10 +41,14 @@ import { AlertIncidentResolver } from "@maple/backend/services/alerts/AlertIncid
 import { AlertIncidentPagesService } from "@maple/backend/services/alerts/AlertIncidentPagesService"
 import { AlertRulesService } from "@maple/backend/services/alerts/AlertRulesService"
 import { EscalationChainsService } from "@maple/backend/services/alerts/EscalationChainsService"
+import { AlertFlowsService } from "@maple/backend/services/alerts/AlertFlowsService"
+import { AlertFlowBacktestService } from "@maple/backend/services/alerts/AlertFlowBacktestService"
 import { OnCallSchedulesService } from "@maple/backend/services/alerts/OnCallSchedulesService"
 import { AlertSilencesService } from "@maple/backend/services/alerts/AlertSilencesService"
 import { AlertMaintenanceWindowsService } from "@maple/backend/services/alerts/AlertMaintenanceWindowsService"
 import { AnomalyDetectionService } from "@maple/backend/services/alerts/AnomalyDetectionService"
+import { SmartAlertsNotifier } from "@maple/backend/services/alerts/SmartAlertsNotifier"
+import { SmartAlertsShadowService } from "@maple/backend/services/alerts/SmartAlertsShadowService"
 
 import { PlanetScaleOAuthService } from "@maple/backend/services/auth/PlanetScaleOAuthService"
 import { AuthService } from "@maple/backend/services/auth/AuthService"
@@ -115,6 +119,7 @@ import { OrgOpenRouterKeyService } from "@maple/backend/services/org/OrgOpenRout
 import { EnterpriseSsoService } from "@maple/backend/services/org/enterprise-sso/EnterpriseSsoService"
 import { ServiceMapWorldService } from "@maple/backend/services/service-map/ServiceMapWorldService"
 import { ScrapeTargetsService } from "@maple/backend/services/integrations/ScrapeTargetsService"
+import { ScrapeTargetRuntimeService } from "@maple/backend/services/integrations/ScrapeTargetRuntimeService"
 import { UptimeMonitorsService } from "@maple/backend/services/uptime/UptimeMonitorsService"
 import { SlosService } from "@maple/backend/services/slos/SlosService"
 import { StatusPagesService } from "@maple/backend/services/status-pages/StatusPagesService"
@@ -126,11 +131,13 @@ import { PlanetScaleWebhookQueue } from "@maple/backend/services/integrations/pl
 import { CancellationReviewQueue } from "@maple/backend/services/cancellation-review/CancellationReviewQueue"
 import { VcsCommitService } from "@maple/backend/services/integrations/vcs/VcsCommitService"
 import { VcsSyncQueue } from "@maple/backend/services/integrations/vcs/VcsSyncQueue"
+import { VcsWebhookDedupeService } from "@maple/backend/services/integrations/vcs/VcsWebhookDedupeService"
 import { GithubConnectService } from "@maple/backend/services/integrations/vcs/vendor/github/GithubConnectService"
 import { ApiKeysService } from "@maple/backend/services/org/ApiKeysService"
 import { DemoService } from "@maple/backend/services/org/DemoService"
 import { IngestAttributeMappingService } from "@maple/backend/services/org/IngestAttributeMappingService"
 import { SourceMapService } from "@maple/backend/services/sourcemaps/SourceMapService"
+import { DeploymentsService } from "@maple/backend/services/deployments/DeploymentsService"
 import { StackSymbolicator } from "@maple/backend/services/sourcemaps/StackSymbolicator"
 import { IngestRuleService } from "@maple/backend/services/org/IngestRuleService"
 import { RetentionService } from "@maple/backend/services/retention/RetentionService"
@@ -174,6 +181,7 @@ import { WarehouseQueryService } from "@maple/backend/services/warehouse/Warehou
 import { QueryEngineService } from "@maple/backend/services/warehouse/QueryEngineService"
 import { PromqlQueryService } from "@maple/backend/services/promql/PromqlQueryService"
 import { TelemetryReadService } from "@maple/backend/services/warehouse/TelemetryReadService"
+import { OrgClickHouseRuntimeConfig } from "@maple/backend/services/org/OrgClickHouseRuntimeConfig"
 import { OrgClickHouseSettingsService } from "@maple/backend/services/org/OrgClickHouseSettingsService"
 import { VcsSourceService } from "@maple/backend/services/integrations/vcs/VcsSourceService"
 import { CiAnalyticsService } from "@maple/backend/services/pr-review/CiAnalyticsService"
@@ -212,6 +220,7 @@ export const HttpServicesLive = Layer.mergeAll(
 	PlanetScaleDiscoveryService.layer,
 	PlanetScaleOAuthService.layer,
 	VcsSyncQueue.layer,
+	VcsWebhookDedupeService.layer,
 	AuthService.layer,
 	ApiKeysService.layer,
 	CliDeviceAuthService.layer,
@@ -232,17 +241,21 @@ export const HttpServicesLive = Layer.mergeAll(
 	OrgIngestKeysService.layer,
 	SourcesService.layer,
 	SourceUsageService.layer,
+	OrgClickHouseRuntimeConfig.layer,
 	OrgClickHouseSettingsService.layer,
 	OrganizationService.layer,
 	OrganizationDeletionService.layer,
 	MobileDevicesService.layer,
 	AgentFeedbackService.layer,
+	SmartAlertsShadowService.layer,
+	SmartAlertsNotifier.layer.pipe(Layer.provide(SmartAlertsShadowService.layer)),
 	SavedViewsService.layer,
 	LiveActivitiesService.layer,
 	MobilePushService.layer,
 	PlanetScaleWebhookQueue.layer,
 	CancellationReviewQueue.layer,
 	ScrapeTargetsService.layer,
+	ScrapeTargetRuntimeService.layer,
 	UptimeMonitorsService.layer,
 	SlosService.layer,
 	StatusPagesService.layer,
@@ -259,6 +272,7 @@ export const HttpServicesLive = Layer.mergeAll(
 	IngestAttributeMappingService.layer,
 	// Needs the `SourceMapBucket` port, which only the deployed Worker binds.
 	SourceMapService.layer,
+	DeploymentsService.layer.pipe(Layer.provide(OrganizationFeatureFlagsService.layer)),
 	IngestRuleService.layer,
 	RetentionService.layer,
 	IngestRulePreviewService.layer,
@@ -327,6 +341,8 @@ export const HttpServicesLive = Layer.mergeAll(
 	AlertMaintenanceWindowsService.layer,
 	AlertsService.layer,
 	EscalationChainsService.layer,
+	AlertFlowsService.layer.pipe(Layer.provide(OrganizationFeatureFlagsService.layer)),
+	AlertFlowBacktestService.layer.pipe(Layer.provide(OrganizationFeatureFlagsService.layer)),
 	OnCallSchedulesService.layer,
 	AnomalyDetectionService.layer,
 	AiTriageService.layer,

@@ -3,7 +3,7 @@
  * approval decision: the kind of each file, how much of a patch `pr_file_diff` shows, and the paths
  * and sizes an approval never covers without a person.
  */
-import { Array as Arr, String as Str } from "effect"
+import { Number as Num, Array as Arr, String as Str } from "effect"
 import type { PullRequestFile } from "./vcs"
 
 export type PrChangedFileKind =
@@ -40,9 +40,11 @@ const isMigrationSnapshot = (path: string): boolean => {
 // Any `*.lock`, `*.lock.json`, `*-lock.json` or `*-lock.yaml` is a resolver's output, whatever wrote it.
 const LOCKFILE =
 	/(\.lock(b|file)?|\.lock\.(json|ya?ml|hcl)|-lock\.(json|ya?ml))$|(^|\/)(go\.sum|Package\.resolved|npm-shrinkwrap\.json)$/
-/** Build and developer tooling: never runs in production, so there is nothing to observe. */
+/** Build and developer tooling: never runs in production, so it is read for correctness, not spans. */
+// `tools/` only at the root or a package's root (`apps/landing/tools/`): deeper, it is usually
+// source, such as an agent's tool handlers.
 const TOOLING_PATH =
-	/(^|\/)(scripts|tools|\.husky|\.vscode|\.claude)\/|(^|\/)[^/]*(oxlint|eslint)-plugins?\/|\.config\.[cm]?[jt]s$|(^|\/)(Makefile|justfile|Taskfile\.ya?ml|mise\.toml)$/
+	/(^|\/)(scripts|\.husky|\.vscode|\.claude)\/|^([^/]+\/[^/]+\/)?tools\/|(^|\/)[^/]*(oxlint|eslint)-plugins?\/|\.config\.[cm]?[jt]s$|(^|\/)(Makefile|justfile|Taskfile\.ya?ml|mise\.toml)$/
 const PROSE_EXTENSION = /\.(md|mdx|rst|txt|adoc)$/
 const DOCS_PATH = /\.(md|mdx|rst|txt|adoc)$|(^|\/)docs?\//
 const INFRA_PATH =
@@ -53,8 +55,8 @@ const CONFIG_PATH =
 /**
  * What kind of file a path is, for the reviewer's first cut.
  *
- * Deliberately coarse. The point is that tests, generated code, docs and lockfiles are never
- * reviewed, and that a change to infra is read for what it deploys rather than for spans.
+ * Deliberately coarse. The point is that generated code, docs and lockfiles are never reviewed,
+ * and that a change to infra or tooling is read for what it does rather than for spans.
  */
 export const classifyChangedFile = (path: string): PrChangedFileKind => {
 	if (LOCKFILE.test(path)) return "lockfile"
@@ -68,12 +70,16 @@ export const classifyChangedFile = (path: string): PrChangedFileKind => {
 	return "source"
 }
 
-/** Kinds a review reads: code, deploy and runtime config, and tests for the tests lens. */
+/**
+ * Kinds a review reads: code, deploy and runtime config, tests for the tests lens, and tooling for
+ * correctness (scripts and codemods break builds and data as surely as source does).
+ */
 export const PR_REVIEWED_FILE_KINDS: ReadonlySet<PrChangedFileKind> = new Set([
 	"source",
 	"infra",
 	"config",
 	"test",
+	"tooling",
 ])
 
 /** Files `pr_changed_files` lists; a larger pull request's listing is cut there. */
@@ -110,17 +116,17 @@ export const annotatePatch = (
 			rendered = `      ${raw}`
 		} else if (Str.startsWith("+")(raw)) {
 			rendered = `${Str.padStart(5)(String(newLine))} + ${Str.slice(1)(raw)}`
-			newLine += 1
+			newLine = Num.increment(newLine)
 		} else if (Str.startsWith("-")(raw)) {
 			rendered = `      - ${Str.slice(1)(raw)}`
 		} else if (Str.startsWith("\\")(raw)) {
 			rendered = `      ${raw}`
 		} else {
 			rendered = `${Str.padStart(5)(String(newLine))}   ${Str.startsWith(" ")(raw) ? Str.slice(1)(raw) : raw}`
-			newLine += 1
+			newLine = Num.increment(newLine)
 		}
 		out.push(rendered)
-		chars += rendered.length + 1
+		chars = Num.sum(chars, Num.increment(rendered.length))
 	}
 	return { lines: out, truncated }
 }
@@ -203,7 +209,7 @@ export const PR_REVIEW_AUTO_APPROVE_MAX_FILES = 25
 
 /** What Maple's own read of the diff says about approving it, none of it from the model. */
 export interface PrReviewDiffSignals {
-	/** Files of a kind no review reads (generated, tooling, lockfiles, non-prose docs). */
+	/** Files of a kind no review reads (generated, lockfiles, non-prose docs). */
 	readonly unreviewedKindFiles: number
 	/** Files GitHub gives no patch for (binary, or too large): no review read them. */
 	readonly patchlessFiles: number
@@ -263,6 +269,8 @@ export const prReviewDiffSignals = (input: {
 			),
 		),
 		changedFiles: input.files.length,
-		changedLines: Arr.reduce(reviewed, 0, (sum, file) => sum + file.additions + file.deletions),
+		changedLines: Arr.reduce(reviewed, 0, (sum, file) =>
+			Num.sum(Num.sum(sum, file.additions), file.deletions),
+		),
 	}
 }

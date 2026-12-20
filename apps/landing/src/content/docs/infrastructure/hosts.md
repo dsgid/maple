@@ -1,8 +1,9 @@
 ---
-title: "Hosts"
-description: "Send host CPU, memory, disk, network and load metrics to Maple with the OpenTelemetry Collector host_metrics receiver, and read them on the Hosts page."
+title: "Host metrics monitoring (OpenTelemetry)"
+description: "Collect host CPU, memory, disk, network, and load metrics with the OpenTelemetry Collector host_metrics receiver and view them in Maple."
 group: "Infrastructure"
 order: 1
+navLabel: "Hosts"
 ---
 
 The **Hosts** page (**Infrastructure → Hosts**) lists every machine that sends OpenTelemetry host metrics to Maple, with its CPU, memory, disk and load. Each host has a detail page with charts over time and its platform metadata.
@@ -77,6 +78,39 @@ Notes on the config:
 - **The component names need a recent Collector.** `otelcol-contrib` v0.153.0 or later accepts `host_metrics`, `resource_detection` and `otlp_http` (`otlp_http` arrived in v0.144.0, `host_metrics` in v0.151.0, `resource_detection` in v0.153.0). On an older release, use the previous names: `hostmetrics`, `resourcedetection` and `otlphttp`. Newer releases still accept those as deprecated aliases.
 
 If you already run a Collector on the host for application telemetry, add the `host_metrics` receiver and a `metrics` pipeline to it instead of running a second one.
+
+## Receive telemetry from apps on the host
+
+The same Collector can take OTLP from apps on the host and forward it, so the apps need no ingest key. Add an `otlp` receiver and a pipeline per signal to the config above:
+
+```yaml
+receivers:
+    otlp:
+        protocols:
+            grpc:
+                endpoint: localhost:4317
+            http:
+                endpoint: localhost:4318
+
+service:
+    pipelines:
+        traces:
+            receivers: [otlp]
+            processors: [resource_detection, batch]
+            exporters: [otlp_http/maple]
+        logs:
+            receivers: [otlp]
+            processors: [resource_detection, batch]
+            exporters: [otlp_http/maple]
+        metrics:
+            receivers: [host_metrics, otlp]
+            processors: [resource_detection, batch]
+            exporters: [otlp_http/maple]
+```
+
+Point each app at `http://127.0.0.1:4318` (`OTEL_EXPORTER_OTLP_ENDPOINT`) and set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`. An app whose exporter speaks gRPC uses `http://127.0.0.1:4317` instead. The receiver listens on IPv4 loopback only. OTLP has no authentication, so do not bind it to a public address.
+
+The host agent installer in [`deploy/host-agent`](https://github.com/MapleTechLabs/maple/tree/main/deploy/host-agent) writes this setup for you, with host log files and per-process metrics as two pipelines you can uncomment. Both add ingest volume, so they are off until you turn them on.
 
 ## What the Hosts page shows
 

@@ -1,32 +1,72 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import { UiSchema } from "@effect/ui"
-import { Html, HtmlCommand } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import { UiSchema } from "effect/ui"
+import { Html, HtmlCommand } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, Option, Schema, String as Str } from "effect"
-import {
-	activeIndex,
-	INPUT_MODE,
-	isComplete,
-	type Model,
-	normalize,
-	SLOT_PATTERN,
-	slotId,
-	valueOf,
-} from "../ui/otp-field.helpers"
-import { otpFieldInputStyles, otpFieldSeparatorStyles, otpFieldStyles } from "../ui/otp-field.styles"
+import { Number as Num, Array as Arr, Option, Schema, String as Str } from "effect"
+import { otpFieldInputStyles, otpFieldSeparatorStyles, otpFieldStyles } from "./otp-field.styles"
 import { VISUALLY_HIDDEN_STYLE } from "./Choice"
 import { Separator } from "./Display"
 import { styleText } from "./style-text"
-
 // Base UI `OTPField` (Effect UI), drawn as `../ui/otp-field` draws it: one character per slot.
 // The owner keeps the field's `Model` (`init`) and folds each `OtpEdit` with `applyOtpEdit`:
 // typing fills from the slot and moves focus on, Backspace on an empty slot clears the previous one.
-
-export { init, isComplete, Model, slotId, Validation, valueOf } from "../ui/otp-field.helpers"
-
 /** What a slot reports: text typed or pasted into it, or Backspace on it while empty. */
+
+/**
+ * Base UI `OTPField`: one digit per slot. Typing fills from the slot and moves focus on,
+ * Backspace on an empty slot clears the previous one. The hidden input carries the joined code.
+ */
+
+/** Base UI's `validationType`: which characters a slot accepts. */
+export const Validation = Schema.Literals(["numeric", "alphanumeric"])
+export type Validation = typeof Validation.Type
+
+export const Model = Schema.Struct({
+	id: Schema.String,
+	slots: Schema.Array(Schema.String),
+	validation: Validation,
+	/** `normalizeValue={(value) => value.toUpperCase()}`. */
+	isUppercase: Schema.Boolean,
+})
+export type Model = typeof Model.Type
+
+export const init = (config: {
+	id: string
+	length: number
+	value?: string
+	validation?: Validation
+	isUppercase?: boolean
+}): Model => ({
+	id: config.id,
+	slots: Array.from({ length: config.length }, (_, index) => config.value?.[index] ?? ""),
+	validation: config.validation ?? "numeric",
+	isUppercase: config.isUppercase ?? false,
+})
+
+/** Every slot is filled (Base UI's `complete` state). */
+export const isComplete = (model: Model): boolean => Arr.every(model.slots, (slot) => slot !== "")
+
+const REJECTED = { numeric: /\D/g, alphanumeric: /[^a-zA-Z0-9]/g } as const
+const SLOT_PATTERN = { numeric: "\\d", alphanumeric: "[a-zA-Z0-9]" } as const
+const INPUT_MODE = { numeric: "numeric", alphanumeric: "text" } as const
+
+const normalize = (model: Model, text: string): string => {
+	const valid = Str.replace(REJECTED[model.validation], "")(text)
+	return model.isUppercase ? Str.toUpperCase(valid) : valid
+}
+
+export const valueOf = (model: Model): string => Arr.join(model.slots, "")
+
+/** Base UI ids: the first slot is the field id, the rest `<id>-<n>`. */
+export const slotId = (id: string, index: number): string =>
+	index === 0 ? id : `${id}-${Num.increment(index)}`
+
+/** The roving tab stop: the first empty slot, else the last. */
+const activeIndex = (model: Model): number => {
+	const empty = model.slots.indexOf("")
+	return empty === -1 ? Num.decrement(model.slots.length) : empty
+}
+
 export const OtpEdit = UiSchema.TaggedEnum({
 	EnteredText: { index: Schema.Finite, text: Schema.String },
 	PressedBackspace: { index: Schema.Finite },
@@ -45,18 +85,25 @@ export const applyOtpEdit = (
 	model: Model,
 	edit: OtpEdit,
 ): Readonly<{ model: Model; focus: Option.Option<number> }> => {
-	const clamp = (index: number) => Math.max(0, Math.min(index, model.slots.length - 1))
+	const clamp = (index: number) =>
+		Num.ReducerMax.combine(0, Num.ReducerMin.combine(index, Num.decrement(model.slots.length)))
 	if (edit._tag === "PressedBackspace") {
 		const { index } = edit
 		if (model.slots[index] !== "" || index === 0) return { model, focus: Option.none() }
 		return {
-			model: { ...model, slots: Arr.map(model.slots, (slot, i) => (i === index - 1 ? "" : slot)) },
-			focus: Option.some(clamp(index - 1)),
+			model: {
+				...model,
+				slots: Arr.map(model.slots, (slot, i) => (i === Num.decrement(index) ? "" : slot)),
+			},
+			focus: Option.some(clamp(Num.decrement(index))),
 		}
 	}
 	const { index, text } = edit
 	const normalized = normalize(model, text)
-	const digits = Arr.take(normalized === "" ? [] : Str.split("")(normalized), model.slots.length - index)
+	const digits = Arr.take(
+		normalized === "" ? [] : Str.split("")(normalized),
+		Num.subtract(model.slots.length, index),
+	)
 	if (digits.length === 0) {
 		return {
 			model: { ...model, slots: Arr.map(model.slots, (slot, i) => (i === index ? "" : slot)) },
@@ -67,10 +114,12 @@ export const applyOtpEdit = (
 		model: {
 			...model,
 			slots: Arr.map(model.slots, (slot, i) =>
-				i >= index && i < index + digits.length ? (digits[i - index] ?? slot) : slot,
+				i >= index && i < Num.sum(index, digits.length)
+					? (digits[Num.subtract(i, index)] ?? slot)
+					: slot,
 			),
 		},
-		focus: Option.some(clamp(index + digits.length)),
+		focus: Option.some(clamp(Num.sum(index, digits.length))),
 	}
 }
 
@@ -104,8 +153,11 @@ export const OtpField = <M, const C extends View.Children<M>>(
 		h.div
 			.attrs({
 				"aria-label": config.label,
-				"aria-invalid":
-					config.isInvalid === undefined ? undefined : config.isInvalid ? "true" : "false",
+				"aria-invalid": Option.getOrUndefined(
+					Option.map(Option.fromUndefinedOr(config.isInvalid), (isInvalid) =>
+						isInvalid ? "true" : "false",
+					),
+				),
 				"aria-labelledby": config.labelledBy,
 				class: cn(otpFieldStyles, config.className),
 				...fillAttributes(
@@ -148,6 +200,7 @@ export const OtpFieldInput = <M>(
 		h.input
 			.ref(OtpSlotRef.at(model.id).at(index))
 			.attrs({
+				"aria-invalid": config.isInvalid === true ? "true" : undefined,
 				"aria-labelledby": index === 0 ? config.labelledBy : undefined,
 				autocomplete: index === 0 ? "one-time-code" : "off",
 				autocorrect: "off",
@@ -155,7 +208,7 @@ export const OtpFieldInput = <M>(
 				...fillAttributes(model, slot !== ""),
 				"data-length": String(length),
 				"data-slot": "otp-field-input",
-				enterkeyhint: index === length - 1 ? "done" : "next",
+				enterkeyhint: index === Num.decrement(length) ? "done" : "next",
 				id: slotId(model.id, index),
 				inputmode: INPUT_MODE[model.validation],
 				maxlength: index === 0 ? String(length) : undefined,

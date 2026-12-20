@@ -1,15 +1,12 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Command, type Component, Mount, UiSchema } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Command, type Component, Mount, UiSchema } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Duration, Effect, Option, Schema, Stream } from "effect"
-import { type AnchoredEvent, anchoredPopup } from "../ui/overlay/anchored"
-import { fitPositionerToPopup } from "../ui/overlay/auto-resize"
-import { popupId, portalId, triggerId } from "../ui/overlay/popup-state.helpers"
-import { Align, positionDefaults, Side } from "../ui/overlay/position"
-import { SR_ONLY_STYLE } from "../ui/overlay/transition.helpers"
-import { descriptionId, titleId } from "../ui/popover.helpers"
+import { Number as Num, Duration, Effect, Option, Schema, Stream } from "effect"
+import { type AnchoredEvent, anchoredPopup } from "./overlay/anchored"
+import { fitPositionerToPopup } from "./overlay/auto-resize"
+import { popupId, portalId, triggerId } from "./overlay/popup-state.helpers"
+import { Align, positionDefaults, Side } from "./overlay/position"
+import { SR_ONLY_STYLE } from "./overlay/transition.helpers"
 import {
 	popoverDescriptionStyles,
 	popoverPopupStyles,
@@ -17,8 +14,8 @@ import {
 	popoverTitleStyles,
 	popoverViewportScrollStyles,
 	popoverViewportStyles,
-} from "../ui/popover.styles"
-import { liftToTopLayer } from "../ui/overlay/top-layer"
+} from "./popover.styles"
+import { liftToTopLayer } from "./overlay/top-layer"
 import {
 	FocusGuard,
 	isPopupMounted,
@@ -29,12 +26,12 @@ import {
 	stateAttributes,
 } from "./presence"
 import { styleText } from "./style-text"
-
 // Base UI `Popover` (Effect UI), as `../ui/popover`: non-modal, placed under the trigger. Headless:
 // the parent owns `open` and hears `RequestedOpen` / `RequestedClose` (the trigger, Escape, a press
 // outside, a Close button, the hover delays); `PopoverWithTrigger` and `PopoverPortal` draw it.
 
-export { descriptionId, titleId } from "../ui/popover.helpers"
+export const titleId = (id: string): string => `${id}-title`
+export const descriptionId = (id: string): string => `${id}-description`
 
 export const PopoverProps = Schema.Struct({
 	id: Schema.String,
@@ -191,7 +188,9 @@ const PopoverDef = Html.component({
 	events: PopoverEvents,
 })
 
-const bumped = ($: { readonly model: PopoverModel }) => ({ hoverGeneration: $.model.hoverGeneration + 1 })
+const bumped = ($: { readonly model: PopoverModel }) => ({
+	hoverGeneration: Num.increment($.model.hoverGeneration),
+})
 
 /**
  * `Popover(h, { key, props: { id, open }, onEmit, view: (popover) => PopoverWithTrigger(h, popover,
@@ -215,7 +214,7 @@ export const Popover = PopoverDef.make({
 		EnteredTrigger: ($) => {
 			const delay = $.props.hoverDelayMs ?? 0
 			if (delay === 0 || $.props.open) return $.evolve(bumped($))
-			const generation = $.model.hoverGeneration + 1
+			const generation = Num.increment($.model.hoverGeneration)
 			return $.evolve({ hoverGeneration: generation }).run(
 				WaitPopoverHoverDelay.make({ generation, millis: delay, isOpening: true }),
 			)
@@ -223,7 +222,7 @@ export const Popover = PopoverDef.make({
 		EnteredPopup: ($) => $.evolve(bumped($)),
 		LeftHoverArea: ($) => {
 			if (($.props.hoverDelayMs ?? 0) === 0) return $.model
-			const generation = $.model.hoverGeneration + 1
+			const generation = Num.increment($.model.hoverGeneration)
 			return $.evolve({ hoverGeneration: generation }).run(
 				WaitPopoverHoverDelay.make({ generation, millis: HOVER_CLOSE_GRACE_MS, isOpening: false }),
 			)

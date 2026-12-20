@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
-import { hstackClass, vstackClass, type StackBaseOptions } from "../ui/stack.helpers"
+import type { Html } from "effect/ui/html"
+import { hstackClass, vstackClass, type StackBaseOptions } from "./stack.helpers"
 
 // `HStack` and `VStack` (Effect UI): the flex row and column of `../ui/stack`, same classes.
 // They return the element's builder: the caller adds attributes, handlers and children.
@@ -30,8 +28,15 @@ const element = <M>(h: Html.H<M>, as: NonNullable<StackOptions["as"]>) => {
 }
 
 /** A flex row, items centred unless `align` says otherwise. */
-export const HStack = <M>(h: Html.H<M>, options: StackOptions = {}) =>
-	element(h, options.as ?? "div").class(hstackClass(options))
+export function HStack<M, A extends NonNullable<StackOptions["as"]>>(
+	h: Html.H<M>,
+	options: StackOptions & { as: A },
+): Html.H<M>[A]
+export function HStack<M>(h: Html.H<M>, options?: StackOptions & { as?: "div" | undefined }): Html.H<M>["div"]
+export function HStack<M>(h: Html.H<M>, options?: StackOptions): ReturnType<typeof element<M>>
+export function HStack<M>(h: Html.H<M>, options: StackOptions = {}) {
+	return element(h, options.as ?? "div").class(hstackClass(options))
+}
 
 /** A flex column. */
 export const VStack = <M>(h: Html.H<M>, options: StackOptions = {}) =>

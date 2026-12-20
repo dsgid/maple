@@ -13,8 +13,9 @@ import type {
 	V2AlertSilenceUpdateParams,
 } from "@maple/domain/http/v2"
 import { MapleApiV2, paginateOffsetQuery, timestamp, V2ParameterInvalid } from "@maple/domain/http/v2"
-import { Array as Arr, Clock, DateTime, Effect, Schema } from "effect"
+import { Number as Num, Array as Arr, Clock, DateTime, Effect, Schema } from "effect"
 import { auditDiff } from "@/routes/v2/audit-changes"
+import { toCamelKeys, toSnakeKeys } from "@/routes/v2/wire-keys"
 import { recordHttpAudit } from "@maple/backend/services/audit/AuditLogService"
 import { AlertSilencesService } from "@maple/backend/services/alerts/AlertSilencesService"
 import { timestampMs } from "@maple/backend/platform/time"
@@ -28,26 +29,18 @@ const silenceAuditDiff = auditDiff<keyof V2AlertSilenceUpdateParams & keyof V2Al
 	fields: ["reason", "matchers", "starts_at", "ends_at"],
 })
 
-export const toMatchers = (matchers: V2AlertSilenceMatchers): AlertSilenceMatchers => ({
-	...(matchers.rule_ids === undefined ? undefined : { ruleIds: matchers.rule_ids }),
-	...(matchers.tags === undefined ? undefined : { tags: matchers.tags }),
-	...(matchers.services === undefined ? undefined : { services: matchers.services }),
-	...(matchers.environments === undefined ? undefined : { environments: matchers.environments }),
-})
+export const toMatchers = (matchers: V2AlertSilenceMatchers): AlertSilenceMatchers => toCamelKeys(matchers)
 
-export const fromMatchers = (matchers: AlertSilenceMatchers): V2AlertSilenceMatchers => ({
-	...(matchers.ruleIds === undefined ? undefined : { rule_ids: matchers.ruleIds }),
-	...(matchers.tags === undefined ? undefined : { tags: matchers.tags }),
-	...(matchers.services === undefined ? undefined : { services: matchers.services }),
-	...(matchers.environments === undefined ? undefined : { environments: matchers.environments }),
-})
+export const fromMatchers = (matchers: AlertSilenceMatchers): V2AlertSilenceMatchers => toSnakeKeys(matchers)
 
 export const hasMatcher = (matchers: V2AlertSilenceMatchers) =>
-	(matchers.rule_ids?.length ?? 0) +
-		(matchers.tags?.length ?? 0) +
-		(matchers.services?.length ?? 0) +
-		(matchers.environments?.length ?? 0) >
-	0
+	Num.sum(
+		Num.sum(
+			Num.sum(matchers.rule_ids?.length ?? 0, matchers.tags?.length ?? 0),
+			matchers.services?.length ?? 0,
+		),
+		matchers.environments?.length ?? 0,
+	) > 0
 
 const requireMatcher = (matchers: V2AlertSilenceMatchers) =>
 	hasMatcher(matchers)
@@ -121,7 +114,9 @@ export const HttpV2AlertSilencesLive = HttpApiBuilder.group(MapleApiV2, "alertSi
 					const endsAt = yield* decodeIso(
 						payload.ends_at ??
 							DateTime.formatIso(
-								DateTime.makeUnsafe(startsAtMs + (payload.duration_minutes ?? 0) * 60_000),
+								DateTime.makeUnsafe(
+									Num.sum(startsAtMs, Num.multiply(payload.duration_minutes ?? 0, 60_000)),
+								),
 							),
 						payload.ends_at === undefined ? "duration_minutes" : "ends_at",
 					)

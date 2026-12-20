@@ -1,11 +1,12 @@
 import * as Policy from "@maple/domain/policy"
-import { afterEach, describe, expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import {
 	ConfigProvider,
 	Context,
 	Effect,
 	Layer,
 	ManagedRuntime,
+	Option,
 	Ref,
 	Schema,
 	Array as Arr,
@@ -58,7 +59,7 @@ import {
 import { INVESTIGATION_READ_FAMILIES, MapleApiV2, encodePublicId } from "@maple/domain/http/v2"
 import type { ManualStarter } from "@maple/backend/services/errors/InvestigationService"
 import { WarehouseResponseLimitError, compiledQueryOf } from "@maple/query-engine/execution"
-import { cleanupTestDbs, createTestDb, type TestDb } from "@maple/backend/testing/test-pglite"
+import { useFreshTestDb } from "@maple/backend/testing/test-pglite"
 import { Database } from "@maple/backend/platform/DatabaseLive"
 import * as PG from "@maple-dev/effect-orm/postgres"
 import { ErrorIssues } from "@maple/db/tables"
@@ -112,8 +113,7 @@ import { HttpV2UsersLive } from "./users.http"
  * envelope) and error mapping the handlers produce.
  */
 
-const createdDbs: TestDb[] = []
-afterEach(() => cleanupTestDbs(createdDbs))
+const freshDb = useFreshTestDb()
 
 const decodeInvId = Schema.decodeSync(InvestigationId)
 const decodeAnomId = Schema.decodeSync(AnomalyIncidentId)
@@ -352,12 +352,24 @@ const errorIssueDetailFixture = new ErrorIssueDetailResponse({
 	],
 	sampleTraces: [
 		new ErrorIssueSampleTrace({
-			traceId: decodeTraceId("0123456789abcdef0123456789abcdef"),
-			spanId: decodeSpanId("0123456789abcdef"),
+			traceId: Option.some(decodeTraceId("0123456789abcdef0123456789abcdef")),
+			spanId: Option.some(decodeSpanId("0123456789abcdef")),
 			serviceName: "checkout-api",
 			timestamp: decodeIso("2026-07-15T09:18:00.000Z"),
 			exceptionMessage: "upstream timed out",
 			durationMicros: 1200,
+			deploymentEnv: "production",
+			serviceVersion: "",
+			userId: "",
+		}),
+		// An occurrence with no span: an exception recorded on a log without trace context.
+		new ErrorIssueSampleTrace({
+			traceId: Option.none(),
+			spanId: Option.none(),
+			serviceName: "checkout-api",
+			timestamp: decodeIso("2026-07-15T09:17:00.000Z"),
+			exceptionMessage: "upstream timed out",
+			durationMicros: 0,
 			deploymentEnv: "production",
 			serviceVersion: "",
 			userId: "",
@@ -431,8 +443,9 @@ const makeHarness = (
 	warehouseService: WarehouseQueryServiceApi = warehouseStub,
 	issueReadFailure: IssueReadFailure = "none",
 	investigationStartMode: InvestigationStartMode = "success",
+	organization: { readonly smartAlertsShadow?: boolean } = {},
 ) => {
-	const testDb = createTestDb(createdDbs)
+	const testDb = freshDb()
 	const envLive = Env.layer.pipe(Layer.provide(testConfig()))
 
 	// Functional stubs for the groups under test — provided first so they win
@@ -658,7 +671,6 @@ const makeHarness = (
 						claimedAt: null,
 					})
 				}),
-			assignIssue: die,
 			setSeverity: (_org, actorId, issueId, severity, opts) =>
 				requireStoredIssue(issueId).pipe(
 					Effect.tap(() =>
@@ -677,7 +689,6 @@ const makeHarness = (
 			lookupActor: die,
 			ensureUserActor: (_org, userId) =>
 				Effect.sync(() => ensuredUsers.push(userId)).pipe(Effect.as(actorFixture)),
-			actorExists: die,
 			ensureSystemActor: die,
 			ensureAgentActor: die,
 			touchActor: die,
@@ -687,6 +698,7 @@ const makeHarness = (
 		Layer.mock(OrganizationService)({
 			retrieve: (orgId) =>
 				Effect.succeed({
+					...organization,
 					id: orgId,
 					name: "Acme Inc",
 					slug: "acme",
@@ -871,6 +883,9 @@ describe("v2 error_issues over HTTP", () => {
 		expect(detail.body.id).toBe(ISS_ID)
 		expect(detail.body.timeseries[0].count).toBe(12)
 		expect(detail.body.sample_traces[0].trace_id).toBe("0123456789abcdef0123456789abcdef")
+		expect(detail.body.sample_traces[0].span_id).toBe("0123456789abcdef")
+		// A sample with no span answers with null ids beside the one that has them.
+		expect(detail.body.sample_traces[1]).toMatchObject({ trace_id: null, span_id: null })
 		expect(detail.body.incidents[0].id).toBe(ERROR_INCIDENT_ID)
 		expect(harness.lastIssueDetailCall()).toMatchObject({
 			orgId: ORG,
@@ -1494,8 +1509,25 @@ describe("v2 organization over HTTP", () => {
 		expect(org.body.name).toBe("Acme Inc")
 		expect(org.body.slug).toBe("acme")
 		expect(org.body.created_at).toBe("2026-01-15T12:00:00.000Z")
+		expect(org.body).not.toHaveProperty("smart_alerts_shadow")
 		await harness.dispose()
 	})
+
+	it.each([true, false])(
+		"only emits smart_alerts_shadow for opt-in (flag %s)",
+		async (smartAlertsShadow) => {
+			const harness = makeHarness(warehouseStub, "none", "success", { smartAlertsShadow })
+			const key = await harness.bootstrapKey()
+			const org = await harness.request("GET", "/v2/organization", { token: key.secret })
+			expect(org.status).toBe(200)
+			if (smartAlertsShadow) {
+				expect(org.body).toHaveProperty("smart_alerts_shadow", true)
+			} else {
+				expect(org.body).not.toHaveProperty("smart_alerts_shadow")
+			}
+			await harness.dispose()
+		},
+	)
 })
 
 describe("v2 session_replays over HTTP", () => {

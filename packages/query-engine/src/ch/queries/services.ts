@@ -2,7 +2,7 @@
 //
 // DSL-based query definitions for service overview, releases, apdex, and usage.
 
-import { type DateTime, Schema } from "effect"
+import { Number as Num, type DateTime, Schema } from "effect"
 import * as T from "@maple-dev/effect-orm/clickhouse"
 import * as CH from "@maple-dev/effect-orm/expr"
 import { param } from "@maple-dev/effect-orm/clickhouse"
@@ -16,10 +16,12 @@ import {
 import { unionAll, type CHUnionQuery } from "@maple-dev/effect-orm/clickhouse"
 import type { ColumnDefs } from "@maple-dev/effect-orm/clickhouse"
 import * as Datasources from "@maple/domain/tinybird/datasources"
+import { httpRequestMethodExpr } from "@maple/domain/tinybird/semconv-renames"
 import { orgIdParam } from "../tables"
 import { CHNumber } from "../schema"
 import { DateTimeUtcFromWarehouse } from "../../datetime"
 import {
+	tracesBaseWhereConditions,
 	apdexExprs,
 	serviceOverviewWhereConditions,
 	utcHourCeil,
@@ -84,8 +86,8 @@ export type ServiceWindowTiers =
  * directly (and are bounded by its 30-day retention).
  */
 export function serviceWindowTiersForBucket(bucketSeconds: number): ServiceWindowTiers | "raw" {
-	if (bucketSeconds < 60 || bucketSeconds % 60 !== 0) return "raw"
-	if (bucketSeconds % 3600 === 0) return { grain: "hour", includeHourly: true }
+	if (bucketSeconds < 60 || Num.remainder(bucketSeconds, 60) !== 0) return "raw"
+	if (Num.remainder(bucketSeconds, 3600) === 0) return { grain: "hour", includeHourly: true }
 	return { grain: "minute", includeHourly: false }
 }
 
@@ -239,23 +241,9 @@ export interface ServiceOverviewOpts {
 	excludedEnvironments?: readonly string[] | undefined
 	excludedNamespaces?: readonly string[] | undefined
 	excludedCommitShas?: readonly string[] | undefined
-	serviceName?: string
+	serviceName?: string | undefined
 	limit?: number
 }
-
-/**
- * One commit's slice of a (service, environment) row: `[sha, spanCount,
- * errorCount, firstSeen]`.
- *
- * A positional tuple because that is how ClickHouse serializes `tuple(...)` in
- * `FORMAT JSON` — a nested array, not an object.
- */
-export type ServiceCommitTuple = readonly [
-	commitSha: string,
-	spanCount: number,
-	errorCount: number,
-	firstSeen: DateTime.Utc,
-]
 
 export const serviceOverviewRowSchema = Schema.Struct({
 	serviceName: Schema.String,
@@ -277,10 +265,8 @@ export const serviceOverviewRowSchema = Schema.Struct({
 	commits: Schema.Array(Schema.Tuple([Schema.String, CHNumber, CHNumber, DateTimeUtcFromWarehouse])),
 })
 
-export type ServiceOverviewOutput = typeof serviceOverviewRowSchema.Type
-
 export interface ServiceCatalogOpts {
-	serviceName?: string
+	serviceName?: string | undefined
 	deploymentEnvironment?: string
 	serviceNamespace?: string
 	limit?: number
@@ -457,7 +443,35 @@ export const servicePresenceRowSchema = Schema.Struct({
 	spanCount: CHNumber,
 })
 
-export type ServicePresenceOutput = typeof servicePresenceRowSchema.Type
+/** Entry rollups discard the HTTP method. Count inbound HTTP requests separately in
+ * the same half-open window, including servers that have a remote parent. */
+export function servicePeriodQuery(opts: Pick<ServiceWindowFilters, "serviceName" | "environments">) {
+	return from(Datasources.traces)
+		.select(($) => ({
+			serviceName: $.ServiceName,
+			spanCount: CH.count(),
+			errorCount: CH.countIf($.StatusCode.eq("Error")),
+			estimatedSpanCount: CH.sum($.SampleRate),
+			httpRequests: CH.sumIf(
+				$.SampleRate,
+				$.SpanKind.eq("Server").and(httpRequestMethodExpr($.SpanAttributes).neq("")),
+			),
+			p95LatencyMs: CH.rawExpr("quantileTDigest(0.95)(Duration) / 1000000", T.float64),
+		}))
+		.where(($) => tracesBaseWhereConditions($, { ...opts, rootOnly: true }, "exclusive"))
+		.groupBy("serviceName")
+		.orderBy(["serviceName", "asc"])
+		.format("JSON")
+}
+
+export const servicePeriodRowSchema = Schema.Struct({
+	serviceName: Schema.String,
+	spanCount: CHNumber,
+	errorCount: CHNumber,
+	estimatedSpanCount: CHNumber,
+	httpRequests: CHNumber,
+	p95LatencyMs: CHNumber,
+})
 
 export interface ServiceHealthSnapshotOpts {
 	environments?: readonly string[] | undefined
@@ -638,11 +652,7 @@ export function serviceReleasesTimelineQuery(
 
 export interface ServiceEnvironmentsOpts {
 	/** Omitted for the organization-wide list. */
-	serviceName?: string
-}
-
-export interface ServiceEnvironmentsOutput {
-	readonly environment: string
+	serviceName?: string | undefined
 }
 
 export function serviceEnvironmentsQuery(opts: ServiceEnvironmentsOpts = {}) {
@@ -821,8 +831,6 @@ export const traceSpanVolumeRowSchema = Schema.Struct({
 	lastHourSpanCount: CHNumber,
 })
 
-export type TraceSpanVolumeOutput = typeof traceSpanVolumeRowSchema.Type
-
 /** Stored spans per service over every hour overlapping the window: sizes a raw `traces` scan before it runs. */
 export function traceSpanVolumeByServiceQuery() {
 	return from(Datasources.serviceUsage)
@@ -839,16 +847,6 @@ export function traceSpanVolumeByServiceQuery() {
 		])
 		.groupBy("serviceName")
 		.format("JSON")
-}
-
-export interface ServiceUsageWithPreviousOutput extends ServiceUsageOutput {
-	readonly previousLogCount: number
-	readonly previousTraceCount: number
-	readonly previousSumMetricCount: number
-	readonly previousGaugeMetricCount: number
-	readonly previousHistogramMetricCount: number
-	readonly previousExpHistogramMetricCount: number
-	readonly previousSizeBytes: number
 }
 
 /**

@@ -7,6 +7,7 @@ import { parseProducts, type Products } from "@maple/domain/product"
 import { type SecretKeyring, secretKeyringFrom } from "./SecretBox"
 import { DEFAULT_AUTUMN_API_URL } from "@maple/backend/services/billing/autumn-api"
 import { ingestKeyLookupHmacKeyFrom } from "./credential-tokens"
+import { parseAuthMode } from "@maple/auth/auth-mode"
 import { rootPasswordProblem } from "@maple/auth/root-password"
 
 /** Fatal misconfiguration discovered at startup: fails the layer build, so the worker refuses to boot. */
@@ -32,6 +33,7 @@ export interface EnvConfig {
 	readonly CLICKHOUSE_ACCESS_CLIENT_ID: Option.Option<string>
 	readonly CLICKHOUSE_ACCESS_CLIENT_SECRET: Option.Option<Redacted.Redacted>
 	readonly MAPLE_AUTH_MODE: string
+	readonly SHADOW_INTERNAL_TOKEN: Option.Option<Redacted.Redacted>
 	readonly MAPLE_ROOT_PASSWORD: Option.Option<Redacted.Redacted>
 	readonly MAPLE_SESSION_SIGNING_SECRET: Option.Option<Redacted.Redacted>
 	readonly MAPLE_DEFAULT_ORG_ID: string
@@ -213,6 +215,7 @@ const envConfig = Config.all({
 	CLICKHOUSE_ACCESS_CLIENT_ID: optionalString("CLICKHOUSE_ACCESS_CLIENT_ID"),
 	CLICKHOUSE_ACCESS_CLIENT_SECRET: optionalRedacted("CLICKHOUSE_ACCESS_CLIENT_SECRET"),
 	MAPLE_AUTH_MODE: stringWithDefault("MAPLE_AUTH_MODE", "self_hosted"),
+	SHADOW_INTERNAL_TOKEN: optionalRedacted("SHADOW_INTERNAL_TOKEN"),
 	MAPLE_ROOT_PASSWORD: optionalRedacted("MAPLE_ROOT_PASSWORD"),
 	MAPLE_SESSION_SIGNING_SECRET: optionalRedacted("MAPLE_SESSION_SIGNING_SECRET"),
 	MAPLE_DEFAULT_ORG_ID: stringWithDefault("MAPLE_DEFAULT_ORG_ID", "default"),
@@ -405,14 +408,16 @@ const makeEnv = Effect.gen(function* () {
 		})
 	}
 
+	const parsedAuthMode = parseAuthMode(env.MAPLE_AUTH_MODE)
+	if (Result.isFailure(parsedAuthMode)) {
+		return yield* new EnvValidationError({ message: parsedAuthMode.failure })
+	}
+	const authMode = parsedAuthMode.success
+
 	// At boot, not at the first query: with several orgs on one Tinybird workspace, every tenant read
 	// runs on an org-scoped token so Tinybird itself keeps it to its org. Single-org self-hosted has
 	// nothing to isolate and may leave the key unset.
-	if (
-		Str.toLowerCase(env.MAPLE_AUTH_MODE) !== "self_hosted" &&
-		managedReadsAreTinybird(env) &&
-		!hasTinybirdSigningKey
-	) {
+	if (authMode !== "self_hosted" && managedReadsAreTinybird(env) && !hasTinybirdSigningKey) {
 		return yield* new EnvValidationError({
 			message:
 				"A multi-org deployment reading Tinybird needs TINYBIRD_SIGNING_KEY and TINYBIRD_WORKSPACE_ID: every tenant read runs on an org-scoped token",
@@ -437,8 +442,6 @@ const makeEnv = Effect.gen(function* () {
 			"TINYBIRD_TOKEN and TINYBIRD_SIGNING_KEY are identical; use a least-privilege runtime token instead of the workspace admin token",
 		)
 	}
-
-	const authMode = Str.toLowerCase(env.MAPLE_AUTH_MODE)
 
 	if (authMode !== "clerk" && Option.isNone(env.MAPLE_ROOT_PASSWORD)) {
 		return yield* new EnvValidationError({
@@ -470,6 +473,7 @@ const makeEnv = Effect.gen(function* () {
 
 	return Env.of({
 		...env,
+		MAPLE_AUTH_MODE: authMode,
 		products: products.success,
 		secretKeyring: secretKeyringFrom({
 			primary: Redacted.value(env.MAPLE_INGEST_KEY_ENCRYPTION_KEY),

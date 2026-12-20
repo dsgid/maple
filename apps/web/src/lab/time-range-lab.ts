@@ -1,20 +1,18 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * `/lab/time-range`: the header time range picker (Effect UI) over plain state, and a strip printing
  * the window and two fixed instants in the effective zone.
  */
-import { UiSchema } from "@effect/ui"
-import { Html } from "@effect/ui/html"
-import { resolveRelativeRangeToWarehouse } from "@maple/query-engine"
+import { UiSchema } from "effect/ui"
+import { Html } from "effect/ui/html"
+import { resolveRelativeRangeToWarehouse } from "@maple/query-client"
 import { presetLabel } from "@maple/ui/lib/time-preset"
 import { formatTimestampInTimezone } from "@maple/ui/lib/timezone-format"
 import { Kbd } from "@maple/views/kit/Display"
-import { Array as Arr, Schema } from "effect"
-import { DashboardPage } from "../native/kit/DashboardPage"
-import { TimeRangePicker, TimeRangePickerEvents, TimeSearchPatch } from "../native/kit/TimeRangePicker"
-import { PRESET_VALUES } from "../page/kit/time-controls"
-import { formatUtcOffset } from "../page/kit/timezone-zones"
+import { Array as Arr, Schema, Option } from "effect"
+import { DashboardPage } from "../kit/DashboardPage"
+import { TimeRangePicker, TimeRangePickerEvents, TimeSearchPatch } from "../kit/TimeRangePicker"
+import { PRESET_VALUES } from "../kit/time-controls"
+import { formatUtcOffset } from "../kit/timezone-zones"
 
 export const Range = Schema.Struct({
 	startTime: Schema.String,
@@ -49,7 +47,11 @@ const rangeOfPatch = (patch: TimeSearchPatch, props: TimeRangeLabProps): Range |
 const rowsOf = (props: TimeRangeLabProps, range: Range | null) => {
 	const zone = props.effectiveTimeZone
 	const inZone = (value: string | undefined) =>
-		value === undefined ? undefined : formatTimestampInTimezone(value, { timeZone: zone })
+		Option.getOrUndefined(
+			Option.map(Option.fromUndefinedOr(value), (value) =>
+				formatTimestampInTimezone(value, { timeZone: zone }),
+			),
+		)
 	return [
 		{ label: "Preference", value: props.selectedTimeZone ?? "System" },
 		{ label: "Effective zone", value: `${zone} (${formatUtcOffset(zone, props.nowMs)})` },

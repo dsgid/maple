@@ -1,10 +1,11 @@
 import { generateKeyPairSync, createHash, randomUUID } from "node:crypto"
-import { afterEach, describe, expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { EdgeCacheService } from "@maple/cache"
 import { OrganizationWrongRegionError, OrgId, RoleName, UserId } from "@maple/domain/http"
 import * as Policy from "@maple/domain/policy"
-import { MapleApiV2 } from "@maple/domain/http/v2"
+import { MapleApiV2, V2RateLimited } from "@maple/domain/http/v2"
 import {
+	DateTime,
 	ConfigProvider,
 	Context,
 	Effect,
@@ -19,7 +20,7 @@ import {
 import { HttpRouter, HttpServer } from "effect/http"
 import { HttpApi, HttpApiBuilder } from "effect/http-api"
 import { Env } from "@maple/backend/platform/Env"
-import { cleanupTestDbs, createTestDb, type TestDb } from "@maple/backend/testing/test-pglite"
+import { useFreshTestDb } from "@maple/backend/testing/test-pglite"
 import { ApiAuthorizationV2Live } from "@maple/backend/services/auth/ApiAuthorizationV2Live"
 import { ApiV2RateLimiter } from "@maple/backend/services/auth/ApiV2RateLimiter"
 import { AuditLogService } from "@maple/backend/services/audit/AuditLogService"
@@ -56,8 +57,7 @@ import { HttpV2MobileDevicesLive } from "./mobile-devices.http"
  * that succeeds, so each one isolates the single check it is about.
  */
 
-const createdDbs: TestDb[] = []
-afterEach(() => cleanupTestDbs(createdDbs))
+const freshDb = useFreshTestDb()
 
 const BASE = "http://maple.test"
 const TEAM_ID = "TEAMID1234"
@@ -129,7 +129,7 @@ const proof = async (key: DeviceKey, options: ProofOptions) => {
 			jti: options.jti ?? randomUUID(),
 			htm: options.htm,
 			htu: options.htu,
-			iat: options.iat ?? Math.floor(Date.now() / 1000),
+			iat: options.iat ?? Math.floor(DateTime.nowUnsafe().epochMilliseconds / 1000),
 			...(ath === undefined ? undefined : { ath }),
 		}),
 	)
@@ -193,7 +193,7 @@ const makeHarness = (
 	limited?: (key: string) => boolean,
 	regions?: Layer.Layer<OrganizationRegionService>,
 ) => {
-	const testDb = createTestDb(createdDbs)
+	const testDb = freshDb()
 	const envLive = Env.layer.pipe(Layer.provide(testConfig()))
 	const base = Layer.mergeAll(envLive, testDb.layer, edgeCacheStub, AuditLogService.layerMemory)
 	const devices = DeviceCredentialsService.layer.pipe(
@@ -479,7 +479,7 @@ describe("device credential registration", () => {
 			const refreshed = await harness.register(secret, key)
 			expect(refreshed.status).toBe(200)
 			expect(Date.parse(refreshed.body.expires_at)).toBeGreaterThan(
-				Date.now() + 29 * 24 * 60 * 60 * 1000,
+				DateTime.nowUnsafe().epochMilliseconds + 29 * 24 * 60 * 60 * 1000,
 			)
 			expect((await harness.token(key)).status).toBe(200)
 		}),
@@ -579,8 +579,20 @@ describe("device token issuance", () => {
 		"rejects a stale proof",
 		withHarness(async (harness) => {
 			const { key } = await harness.enrolled()
-			expect((await harness.token(key, { iat: Math.floor(Date.now() / 1000) - 120 })).status).toBe(400)
-			expect((await harness.token(key, { iat: Math.floor(Date.now() / 1000) + 120 })).status).toBe(400)
+			expect(
+				(
+					await harness.token(key, {
+						iat: Math.floor(DateTime.nowUnsafe().epochMilliseconds / 1000) - 120,
+					})
+				).status,
+			).toBe(400)
+			expect(
+				(
+					await harness.token(key, {
+						iat: Math.floor(DateTime.nowUnsafe().epochMilliseconds / 1000) + 120,
+					})
+				).status,
+			).toBe(400)
 		}),
 	)
 
@@ -729,9 +741,13 @@ describe("device credential lifecycle", () => {
 			})
 			expect(revoked.status).toBe(200)
 			expect((await harness.token(key)).status).toBe(401)
+			const replaysBefore = (await harness.sql("select key from device_proof_replays", [])).rows.length
 			const response = await harness.call("GET", "/v2/widget_summary", key, accessToken)
 			expect(response.status).toBe(401)
 			expect(response.wwwAuthenticate).toContain('error="invalid_token"')
+			// A revoked credential must be rejected before recording the proof jti.
+			const replaysAfter = await harness.sql("select key from device_proof_replays", [])
+			expect(replaysAfter.rows).toHaveLength(replaysBefore)
 		}),
 	)
 
@@ -916,9 +932,10 @@ describe("security hardening", () => {
 		"keeps one live credential per installation under concurrent registrations",
 		withHarness(async (harness) => {
 			const secret = await harness.sessionKey()
+			const [firstKey, secondKey] = await Promise.all([newDeviceKey(), newDeviceKey()])
 			const results = await Promise.all([
-				harness.register(secret, await newDeviceKey()),
-				harness.register(secret, await newDeviceKey()),
+				harness.register(secret, firstKey),
+				harness.register(secret, secondKey),
 			])
 			expect(Arr.every(results, (result) => result.status === 200 || result.status === 409)).toBe(true)
 			const live = await harness.sql("select id from device_credentials where revoked_at is null", [])
@@ -1029,4 +1046,83 @@ describe("device token rate limits", () => {
 			await harness.dispose()
 		}
 	})
+
+	it("rejects a rate-limited DPoP resource request before recording its proof jti", async () => {
+		let limitDevice = false
+		const harness = makeHarness(undefined, (key) => limitDevice && Str.startsWith("v2dev:")(key))
+		try {
+			const { key, accessToken } = await harness.enrolled()
+			const path = "/v2/widget_summary"
+			const dpop = await proof(key, { htm: "GET", htu: `${BASE}${path}`, accessToken })
+			const replaysBefore = (await harness.sql("select key from device_proof_replays", [])).rows.length
+
+			limitDevice = true
+			const limited = await harness.send("GET", path, {
+				authorization: `DPoP ${accessToken}`,
+				dpop,
+			})
+			expect(limited.status).toBe(429)
+			expect(limited.body.error.code).toBe("rate_limited")
+			const replaysWhileLimited = await harness.sql("select key from device_proof_replays", [])
+			expect(replaysWhileLimited.rows).toHaveLength(replaysBefore)
+
+			// Once the limit lifts, the same proof still succeeds because its jti was never spent.
+			limitDevice = false
+			const allowed = await harness.send("GET", path, {
+				authorization: `DPoP ${accessToken}`,
+				dpop,
+			})
+			expect(isAuthorized(allowed.status)).toBe(true)
+			const replaysAfter = await harness.sql("select key from device_proof_replays", [])
+			expect(replaysAfter.rows).toHaveLength(replaysBefore + 1)
+		} finally {
+			await harness.dispose()
+		}
+	})
+
+	it(
+		"does not record a proof replay or touch last_used_at when authenticate admit rejects",
+		withHarness(async (harness) => {
+			const { key, accessToken } = await harness.enrolled()
+			await harness.sql("update device_credentials set last_used_at = null", [])
+			const replaysBefore = (await harness.sql("select key from device_proof_replays", [])).rows.length
+			const path = "/v2/widget_summary"
+			const dpop = await proof(key, { htm: "GET", htu: `${BASE}${path}`, accessToken })
+
+			const rejected = await harness.runtime.runPromiseExit(
+				Effect.gen(function* () {
+					const devices = yield* DeviceCredentialsService
+					return yield* devices.authenticate(
+						accessToken,
+						{ proof: dpop, method: "GET", path },
+						() => Effect.fail(V2RateLimited.make(undefined, { retryAfterSeconds: 60 })),
+					)
+				}),
+			)
+			expect(Exit.isFailure(rejected)).toBe(true)
+			const replaysAfterReject = await harness.sql("select key from device_proof_replays", [])
+			expect(replaysAfterReject.rows).toHaveLength(replaysBefore)
+			const untouched = await harness.sql(
+				"select id from device_credentials where last_used_at is not null",
+				[],
+			)
+			expect(untouched.rows).toHaveLength(0)
+
+			// An admitted call with the same proof succeeds, spends the jti, and updates last_used_at.
+			const accepted = await harness.runtime.runPromiseExit(
+				Effect.gen(function* () {
+					const devices = yield* DeviceCredentialsService
+					return yield* devices.authenticate(accessToken, { proof: dpop, method: "GET", path })
+				}),
+			)
+			expect(Exit.isSuccess(accepted)).toBe(true)
+			const replaysAfterAccept = await harness.sql("select key from device_proof_replays", [])
+			expect(replaysAfterAccept.rows).toHaveLength(replaysBefore + 1)
+			const touched = await harness.sql(
+				"select id from device_credentials where last_used_at is not null",
+				[],
+			)
+			expect(touched.rows).toHaveLength(1)
+		}),
+	)
 })

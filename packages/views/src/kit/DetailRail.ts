@@ -1,11 +1,9 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import { Array as Arr } from "effect"
-import { eyebrowVariants } from "../ui/eyebrow.styles"
-import type { IconName } from "../ui/icons.generated"
+import { eyebrowVariants } from "./eyebrow.styles"
+import type { IconName } from "./icons.generated"
 import { CopyButton } from "./CopyButton"
 import { Eyebrow } from "./Eyebrow"
 import { tooltipTrigger } from "./TooltipTrigger"
@@ -33,6 +31,13 @@ export type DetailRailStat = Readonly<{
 	detail?: string
 	tone?: "error"
 }>
+
+/** A navigation row in a detail rail. */
+export const DetailRailLink = <M>(h: Html.H<M>, href: string) =>
+	h.a.attrs({
+		href,
+		class: "group -mx-2 flex h-8 items-center gap-2 rounded-md px-2 text-xs text-foreground-soft hover:bg-surface-sunken active:bg-surface-sunken hover:text-foreground active:text-foreground",
+	})
 
 /** An eyebrow-titled section of the right rail; the children go under the eyebrow. */
 export const DetailRailGroup = <M>(h: Html.H<M>, label: string, className?: string) =>

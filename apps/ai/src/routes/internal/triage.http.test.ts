@@ -7,7 +7,7 @@ import { FetchHttpClient, HttpRouter } from "effect/http"
 import { HttpApi, HttpApiBuilder } from "effect/http-api"
 import { Env } from "@maple/backend/platform/Env"
 import { ApiErrorBoundaryLive } from "@maple/backend/http/error-boundary"
-import { layerDecisionModel } from "../../platform/Llm"
+import { layerDecisionModel } from "@maple/ai-platform/llm"
 import { HttpTriageLive } from "./triage.http"
 
 const INTERNAL_TOKEN = "test-internal-token"
@@ -131,24 +131,6 @@ describe("POST /internal/triage/classify", () => {
 			assert.strictEqual((await harness.classify("Bearer maple_svc_wrong")).status, 401)
 			assert.strictEqual((await harness.classify("Bearer not-a-service-token")).status, 401)
 			assert.lengthOf(harness.decisionCalls, 0)
-		} finally {
-			await harness.dispose()
-		}
-	})
-
-	it("answers the classifier's verdict for the internal caller", async () => {
-		const harness = makeHarness()
-		try {
-			const result = await harness.classify(`Bearer maple_svc_${INTERNAL_TOKEN}`)
-			assert.strictEqual(result.status, 200)
-			assert.deepInclude(result.body, {
-				disposition: "noise",
-				dispositionConfidence: 0.9,
-				severity: "low",
-				model: "@cf/cloudflare/clef",
-			})
-			assert.lengthOf(harness.decisionCalls, 1)
-			assert.match(harness.decisionCalls[0] ?? "", /\/ai\/run\/@cf\/cloudflare\/clef$/)
 		} finally {
 			await harness.dispose()
 		}

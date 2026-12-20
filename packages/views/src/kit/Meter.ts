@@ -1,9 +1,7 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { TONE_FILL } from "@maple/ui/lib/tone"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr } from "effect"
+import { Number as Num, Array as Arr } from "effect"
 import {
 	type BarSegment,
 	type LevelRamp,
@@ -11,7 +9,7 @@ import {
 	rampFill,
 	segmentStyle,
 	widthPercent,
-} from "../ui/meter.helpers"
+} from "./meter.helpers"
 import {
 	backdropBarLeftStyles,
 	backdropBarRightStyles,
@@ -27,17 +25,17 @@ import {
 	meterToneTrackStyles,
 	segmentedBarSegmentStyles,
 	segmentedBarStyles,
-} from "../ui/meter.styles"
+} from "./meter.styles"
 import { styleText } from "./style-text"
 
 // Horizontal bars for a share of a whole (Effect UI), as `../ui/meter` draws them: a single
 // `Meter`, a `SegmentedBar` of parts, a `BackdropBar` behind a row, and a stepped `LevelMeter`.
 
-export { barFillClass, type BarSegment, type LevelRamp, type MeterOptions } from "../ui/meter.helpers"
+export { barFillClass, type BarSegment, type LevelRamp, type MeterOptions } from "./meter.helpers"
 
 export const Meter = <M>(h: Html.H<M>, options: MeterOptions) => {
 	const max = options.max ?? 1
-	const fraction = max > 0 ? options.value / max : 0
+	const fraction = max > 0 ? Num.divideUnsafe(options.value, max) : 0
 	const label = options.label
 	const isNamed = label !== undefined && label !== ""
 	return h.div
@@ -57,6 +55,7 @@ export const Meter = <M>(h: Html.H<M>, options: MeterOptions) => {
 						"aria-valuenow": String(options.value),
 						"aria-valuemin": "0",
 						"aria-valuemax": String(max),
+						"aria-valuetext": options.valueText,
 					}
 				: { "aria-hidden": "true" }),
 		})
@@ -82,7 +81,9 @@ export type SegmentedBarOptions = Readonly<{
 
 /** Stacked composition bar: each segment's width is its share of the total. */
 export const SegmentedBar = <M>(h: Html.H<M>, options: SegmentedBarOptions) => {
-	const sum = options.total ?? Arr.reduce(options.segments, 0, (acc, s) => acc + Math.max(0, s.value))
+	const sum =
+		options.total ??
+		Arr.reduce(options.segments, 0, (acc, s) => Num.sum(acc, Num.ReducerMax.combine(0, s.value)))
 	const label = options.label
 	const isNamed = label !== undefined && label !== ""
 	return h.div
@@ -117,7 +118,7 @@ export const BackdropBar = <M>(
 	}>,
 ) => {
 	const max = options.max ?? 1
-	const width = widthPercent(max > 0 ? options.value / max : 0, 0)
+	const width = widthPercent(max > 0 ? Num.divideUnsafe(options.value, max) : 0, 0)
 	if (width === 0) return null
 	return h.div.attrs({
 		"aria-hidden": "true",

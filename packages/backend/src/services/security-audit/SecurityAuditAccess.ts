@@ -17,8 +17,8 @@ import {
 } from "@maple/domain/http"
 import type { SecurityAuditRunId, SecurityAuditTargetId } from "@maple/domain/security-audit"
 import * as Policy from "@maple/domain/policy"
-import { AuditStoreError } from "@maple/security-audit"
-import { Context, Effect, Layer, Option, Schema, Array as Arr, Record as Rec } from "effect"
+import { AuditStoreError } from "@maple/security-audit/store"
+import { Number as Num, Context, Effect, Layer, Option, Schema, Array as Arr, Record as Rec } from "effect"
 import { OrganizationFeatureFlagsService } from "../org/OrganizationFeatureFlagsService"
 import {
 	securityAuditEventView,
@@ -135,7 +135,7 @@ const make = Effect.gen(function* () {
 			architectureMd: run.architectureMd,
 			executionProfile: run.executionProfile,
 			unitCounts,
-			unitTotal: Arr.reduce(Rec.values(unitCounts), 0, (sum, n) => sum + n),
+			unitTotal: Arr.reduce(Rec.values(unitCounts), 0, (sum, n) => Num.sum(sum, n)),
 		}
 	})
 

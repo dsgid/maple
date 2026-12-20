@@ -6,8 +6,6 @@ import {
 	PrReviewId,
 	PrReviewMergeStepKind,
 	PrReviewMergeStepStatus,
-	PrReviewPostMerge,
-	PrReviewPostMergeStatus,
 	PrReviewReport,
 	PrReviewReplyCommand,
 	PrReviewReplyId,
@@ -16,8 +14,12 @@ import {
 	PrReviewSeverity,
 	PrReviewSkipReason,
 	PrReviewStatus,
+} from "@maple/domain/http/pr-review"
+import {
+	PrReviewPostMerge,
+	PrReviewPostMergeStatus,
 	PrReviewTelemetry,
-} from "@maple/domain/http"
+} from "@maple/domain/http/pr-review-telemetry"
 import {
 	GitCommitSha,
 	VcsAccountType,
@@ -151,6 +153,8 @@ export const VcsRepositories = PG.table("vcs_repositories", {
 	indexes: [
 		PG.uniqueIndex("vcs_repositories_org_repo_idx", ["orgId", "provider", "externalRepoId"]),
 		PG.index("vcs_repositories_org_idx", ["orgId"]),
+		// Source access checks look one repository up by its name, case-insensitively.
+		PG.index("vcs_repositories_org_full_name_idx", () => ["org_id", "lower(full_name)"]),
 		PG.index("vcs_repositories_installation_idx", ["installationId"]),
 	],
 	tenantColumn: "orgId",
@@ -224,6 +228,23 @@ export const VcsRepositoryBranches = PG.table("vcs_repository_branches", {
 		PG.uniqueIndex("vcs_repository_branches_repo_name_idx", ["repositoryId", "name"]),
 		PG.index("vcs_repository_branches_org_idx", ["orgId"]),
 	],
+	tenantColumn: "orgId",
+})
+
+/**
+ * Pull requests opened per repository per UTC day, whether or not review is on: what Code review
+ * shows as the reviews a repository could be getting. Children of `vcs_repositories`, purged with it.
+ */
+export const VcsRepositoryPrActivity = PG.table("vcs_repository_pr_activity", {
+	columns: {
+		orgId: PG.column(PG.brand(PG.text, OrgId), { name: "org_id" }),
+		repositoryId: PG.column(PG.brand(PG.text, VcsRepositoryId), { name: "repository_id" }),
+		/** UTC midnight of the day. */
+		day: PG.timestamptzMillis,
+		opened: PG.column(PG.int4, { default: 0 }),
+	},
+	primaryKey: { columns: ["repositoryId", "day"], name: "vcs_repository_pr_activity_pk" },
+	indexes: [PG.index("vcs_repository_pr_activity_org_day_idx", ["orgId", "day"])],
 	tenantColumn: "orgId",
 })
 
@@ -453,7 +474,10 @@ export const PrReviewEdits = PG.table("pr_review_edits", {
 		createdAt: PG.column(PG.timestamptzMillis, { name: "created_at" }),
 	},
 	primaryKey: ["id"],
-	indexes: [PG.uniqueIndex("pr_review_edits_reply_seq_idx", ["replyId", "seq"])],
+	indexes: [
+		PG.uniqueIndex("pr_review_edits_reply_seq_idx", ["replyId", "seq"]),
+		PG.index("pr_review_edits_org_idx", ["orgId"]),
+	],
 	tenantColumn: "orgId",
 })
 
@@ -475,6 +499,18 @@ export const PrReviewSettings = PG.table("pr_review_settings", {
 	tenantColumn: "orgId",
 })
 
+// Replay guard for verified VCS webhooks: body and delivery-header digests are claimed on a
+// short lease before enqueueing and extended to 24h after; the hourly cron sweeps expired rows.
+export const VcsWebhookDeliveries = PG.table("vcs_webhook_deliveries", {
+	columns: {
+		provider: PG.brand(PG.text, VcsProviderId),
+		deliveryKey: PG.column(PG.text, { name: "delivery_key" }),
+		expiresAt: PG.column(PG.timestamptzMillis, { name: "expires_at" }),
+	},
+	primaryKey: { columns: ["provider", "deliveryKey"], name: "vcs_webhook_deliveries_provider_key_pk" },
+	indexes: [PG.index("vcs_webhook_deliveries_expires_idx", ["expiresAt"])],
+})
+
 export type VcsInstallationRow = PG.SelectRowOf<typeof VcsInstallations>
 export type VcsRepositoryRow = PG.SelectRowOf<typeof VcsRepositories>
 export type VcsCommitRow = PG.SelectRowOf<typeof VcsCommits>
@@ -482,3 +518,4 @@ export type VcsRepositoryBranchRow = PG.SelectRowOf<typeof VcsRepositoryBranches
 export type PrReviewRow = PG.SelectRowOf<typeof PrReviews>
 export type PrReviewFindingRow = PG.SelectRowOf<typeof PrReviewFindings>
 export type PrReviewReplyRow = PG.SelectRowOf<typeof PrReviewReplies>
+export type VcsWebhookDeliveryRow = PG.SelectRowOf<typeof VcsWebhookDeliveries>

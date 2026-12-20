@@ -14,7 +14,7 @@ import {
 } from "@maple/domain/http/v2"
 import type { V2Source, V2SourceDeleteResponse, V2SourceUpdateParams } from "@maple/domain/http/v2"
 import { AwsConnectionId, GcpConnectorId, ScrapeTargetId } from "@maple/primitives"
-import { Effect, Option, Schema, Array as Arr } from "effect"
+import { DateTime, Effect, Option, Schema, Array as Arr } from "effect"
 import { recordHttpAudit } from "@maple/backend/services/audit/AuditLogService"
 import { SourceUsageService } from "@maple/backend/services/org/SourceUsageService"
 import { SourcesService } from "@maple/backend/services/org/SourcesService"
@@ -22,10 +22,11 @@ import { SourceRemovalService } from "@maple/backend/services/integrations/Sourc
 import * as Policy from "@maple/domain/policy"
 import { timestampMs } from "@maple/backend/platform/time"
 import { diffAuditChanges, pickPresentFields } from "@/routes/v2/audit-changes"
+import { toCamelKeys } from "./wire-keys"
 
 const encodePublicSourceId = Schema.encodeSync(SourcePublicId)
 const decodePublicSourceId = Schema.decodeUnknownOption(SourcePublicId)
-const toIsoTimestamp = (epochMs: number) => timestamp(new Date(epochMs).toISOString())
+const toIsoTimestamp = (epochMs: number) => timestamp(DateTime.formatIso(DateTime.makeUnsafe(epochMs)))
 
 const decodeScrapeTargetId = Schema.decodeUnknownOption(ScrapeTargetId)
 const decodeGcpConnectorId = Schema.decodeUnknownOption(GcpConnectorId)
@@ -77,17 +78,15 @@ const toV2Source = (source: Source): V2Source => ({
 })
 
 /** Optional wire fields shared by create and update, mapped to the service request. */
-const toServiceFields = (payload: V2SourceUpdateParams) => ({
-	...(payload.description !== undefined ? { description: payload.description } : undefined),
-	...(payload.allowed_signals !== undefined ? { allowedSignals: payload.allowed_signals } : undefined),
-	...(payload.rate_limit_rps !== undefined ? { rateLimitRps: payload.rate_limit_rps } : undefined),
-	...(payload.resource_attributes !== undefined
-		? { resourceAttributes: payload.resource_attributes }
-		: undefined),
-	...(payload.expires_at !== undefined
-		? { expiresAtMs: payload.expires_at === null ? null : timestampMs(payload.expires_at) }
-		: undefined),
-})
+const toServiceFields = (payload: V2SourceUpdateParams) => {
+	const { name: _name, expires_at, ...rest } = payload
+	return {
+		...toCamelKeys(rest),
+		...(expires_at !== undefined
+			? { expiresAtMs: expires_at === null ? null : timestampMs(expires_at) }
+			: undefined),
+	}
+}
 
 /** Update-payload fields that are diffable through the wire shape. */
 const sourceAuditKeys: ReadonlyArray<
@@ -129,13 +128,14 @@ export const HttpV2SourcesLive = HttpApiBuilder.group(MapleApiV2, "sources", (ha
 			.handle("create", ({ payload }) =>
 				Effect.gen(function* () {
 					const tenant = yield* permittedTenant()
+					const { name, platform, ...optional } = payload
 					const created = yield* sources.create(
 						tenant.orgId,
 						tenant.userId,
 						new CreateSourceRequest({
-							name: payload.name,
-							platform: payload.platform,
-							...toServiceFields(payload),
+							name,
+							platform,
+							...toServiceFields(optional),
 						}),
 					)
 					yield* recordHttpAudit("source.created", {

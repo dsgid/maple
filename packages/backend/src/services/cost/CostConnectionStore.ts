@@ -2,9 +2,10 @@
 // Saving one makes the provider's cost source, replacing it keeps the source and its history,
 // removing it removes the source. A provider checks its credential with its vendor before saving.
 import * as PG from "@maple-dev/effect-orm/postgres"
-import { CostConnections, CostSources } from "@maple/db/tables"
+import { CostConnections } from "@maple/db/tables"
+import { CostConnectionPersistenceError, CostConnectionValidationError } from "@maple/domain/http"
 import type { OrgId, UserId } from "@maple/primitives"
-import { Clock, Context, Effect, Layer, Option, Redacted, Schema } from "effect"
+import { Clock, Context, Duration, Effect, Layer, Option, Redacted, Schema, String as Str } from "effect"
 import { randomUUID } from "node:crypto"
 import { Database } from "@maple/backend/platform/DatabaseLive"
 import { makeDbExecute } from "@maple/backend/platform/db-execute"
@@ -12,7 +13,11 @@ import { Env } from "@maple/backend/platform/Env"
 import { openSecret, sealSecret, secretKeyringFromEnv } from "@maple/backend/platform/SecretBox"
 import { costConnectionSecretSlot } from "@maple/backend/platform/secret-slots"
 import { CostProviderError, type CostPullSource } from "./CostProvider"
-import { type CostConnectionProvider, reconcileCostConnectionSources } from "./cost-connection-sources"
+import {
+	type CostConnectionProvider,
+	reconcileCostConnectionSources,
+	resetCostSourceForCredential,
+} from "./cost-connection-sources"
 
 /** `secret`: the deployment's key could not seal or open the value. `database`: Postgres failed. */
 export class CostConnectionStoreError extends Schema.TaggedError<CostConnectionStoreError>()(
@@ -24,6 +29,101 @@ export class CostConnectionStoreError extends Schema.TaggedError<CostConnectionS
 ) {}
 
 const secretFailed = (message: string) => new CostConnectionStoreError({ message, reason: "secret" })
+
+/** Shared validation error helper for pasted-credential cost connection services. */
+export const refused = (message: string) => new CostConnectionValidationError({ message })
+
+/** Shared `CostConnectionStoreError -> CostConnectionPersistenceError` mapper. */
+export const toPersistenceError = (error: CostConnectionStoreError) =>
+	new CostConnectionPersistenceError({ message: error.message })
+
+export const COST_CREDENTIAL_VALIDATE_TIMEOUT = Duration.seconds(20)
+
+export interface CostConnectionServiceApi {
+	readonly set: (
+		orgId: OrgId,
+		userId: UserId,
+		credential: string,
+	) => Effect.Effect<
+		{ readonly accountId: string; readonly accountLabel: string },
+		CostConnectionPersistenceError | CostConnectionValidationError
+	>
+	readonly remove: (orgId: OrgId) => Effect.Effect<void, CostConnectionPersistenceError>
+}
+
+export interface CostConnectionMethodsSpec {
+	readonly connections: CostConnectionStoreApi
+	readonly provider: CostConnectionProvider
+	readonly serviceName: string
+	readonly isValidCredential: (credential: string) => boolean
+	readonly invalidCredentialMessage: string
+	readonly validate: (
+		secret: Redacted.Redacted,
+		orgId: OrgId,
+	) => Effect.Effect<
+		{ readonly accountId: string; readonly accountLabel: string },
+		CostConnectionPersistenceError | CostConnectionValidationError
+	>
+	readonly timeoutMessage?: string
+	readonly otherAccountMessage: string | ((accountId: string) => string)
+}
+
+/** Shared `set` / `remove` implementation for pasted-credential cost connection services. */
+export const makeCostConnectionMethods = (
+	spec: CostConnectionMethodsSpec,
+): CostConnectionServiceApi => {
+	const set = Effect.fn("CostConnectionStore.set")(function* (
+		orgId: OrgId,
+		userId: UserId,
+		rawCredential: string,
+	) {
+		yield* Effect.annotateCurrentSpan({
+			orgId,
+			"cost.provider": spec.provider,
+			"cost.service": spec.serviceName,
+		})
+		const credential = Str.trim(rawCredential)
+		if (!spec.isValidCredential(credential)) {
+			return yield* refused(spec.invalidCredentialMessage)
+		}
+		const secret = Redacted.make(credential)
+		const validated = spec.validate(secret, orgId)
+		const account =
+			spec.timeoutMessage === undefined
+				? yield* validated
+				: yield* validated.pipe(
+						Effect.timeoutOrElse({
+							duration: COST_CREDENTIAL_VALIDATE_TIMEOUT,
+							orElse: () =>
+								Effect.fail(
+									new CostConnectionPersistenceError({ message: spec.timeoutMessage ?? "" }),
+								),
+						}),
+					)
+		const saved = yield* spec.connections
+			.save({ orgId, userId, provider: spec.provider, secret, ...account })
+			.pipe(Effect.mapError(toPersistenceError))
+		if (saved === "other_account") {
+			const message =
+				typeof spec.otherAccountMessage === "function"
+					? spec.otherAccountMessage(account.accountId)
+					: spec.otherAccountMessage
+			return yield* refused(message)
+		}
+		return account
+	})
+
+	const remove = Effect.fn("CostConnectionStore.remove")(function* (orgId: OrgId) {
+		yield* Effect.annotateCurrentSpan({
+			orgId,
+			"cost.provider": spec.provider,
+			"cost.service": spec.serviceName,
+		})
+		yield* spec.connections.remove(orgId, spec.provider).pipe(Effect.mapError(toPersistenceError))
+	})
+
+	return { set, remove }
+}
 
 /** A failed `load`, as what the sync does next: a credential that will not open needs replacing. */
 export const loadFailureOf =
@@ -136,24 +236,7 @@ export class CostConnectionStore extends Context.Service<CostConnectionStore, Co
 							if (row === undefined) return false
 							// The source shows on the Cost page at once, not at the next sync tick.
 							yield* reconcileCostConnectionSources(db, now, provider, orgId)
-							// A source held for its old credential's failure is due again with the new one. A
-							// pull still in flight on the old one loses its claim, so its failure writes no hold.
-							yield* db.run(
-								PG.update(CostSources)
-									.set({
-										leaseUntil: null,
-										lastError: null,
-										lastErrorReason: null,
-										nextAttemptAt: null,
-										consecutiveFailures: 0,
-										updatedAt: now,
-									})
-									.where(($) => [
-										$.orgId.eq(orgId),
-										$.provider.eq(provider),
-										$.connectionRef.eq(row.id),
-									]),
-							)
+							yield* resetCostSourceForCredential(db, now, provider, orgId, row.id)
 							return true
 						}),
 					),

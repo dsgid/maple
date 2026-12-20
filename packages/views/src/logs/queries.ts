@@ -1,15 +1,13 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * The log views' reads as Effect UI queries, each answered by the app's `LogSource`: a host
  * provides `logQueriesLayer` over its own `LogSource` Layer. Every query is keyed by `scope` (the
  * org, or Local's single tenant) and its request, and only refetches when its args move or a
  * Command invalidates `LogsTag` (Reload, Try again).
  */
-import { Command, Query } from "@effect/ui"
+import { Command, Query } from "effect/ui"
 import { Duration, Effect, Layer, Option, Schema } from "effect"
 import { LoadFailure } from "../data/load-failure"
-import { LogRecord } from "../ui/logs/log-row-view"
+import { LogRecord } from "../kit/logs/log-row-view"
 import { PAGE_SIZE } from "./explorer/derive"
 import { contextKey } from "./log-sheet/panels"
 import {

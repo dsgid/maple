@@ -24,7 +24,7 @@
 // wearing one name, and only the shape the fixture happens to select is ever
 // executed. `routeCoverage` below reports a route that is never exercised.
 
-import { Effect, Array as Arr, String as Str, Option, Schema } from "effect"
+import { Number as Num, Effect, Array as Arr, String as Str, Option, Schema } from "effect"
 import { TracesMetric } from "@maple/domain/query-engine"
 import type { CompiledQuery } from "@maple-dev/effect-orm/clickhouse"
 import {
@@ -131,6 +131,22 @@ export const pipeFixtures: ReadonlyArray<PipeFixture> = [
 		params: { service: "ap", service_match_mode: "contains", span_name_match_mode: "contains" },
 		allCapabilities: true,
 	},
+	{
+		pipe: "list_traces",
+		label: "any-span",
+		params: {
+			service: "api",
+			attribute_filters: [{ key: "span.kind", value: "Server", mode: "equals" }],
+			any_span_attribute_filters: [
+				{ key: "db.system", value: "postgresql", mode: "equals" },
+				{ key: "cache.hit", mode: "exists", negated: true },
+			],
+			any_span_resource_filters: [{ key: "k8s.pod.name", value: "pay-1", mode: "equals" }],
+			limit: 20,
+			offset: 20,
+		},
+		allCapabilities: true,
+	},
 	{ pipe: "list_traces", label: "trace-id", params: { trace_id: TRACE_ID } },
 	{ pipe: "list_traces", label: "ok-only", params: { has_error: false } },
 	{ pipe: "span_search", label: "ok-only", params: { span_name: "GET /v1/x", has_error: false } },
@@ -160,6 +176,16 @@ export const pipeFixtures: ReadonlyArray<PipeFixture> = [
 		allCapabilities: true,
 	},
 	{ pipe: "slow_traces", label: "default", params: { service: "api", deployment_env: "production" } },
+	{
+		pipe: "slow_traces",
+		label: "kind-status",
+		params: { service: "api", span_kind: "Server", status_code: "Error" },
+	},
+	{
+		pipe: "traces_duration_stats",
+		label: "kind-status",
+		params: { service: "api", span_kind: "Server", status_code: "Error" },
+	},
 	{ pipe: "span_search", label: "default", params: { search: "timeout" }, allCapabilities: true },
 	{
 		pipe: "top_operations",
@@ -175,14 +201,20 @@ export const pipeFixtures: ReadonlyArray<PipeFixture> = [
 		params: { service_name: "api", metric: "apdex", environment: "production" },
 	},
 
-	// NB: the pipe adapter never forwards `bucket_seconds` into the query opts,
-	// so none of these can reach the annual service-overview rollup — see
-	// `pipePathReachesAnnualRoute`. The annual route lives in the QuerySpec
-	// fixtures below.
+	// The pipe adapter forwards `bucket_seconds` into `tracesTimeseriesQuery`,
+	// reaching both the hourly+minutely (3600s) and minutely-only (300s) annual
+	// service-overview rollup tiers.
 	{
 		pipe: "custom_traces_timeseries",
 		label: "root-only",
+		route: "traces_timeseries:annual",
 		params: { root_only: "1", bucket_seconds: 3600 },
+	},
+	{
+		pipe: "custom_traces_timeseries",
+		label: "root-only-minutely",
+		route: "traces_timeseries:annual",
+		params: { root_only: "1", bucket_seconds: 300 },
 	},
 	{ pipe: "custom_traces_timeseries", label: "ungrouped", params: { bucket_seconds: 3600 } },
 	{
@@ -268,6 +300,13 @@ export const pipeFixtures: ReadonlyArray<PipeFixture> = [
 			service: "api",
 			trace_id: TRACE_ID,
 		},
+		allCapabilities: true,
+	},
+	{ pipe: "list_log_pattern_samples", label: "default", params: {}, allCapabilities: true },
+	{
+		pipe: "list_log_pattern_samples",
+		label: "searched-asc",
+		params: { search: "timeout", service: "api", order: "asc", limit: 1000 },
 		allCapabilities: true,
 	},
 	{ pipe: "logs_count", label: "default", params: {}, allCapabilities: true },
@@ -731,6 +770,22 @@ export const querySpecFixtures: ReadonlyArray<QuerySpecFixture> = [
 		endTime: SHORT_END_TIME,
 	},
 	{
+		// Hour-aligned, so only the attribute group keeps it off the hourly rollup.
+		label: "logs-timeseries-by-attribute",
+		query: {
+			kind: "timeseries",
+			source: "logs",
+			metric: "count",
+			bucketSeconds: 3600,
+			groupBy: ["severity", "attribute", "resource_attribute"],
+			filters: {
+				serviceName: service("api"),
+				groupByAttributeKey: "http.route",
+				groupByResourceAttributeKey: "k8s.pod.name",
+			},
+		},
+	},
+	{
 		label: "product-events-timeseries",
 		query: {
 			kind: "timeseries",
@@ -1018,6 +1073,35 @@ export const querySpecFixtures: ReadonlyArray<QuerySpecFixture> = [
 			filters: TRACES_FILTERS,
 		},
 	},
+	{
+		// Every trace, rooted or not: the index-paged stage 1 of traceListQuery.
+		label: "traces-list-grouped-any-root",
+		query: {
+			kind: "list",
+			source: "traces",
+			groupByTrace: true,
+			limit: 50,
+			root: "any",
+			filters: { serviceName: service("api") },
+		},
+		// Reads that group the trace index take a day at most.
+		startTime: SHORT_START_TIME,
+		endTime: SHORT_END_TIME,
+	},
+	{
+		label: "traces-list-grouped-span-count",
+		startTime: SHORT_START_TIME,
+		endTime: SHORT_END_TIME,
+		query: {
+			kind: "list",
+			source: "traces",
+			groupByTrace: true,
+			limit: 50,
+			sortBy: "spanCount",
+			minSpanCount: 20,
+			filters: TRACES_FILTERS,
+		},
+	},
 	// NB: `{kind: "list", source: "logs"}` is a declared QuerySpec variant that
 	// `QueryEngineService.execute` does not implement — log lists only reach the
 	// warehouse through the `list_logs` pipe, covered above.
@@ -1025,6 +1109,15 @@ export const querySpecFixtures: ReadonlyArray<QuerySpecFixture> = [
 		label: "logs-count",
 		query: { kind: "count", source: "logs", filters: { serviceName: service("api") } },
 		allCapabilities: true,
+	},
+	{
+		// The baseline probe saw no `logs.EventName`: the filter reads the attribute, on raw logs.
+		label: "logs-count-by-event-name",
+		query: {
+			kind: "count",
+			source: "logs",
+			filters: { eventNames: ["checkout.failed", "cart.add"] },
+		},
 	},
 	{ label: "traces-stats", query: { kind: "stats", source: "traces", filters: TRACES_FILTERS } },
 
@@ -1037,6 +1130,13 @@ export const querySpecFixtures: ReadonlyArray<QuerySpecFixture> = [
 		label: "traces-facets-single-dimension",
 		route: "facets:single-dimension",
 		query: { kind: "facets", source: "traces", facet: "spanName", filters: TRACES_FILTERS },
+	},
+	{
+		label: "traces-facets-root",
+		route: "facets:root",
+		query: { kind: "facets", source: "traces", facet: "root", filters: { serviceName: service("api") } },
+		startTime: SHORT_START_TIME,
+		endTime: SHORT_END_TIME,
 	},
 	{
 		label: "logs-facets",
@@ -1083,6 +1183,15 @@ export const querySpecFixtures: ReadonlyArray<QuerySpecFixture> = [
 	{
 		label: "attribute-values-metrics",
 		query: { kind: "attributeValues", source: "metrics", scope: "metric", attributeKey: "http.route" },
+	},
+	{
+		label: "metric-scopes",
+		query: {
+			kind: "metricScopes",
+			source: "metrics",
+			metricName: metric("http.server.requests"),
+			metricType: "sum",
+		},
 	},
 	{
 		label: "attribute-values-metrics-scoped",
@@ -1165,7 +1274,7 @@ export function collectQuerySpecCatalog(): ReadonlyArray<CatalogEntry> {
 			}
 
 			Arr.forEach(captured, (capture, index) => {
-				const suffix = captured.length > 1 ? `#${index + 1}` : ""
+				const suffix = captured.length > 1 ? `#${Num.increment(index)}` : ""
 				entries.push({
 					id: `spec:${fixture.label}${suffix}:${variant.label}`,
 					source: "query-spec",
@@ -1316,7 +1425,7 @@ const SPLICE_CLOSE_RE = /\+ INTERVAL 1 (?:HOUR|MINUTE)\)/
 /** A `rollup-splice` boundary: the floored start, closed by its `+ INTERVAL 1` tail. */
 const hasSpliceBoundary = (sql: string): boolean => {
 	const open = SPLICE_OPEN_RE.exec(sql)
-	return open !== null && SPLICE_CLOSE_RE.test(Str.slice(open.index + open[0].length)(sql))
+	return open !== null && SPLICE_CLOSE_RE.test(Str.slice(Num.sum(open.index, open[0].length))(sql))
 }
 
 /**
@@ -1366,8 +1475,8 @@ export function routeCoverage(): ReadonlyMap<string, { true: number; false: numb
 	const coverage = new Map<string, { true: number; false: number }>()
 	const record = (name: string, value: boolean) => {
 		const current = coverage.get(name) ?? { true: 0, false: 0 }
-		if (value) current.true += 1
-		else current.false += 1
+		if (value) current.true = Num.increment(current.true)
+		else current.false = Num.increment(current.false)
 		coverage.set(name, current)
 	}
 
@@ -1393,6 +1502,21 @@ export function routeCoverage(): ReadonlyMap<string, { true: number; false: numb
 		)
 	}
 
+	// The grouped trace list pages over root spans or, for rootless traces and span counts,
+	// over `trace_index`: two stage-1 shapes.
+	Arr.forEach(querySpecFixtures, ({ query }) => {
+		if (query.source !== "traces" || query.kind !== "list" || query.groupByTrace !== true) return
+		record(
+			"traceListReadsIndex",
+			CH.traceListReadsIndex({
+				sortBy: query.sortBy,
+				root: query.root,
+				minSpanCount: query.minSpanCount,
+				maxSpanCount: query.maxSpanCount,
+			}),
+		)
+	})
+
 	// `useProductEvents` picks the page-view source: the `product_events` rollup, or raw
 	// `session_events`. Read off the fixture labels rather than re-deriving it —
 	// `webAnalyticsVariants` emits every web-analytics fixture in both variants
@@ -1413,21 +1537,24 @@ export function routeCoverage(): ReadonlyMap<string, { true: number; false: numb
 }
 
 /**
- * The pipe adapter drops `bucketSeconds` on the floor
- * (`pipeParamsToTracesTimeseriesOpts` returns opts without it), so no pipe
- * request can satisfy the `>= 3600` clause and the annual rollup is unreachable
- * from the CLI/MCP surface — the same logical chart takes a different route
- * depending on which door it came through.
- *
- * Asserted rather than fixed: closing it is a routing change with its own
- * performance profile, and it deserves its own PR. This exists so that change is
- * a deliberate one — the assertion fails the moment the adapter starts
- * forwarding the bucket width.
+ * Verifies the pipe adapter forwards `bucketSeconds` into `tracesTimeseriesQuery`
+ * so `custom_traces_timeseries` reaches the annual service-overview rollup tiers
+ * (`service_overview_hourly` and `service_overview_minutely`).
  */
-export function pipePathReachesAnnualRoute(): boolean {
-	return Arr.some(
-		collectPipeCatalog(),
+export function pipePathReachesAnnualRoute(
+	entries: ReadonlyArray<CatalogEntry> = collectPipeCatalog(),
+): boolean {
+	const hasHourly = Arr.some(
+		entries,
 		(entry) =>
 			entry.name === "custom_traces_timeseries" && Str.includes("service_overview_hourly")(entry.sql),
 	)
+	const hasMinutelyOnly = Arr.some(
+		entries,
+		(entry) =>
+			entry.name === "custom_traces_timeseries" &&
+			Str.includes("service_overview_minutely")(entry.sql) &&
+			!Str.includes("service_overview_hourly")(entry.sql),
+	)
+	return hasHourly && hasMinutelyOnly
 }

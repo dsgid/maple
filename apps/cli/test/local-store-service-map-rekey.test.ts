@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Effect, Option, Schema, Array as Arr, String as Str } from "effect"
+import { DateTime, Effect, Option, Schema, Array as Arr, String as Str } from "effect"
 import { Chdb } from "@maple/local-server/chdb"
 import { decodeJsonEachRow } from "@maple/local-server/chdb-rows"
 import type { MigrationModuleContext } from "@maple/local-server/local-store-migration-module"
@@ -11,7 +11,8 @@ import { describeWithChdb } from "./libchdb-test-support"
 import { migrationStep, openStore } from "./local-store-step-test-support"
 
 const DAY_MS = 86_400_000
-const iso = (ms: number) => Str.replace("Z", "")(Str.replace("T", " ")(new Date(ms).toISOString()))
+const iso = (ms: number) =>
+	Str.replace("Z", "")(Str.replace("T", " ")(DateTime.formatIso(DateTime.makeUnsafe(ms))))
 const SPAN_COLUMNS =
 	"OrgId, Timestamp, TraceId, SpanId, ParentSpanId, SpanKind, ServiceName, Duration, StatusCode"
 /** A client span in `web` and its server child in `api`: one service-map edge per trace. */
@@ -62,7 +63,7 @@ describeWithChdb("v39 -> v40 service-map span tables re-sort", () => {
 	let sourceDataDir = ""
 	let targetDataDir = ""
 	let context: MigrationModuleContext
-	const nowMs = Date.now()
+	const nowMs = DateTime.nowUnsafe().epochMilliseconds
 
 	beforeAll(async () => {
 		root = await mkdtemp(join(tmpdir(), "maple-service-map-rekey-"))
@@ -89,44 +90,46 @@ describeWithChdb("v39 -> v40 service-map span tables re-sort", () => {
 	})
 
 	test("re-sorts both tables without losing a row or an edge, and a re-run converges", async () => {
-		const before = await openStore(sourceDataDir, snapshot)
-		const ttlsBefore = await openStore(sourceDataDir, (db) => Arr.map(spanTables(db), ttlOf))
-		expect(Arr.every(ttlsBefore, (ttl) => ttl !== undefined)).toBe(true)
-		expect(before).toEqual({ spans: "10", children: "5", durationSum: "4510", edges: "5" })
+		{
+			const before = await openStore(sourceDataDir, snapshot)
+			const ttlsBefore = await openStore(sourceDataDir, (db) => Arr.map(spanTables(db), ttlOf))
+			expect(Arr.every(ttlsBefore, (ttl) => ttl !== undefined)).toBe(true)
+			expect(before).toEqual({ spans: "10", children: "5", durationSum: "4510", edges: "5" })
 
-		const state = await Effect.runPromise(migration.preflight(context))
-		await Effect.runPromise(migration.prepareTarget(context, state))
-		const progress = await Effect.runPromise(migration.apply(context, state, undefined))
-		await Effect.runPromise(migration.verify(context, state, progress))
-		// A crash after the swap re-runs apply on the already re-sorted target.
-		const resumed = await Effect.runPromise(migration.apply(context, state, progress))
-		await Effect.runPromise(migration.verify(context, state, resumed))
-		expect(resumed).toEqual({ rekeyedServiceMapSpans: "10", rekeyedServiceMapChildren: "5" })
+			const state = await Effect.runPromise(migration.preflight(context))
+			await Effect.runPromise(migration.prepareTarget(context, state))
+			const progress = await Effect.runPromise(migration.apply(context, state, undefined))
+			await Effect.runPromise(migration.verify(context, state, progress))
+			// A crash after the swap re-runs apply on the already re-sorted target.
+			const resumed = await Effect.runPromise(migration.apply(context, state, progress))
+			await Effect.runPromise(migration.verify(context, state, resumed))
+			expect(resumed).toEqual({ rekeyedServiceMapSpans: "10", rekeyedServiceMapChildren: "5" })
 
-		const after = await openStore(targetDataDir, (db) => ({
-			snapshot: snapshot(db),
-			tables: spanTables(db),
-		}))
-		expect(after.snapshot).toEqual(before)
-		expect(Arr.map(after.tables, (table) => [table.name, table.sortingKey])).toEqual([
-			["service_map_children", "OrgId, toStartOfFiveMinutes(Timestamp), TraceId, ParentSpanId"],
-			["service_map_spans", "OrgId, toStartOfFiveMinutes(Timestamp), TraceId, SpanId"],
-		])
-		expect(Arr.map(after.tables, ttlOf)).toEqual(ttlsBefore)
-	})
-
-	test("the views still fill both tables for spans ingested after the swap", async () => {
-		const [before, after] = await openStore(
-			targetDataDir,
-			(db) => {
-				const prior = snapshot(db)
-				db.exec(`INSERT INTO traces (${SPAN_COLUMNS}) VALUES ${callPair(nowMs, 99)}`)
-				return [prior, snapshot(db)] as const
-			},
-			{ schemaSql: localSchemaSnapshot(40).sql, bootstrapSchema: false },
-		)
-		expect(Number(after?.spans)).toBe(Number(before?.spans) + 2)
-		expect(Number(after?.children)).toBe(Number(before?.children) + 1)
-		expect(Number(after?.edges)).toBe(Number(before?.edges) + 1)
+			const after = await openStore(targetDataDir, (db) => ({
+				snapshot: snapshot(db),
+				tables: spanTables(db),
+			}))
+			expect(after.snapshot).toEqual(before)
+			expect(Arr.map(after.tables, (table) => [table.name, table.sortingKey])).toEqual([
+				["service_map_children", "OrgId, toStartOfFiveMinutes(Timestamp), TraceId, ParentSpanId"],
+				["service_map_spans", "OrgId, toStartOfFiveMinutes(Timestamp), TraceId, SpanId"],
+			])
+			expect(Arr.map(after.tables, ttlOf)).toEqual(ttlsBefore)
+		}
+		{
+			// the views still fill both tables for spans ingested after the swap
+			const [before, after] = await openStore(
+				targetDataDir,
+				(db) => {
+					const prior = snapshot(db)
+					db.exec(`INSERT INTO traces (${SPAN_COLUMNS}) VALUES ${callPair(nowMs, 99)}`)
+					return [prior, snapshot(db)] as const
+				},
+				{ schemaSql: localSchemaSnapshot(40).sql, bootstrapSchema: false },
+			)
+			expect(Number(after?.spans)).toBe(Number(before?.spans) + 2)
+			expect(Number(after?.children)).toBe(Number(before?.children) + 1)
+			expect(Number(after?.edges)).toBe(Number(before?.edges) + 1)
+		}
 	})
 })

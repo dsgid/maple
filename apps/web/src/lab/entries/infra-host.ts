@@ -1,17 +1,15 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
+import { Component } from "effect/ui"
 import { Array as Arr, Option } from "effect"
-import { defineNativePage } from "../../native/island"
-import { hostDetailPageSpec } from "../../native/pages/infra/host-detail"
-import { HostDetailPageNoDeps } from "../../native/pages/infra/host-detail/HostDetailPage"
+import { defineNativePage } from "../../island"
+import { hostDetailPageSpec } from "../../pages/infra/host-detail"
+import { HostDetailPageNoDeps } from "../../pages/infra/host-detail/HostDetailPage"
 import {
 	HOST_DETAIL_STATES,
 	HOST_NAME,
 	type HostDetailAnswers,
 	SUMMARY,
-} from "../../native/pages/infra/host-detail/fixture-data"
-import { hostDetailIslandLayers } from "../../native/pages/infra/host-detail/fixtures"
+} from "../../pages/infra/host-detail/fixture-data"
+import { hostDetailIslandLayers } from "../../pages/infra/host-detail/fixtures"
 import { AppRoute } from "../../route"
 import { nativeShellLab } from "../native-shell-lab"
 import { LONG_HOST, LONG_SERVICE } from "../worst-case-fixture"

@@ -1,6 +1,6 @@
 import { cloudflareDisplay } from "@maple/ui/lib/cloud-platforms/cloudflare-display"
 import { detectCloudflareWorker } from "@maple/domain/cloud-platform"
-import type { FlowIconName } from "../../ui/flow-icons"
+import type { FlowIconName } from "../../kit/flow-icons"
 import { Array as Arr, Option, Predicate, Record as Rec, String as Str } from "effect"
 
 // The cloud platform fields the flow card reads, with `Icon` as an icon name. Workers
@@ -58,7 +58,7 @@ export function humanizeDbSystem(system: string): string {
 	return Arr.join(
 		Arr.map(
 			Arr.filter(Str.split(/[_\s-]+/)(Arr.lastNonEmpty(Str.split(".")(system))), (word) => word !== ""),
-			(word) => Str.toUpperCase(Str.slice(0, 1)(word)) + Str.slice(1)(word),
+			(word) => `${Str.toUpperCase(Str.slice(0, 1)(word))}${Str.slice(1)(word)}`,
 		),
 		" ",
 	)

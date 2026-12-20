@@ -1,7 +1,5 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import {
 	listRowBodyStyles,
@@ -12,7 +10,7 @@ import {
 	listRowTrailingStyles,
 	listRowVariants,
 	rowSelectedClass,
-} from "../ui/list-row.styles"
+} from "./list-row.styles"
 import { rowFocusAttributes } from "./RowFocus"
 
 // `ListRow` (Effect UI): the standard list row (icon, title, meta, trailing) with the selection

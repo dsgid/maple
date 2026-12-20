@@ -44,6 +44,7 @@ import type {
 	ServiceOverviewRequest,
 	ReleasesListRequest,
 	ServiceDeploysRequest,
+	DeploymentTrafficRequest,
 	UptimeChecksRequest,
 	UptimePhaseTimingsRequest,
 	WorkloadDetailSummaryRequest,
@@ -58,11 +59,13 @@ import type {
 	WebAnalyticsAiCrawlersRequest,
 	SecurityExposureRequest,
 	SecurityRuntimesRequest,
-} from "@maple/domain/http"
-import { Match } from "effect"
+	ServiceProcessRuntimesRequest,
+} from "@maple/domain/http/query-engine"
+import { Number as Num, DateTime, Match } from "effect"
 import { SESSION_LIVE_WINDOW_SECONDS } from "@maple/domain/query-engine"
+import { MAX_TIMESERIES_POINTS } from "@maple/query-client"
 import { formatWarehouseDateTime, parseWarehouseDateTime } from "../datetime"
-import { attributeIndexMode, logBodySearchMode } from "../capabilities"
+import { attributeIndexMode, logBodySearchMode, logEventNameSource } from "../capabilities"
 import * as CH from "../ch"
 import { LOGS_BODY_SEARCH_SETTINGS } from "../profiles"
 import { makeTimeRangeCachePolicy, timeRangeCache } from "../runtime/cache-policy"
@@ -222,6 +225,8 @@ export const serviceDbEdgesForServiceRaw = defineQuery(serviceDbEdgesForServiceD
 /** Capability-aware so dashboard search uses the same bloom/tokenbf plan as the CLI. */
 export const listLogs = defineQuery({
 	id: "listLogs",
+	// 2: rows carry the scope name and version; a page cached before that would show none.
+	revision: 2,
 	profile: "list",
 	// TS resolves this before inferring Payload from the three-argument compile.
 	settings: (payload: ListLogsRequest) => (payload.search ? LOGS_BODY_SEARCH_SETTINGS : undefined),
@@ -232,6 +237,9 @@ export const listLogs = defineQuery({
 			CH.logsListQuery({
 				attributeIndexMode: attributeIndexMode(capabilities, "logs"),
 				bodySearchMode: logBodySearchMode(capabilities),
+				// The column only where the probe saw it; a cluster below migration 0085 reads the attribute.
+				eventNameSource: logEventNameSource(capabilities),
+				eventNames: payload.eventNames,
 				serviceName: payload.service,
 				severity: payload.severity,
 				serviceNames: payload.services,
@@ -288,6 +296,29 @@ export const listMetrics = defineQuery({
 				serviceName: payload.service,
 				metricType: payload.metricType,
 				search: payload.search,
+				exactName: payload.exactName,
+				limit: payload.limit,
+				offset: payload.offset,
+			}),
+			windowParams(payload, orgId),
+		),
+})
+
+/**
+ * `listMetrics` with each row's temporality mask. A catalog without the `Temporalities` column
+ * (no migration 0084) fails naming it, and the caller reads `listMetrics` then.
+ */
+export const listMetricsWithTemporality = defineQuery({
+	id: "listMetricsWithTemporality",
+	profile: "discovery",
+	cache: 60,
+	compile: (payload: ListMetricsRequest, orgId: OrgId) =>
+		CH.compile(
+			CH.listMetricsWithTemporalityQuery({
+				serviceName: payload.service,
+				metricType: payload.metricType,
+				search: payload.search,
+				exactName: payload.exactName,
 				limit: payload.limit,
 				offset: payload.offset,
 			}),
@@ -330,27 +361,62 @@ export const metricDistribution = defineQuery({
 		),
 })
 
+const effectiveExemplarsBucketSeconds = (payload: MetricExemplarsRequest): number => {
+	const requested = Num.ReducerMax.combine(1, Math.floor(payload.bucketSeconds))
+	if (payload.cell !== undefined) return requested
+	const startMs = parseWarehouseDateTime(payload.startTime)
+	const endMs = parseWarehouseDateTime(payload.endTime)
+	if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) return requested
+	const bucketMs = Num.multiply(requested, 1000)
+	const alignedBuckets = Num.increment(
+		Num.subtract(
+			Math.floor(Num.divideUnsafe(endMs, bucketMs)),
+			Math.floor(Num.divideUnsafe(startMs, bucketMs)),
+		),
+	)
+	if (alignedBuckets <= MAX_TIMESERIES_POINTS) return requested
+	// Coarsen sampling buckets upward to an integer multiple of `requested` so every requested
+	// bucket stays inside a single sample partition and `coverBuckets` stays inside `coverLimit`.
+	const spanSeconds = Math.ceil(Num.divideUnsafe(Num.subtract(endMs, startMs), 1000))
+	const minSampleSeconds = Num.ReducerMax.combine(
+		requested,
+		Math.ceil(
+			Num.divideUnsafe(spanSeconds, Num.ReducerMax.combine(1, Num.decrement(MAX_TIMESERIES_POINTS))),
+		),
+	)
+	return Num.multiply(Math.ceil(Num.divideUnsafe(minSampleSeconds, requested)), requested)
+}
+
 export const metricExemplars = defineQuery({
 	id: "metricExemplars",
 	profile: "list",
 	cache: timeRangeCache,
-	compile: (payload: MetricExemplarsRequest, orgId: OrgId) =>
-		CH.compile(
+	compile: (payload: MetricExemplarsRequest, orgId: OrgId) => {
+		const requestedBucketSeconds = Num.ReducerMax.combine(1, Math.floor(payload.bucketSeconds))
+		const effectiveBucketSeconds = effectiveExemplarsBucketSeconds(payload)
+		return CH.compile(
 			CH.metricExemplarsQuery({
 				...metricFilterOpts(payload.filters),
 				perBucket: payload.perBucket,
 				limit: payload.limit,
 				// The chart's read places one dot per bucket; a cell's read lists its highest values.
 				coverBuckets: payload.cell === undefined,
+				// Keep the requested bucket identity in returned rows while partitioning by a coarser
+				// sampling bucket when the window would otherwise exceed MAX_TIMESERIES_POINTS buckets.
+				...(effectiveBucketSeconds > requestedBucketSeconds
+					? { sampleBucketSeconds: effectiveBucketSeconds }
+					: undefined),
 				...(payload.cell === undefined
 					? undefined
 					: { cell: { lowerBound: payload.cell.lowerBound, upperBound: payload.cell.upperBound } }),
 			}),
 			{
 				...metricWindowParams(payload, orgId),
+				bucketSeconds: requestedBucketSeconds,
 				...(payload.cell === undefined ? undefined : { cellBucket: payload.cell.bucket }),
 			},
-		),
+		)
+	},
 })
 
 /**
@@ -367,37 +433,83 @@ export const infraPresence = defineQuery({
 		CH.compileUnion(CH.infraPresenceQuery(), windowParams(payload, orgId)),
 })
 
-export const listHosts = defineQuery({
-	id: "listHosts",
-	profile: "list",
-	cache: timeRangeCache,
-	compile: (payload: ListHostsRequest, orgId: OrgId) =>
-		CH.compile(CH.listHostsQuery(payload), windowParams(payload, orgId)),
+/**
+ * An infra rollup read and its raw twin (`<id>Raw`), for a cluster without `infra_metrics_hourly`
+ * (migration 0078).
+ */
+const infraTiered = <Payload extends { readonly startTime: string; readonly endTime: string }, Row>(
+	id: string,
+	profile: "list" | "aggregation",
+	compile: (
+		payload: Payload,
+		tier: CH.InfraTier,
+		params: ReturnType<typeof windowParams>,
+	) => ReturnType<typeof CH.compile<Row>>,
+) => ({
+	hourly: defineQuery({
+		id,
+		profile,
+		cache: timeRangeCache,
+		compile: (payload: Payload, orgId: OrgId) => compile(payload, "hourly", windowParams(payload, orgId)),
+	}),
+	raw: defineQuery({
+		id: `${id}Raw`,
+		profile,
+		cache: timeRangeCache,
+		compile: (payload: Payload, orgId: OrgId) => compile(payload, "raw", windowParams(payload, orgId)),
+	}),
 })
 
-export const hostDetailSummary = defineQuery({
-	id: "hostDetailSummary",
-	profile: "aggregation",
-	cache: timeRangeCache,
-	compile: (payload: HostDetailSummaryRequest, orgId: OrgId) =>
-		CH.compile(CH.hostDetailSummaryQuery(payload), windowParams(payload, orgId)),
-})
+const listHostsTiers = infraTiered("listHosts", "list", (payload: ListHostsRequest, tier, params) =>
+	CH.compile(CH.listHostsQuery({ ...payload, tier }), params),
+)
+export const listHosts = listHostsTiers.hourly
+export const listHostsRaw = listHostsTiers.raw
 
-export const podsSummary = defineQuery({
-	id: "podsSummary",
-	profile: "aggregation",
-	cache: timeRangeCache,
-	compile: (payload: PodsSummaryRequest, orgId: OrgId) =>
-		CH.compile(CH.listPodsSummaryQuery(payload), windowParams(payload, orgId)),
-})
+const hostDetailSummaryTiers = infraTiered(
+	"hostDetailSummary",
+	"aggregation",
+	(payload: HostDetailSummaryRequest, tier, params) =>
+		CH.compile(CH.hostDetailSummaryQuery({ ...payload, tier }), params),
+)
+export const hostDetailSummary = hostDetailSummaryTiers.hourly
+export const hostDetailSummaryRaw = hostDetailSummaryTiers.raw
 
-export const podDetailSummary = defineQuery({
-	id: "podDetailSummary",
-	profile: "aggregation",
-	cache: timeRangeCache,
-	compile: (payload: PodDetailSummaryRequest, orgId: OrgId) =>
-		CH.compile(CH.podDetailSummaryQuery(payload), windowParams(payload, orgId)),
-})
+const podsSummaryTiers = infraTiered(
+	"podsSummary",
+	"aggregation",
+	(payload: PodsSummaryRequest, tier, params) =>
+		CH.compile(CH.listPodsSummaryQuery({ ...payload, tier }), params),
+)
+export const podsSummary = podsSummaryTiers.hourly
+export const podsSummaryRaw = podsSummaryTiers.raw
+
+const podDetailSummaryTiers = infraTiered(
+	"podDetailSummary",
+	"aggregation",
+	(payload: PodDetailSummaryRequest, tier, params) =>
+		CH.compile(CH.podDetailSummaryQuery({ ...payload, tier }), params),
+)
+export const podDetailSummary = podDetailSummaryTiers.hourly
+export const podDetailSummaryRaw = podDetailSummaryTiers.raw
+
+const listWorkloadsTiers = infraTiered(
+	"listWorkloads",
+	"list",
+	(payload: ListWorkloadsRequest, tier, params) =>
+		CH.compile(CH.listWorkloadsQuery({ ...payload, tier }), params),
+)
+export const listWorkloads = listWorkloadsTiers.hourly
+export const listWorkloadsRaw = listWorkloadsTiers.raw
+
+const workloadDetailSummaryTiers = infraTiered(
+	"workloadDetailSummary",
+	"aggregation",
+	(payload: WorkloadDetailSummaryRequest, tier, params) =>
+		CH.compile(CH.workloadDetailSummaryQuery({ ...payload, tier }), params),
+)
+export const workloadDetailSummary = workloadDetailSummaryTiers.hourly
+export const workloadDetailSummaryRaw = workloadDetailSummaryTiers.raw
 
 export const podRestarts = defineQuery({
 	id: "podRestarts",
@@ -409,6 +521,8 @@ export const podRestarts = defineQuery({
 
 export const listNodes = defineQuery({
 	id: "listNodes",
+	// 2: rows carry clusterName and group by (nodeName, clusterName).
+	revision: 2,
 	profile: "list",
 	cache: timeRangeCache,
 	compile: (payload: ListNodesRequest, orgId: OrgId) =>
@@ -417,26 +531,12 @@ export const listNodes = defineQuery({
 
 export const nodeDetailSummary = defineQuery({
 	id: "nodeDetailSummary",
+	// 2: rows carry clusterName and group by (nodeName, clusterName).
+	revision: 2,
 	profile: "aggregation",
 	cache: timeRangeCache,
 	compile: (payload: NodeDetailSummaryRequest, orgId: OrgId) =>
 		CH.compile(CH.nodeDetailSummaryQuery(payload), windowParams(payload, orgId)),
-})
-
-export const listWorkloads = defineQuery({
-	id: "listWorkloads",
-	profile: "list",
-	cache: timeRangeCache,
-	compile: (payload: ListWorkloadsRequest, orgId: OrgId) =>
-		CH.compile(CH.listWorkloadsQuery(payload), windowParams(payload, orgId)),
-})
-
-export const workloadDetailSummary = defineQuery({
-	id: "workloadDetailSummary",
-	profile: "aggregation",
-	cache: timeRangeCache,
-	compile: (payload: WorkloadDetailSummaryRequest, orgId: OrgId) =>
-		CH.compile(CH.workloadDetailSummaryQuery(payload), windowParams(payload, orgId)),
 })
 
 // Releases across the org, one row per (service, environment, commit).
@@ -494,7 +594,7 @@ export const uptimeChecks = defineQuery({
  * a deploy just inside the window still has its minutes before. A service quiet for this whole lead
  * (a cron, say) has its next version taken for a deploy all the same.
  */
-const SERVICE_DEPLOYS_LEAD_SECONDS = 2 * CH.DEPLOY_VERIFY_WINDOW_SECONDS
+const SERVICE_DEPLOYS_LEAD_SECONDS = Num.multiply(2, CH.DEPLOY_VERIFY_WINDOW_SECONDS)
 
 export const commitServices = defineQuery({
 	id: "commitServices",
@@ -503,6 +603,16 @@ export const commitServices = defineQuery({
 	compile: (payload: ServiceDeploysRequest & { readonly commitSha: string }, orgId: OrgId) =>
 		CH.compile(CH.commitServicesQuery(payload.commitSha), windowParams(payload, orgId), {
 			rowSchema: CH.commitServicesRowSchema,
+		}),
+})
+
+export const deploymentTraffic = defineQuery({
+	id: "deploymentTraffic",
+	profile: "aggregation",
+	cache: (payload, now) => ({ ...timeRangeCache(payload, now), snapWindowSeconds: 0 }),
+	compile: (payload: DeploymentTrafficRequest, orgId: OrgId) =>
+		CH.compile(CH.deploymentTrafficQuery(payload), windowParams(payload, orgId), {
+			rowSchema: CH.deploymentTrafficRowSchema,
 		}),
 })
 
@@ -523,7 +633,10 @@ export const serviceDeploys = defineQuery({
 				...windowParams(
 					{
 						startTime: formatWarehouseDateTime(
-							parseWarehouseDateTime(payload.startTime) - SERVICE_DEPLOYS_LEAD_SECONDS * 1000,
+							Num.subtract(
+								parseWarehouseDateTime(payload.startTime),
+								Num.multiply(SERVICE_DEPLOYS_LEAD_SECONDS, 1000),
+							),
 						),
 						endTime: payload.endTime,
 					},
@@ -649,12 +762,26 @@ export const serviceRuntimes = defineQuery({
 		CH.serviceRuntimesSQL({ services: payload.services }, windowParams(payload, orgId)),
 })
 
+export const serviceProcessRuntimes = defineQuery({
+	id: "serviceProcessRuntimes",
+	profile: "aggregation",
+	cache: timeRangeCache,
+	compile: (payload: ServiceProcessRuntimesRequest, orgId: OrgId) =>
+		CH.compile(CH.serviceProcessRuntimesQuery(), {
+			...windowParams(payload, orgId),
+			serviceName: payload.serviceName,
+		}),
+})
+
 /** A profile read's scope as the queries bind it: a service's window or the spans of one trace. */
 const profileScope = (payload: ProfileSampleTypesRequest): CH.ProfileScopeOpts => ({
 	service: payload.serviceName !== undefined,
 	environment: payload.deploymentEnv !== undefined,
 	trace: payload.traceId !== undefined,
 	...(payload.spanIds !== undefined && { spanIds: payload.spanIds }),
+	serviceVersion: payload.serviceVersion !== undefined,
+	instance: payload.serviceInstanceId !== undefined,
+	...(payload.attributes !== undefined && { attributes: payload.attributes }),
 })
 
 const profileParams = (payload: ProfileSampleTypesRequest, orgId: OrgId) => ({
@@ -662,6 +789,8 @@ const profileParams = (payload: ProfileSampleTypesRequest, orgId: OrgId) => ({
 	...(payload.serviceName !== undefined && { serviceName: payload.serviceName }),
 	...(payload.deploymentEnv !== undefined && { environment: payload.deploymentEnv }),
 	...(payload.traceId !== undefined && { traceId: payload.traceId }),
+	...(payload.serviceVersion !== undefined && { serviceVersion: payload.serviceVersion }),
+	...(payload.serviceInstanceId !== undefined && { serviceInstanceId: payload.serviceInstanceId }),
 })
 
 /** The sample types a service or a trace's spans sent, a row per unit, heaviest first. */
@@ -686,14 +815,25 @@ export const profileStacks = defineQuery({
 			CH.profileStacksQuery({
 				...profileScope(payload),
 				unit: true,
+				function: payload.functionName !== undefined,
 				...(payload.limit !== undefined && { limit: payload.limit }),
 			}),
 			{
 				...profileParams(payload, orgId),
 				sampleType: payload.sampleType,
 				sampleUnit: payload.sampleUnit,
+				...(payload.functionName !== undefined && { functionName: payload.functionName }),
 			},
 		),
+})
+
+/** The processes, pods and threads a scope's samples came from: what its filters offer. */
+export const profileDimensions = defineQuery({
+	id: "profileDimensions",
+	profile: "aggregation",
+	cache: timeRangeCache,
+	compile: (payload: ProfileSampleTypesRequest, orgId: OrgId) =>
+		CH.compile(CH.profileDimensionsQuery(profileScope(payload)), profileParams(payload, orgId)),
 })
 
 export const servicePlatforms = defineQuery({
@@ -827,7 +967,7 @@ const webAnalyticsLiveDef = (useProductEvents: boolean) => ({
 	profile: "aggregation" as const,
 	cache: 15,
 	compile: (payload: WebAnalyticsLiveRequest, orgId: OrgId) => {
-		const now = Date.now()
+		const now = DateTime.nowUnsafe().epochMilliseconds
 		return CH.compile(
 			CH.webAnalyticsLiveQuery({
 				...webAnalyticsFilters(payload, useProductEvents),
@@ -835,7 +975,9 @@ const webAnalyticsLiveDef = (useProductEvents: boolean) => ({
 			}),
 			{
 				orgId,
-				startTime: formatWarehouseDateTime(now - LIVE_LOOKBACK_SECONDS * 1000),
+				startTime: formatWarehouseDateTime(
+					Num.subtract(now, Num.multiply(LIVE_LOOKBACK_SECONDS, 1000)),
+				),
 				endTime: formatWarehouseDateTime(now),
 			},
 		)
@@ -916,11 +1058,11 @@ export const webAnalyticsEventsRaw = defineQuery(webAnalyticsEventsDef(false))
 const webAnalyticsBreakdownsDef = (useProductEvents: boolean) => ({
 	id: "webAnalyticsBreakdowns" as const,
 	profile: "aggregation" as const,
-	// Bound memory across the UNION fan-out.
+	// Bound memory across the per-facet fan-out.
 	settings: { maxThreads: 4 },
 	cache: timeRangeCache,
 	compile: (payload: WebAnalyticsBreakdownsRequest, orgId: OrgId) =>
-		CH.compileUnion(
+		CH.compile(
 			CH.webAnalyticsBreakdownsQuery({
 				...webAnalyticsFilters(payload, useProductEvents),
 				limitPerDimension: payload.limitPerDimension,
@@ -1019,8 +1161,19 @@ export const scannerSources = defineQuery({
  */
 export const scannerTimelineBucketSeconds = (payload: SecurityExposureRequest): number => {
 	const requested = payload.bucketSeconds ?? 3600
-	const windowMs = parseWarehouseDateTime(payload.endTime) - parseWarehouseDateTime(payload.startTime)
-	return Math.max(requested, Math.ceil(windowMs / 1000 / (CH.SCANNER_TIMELINE_MAX_BUCKETS - 1)))
+	const windowMs = Num.subtract(
+		parseWarehouseDateTime(payload.endTime),
+		parseWarehouseDateTime(payload.startTime),
+	)
+	return Num.ReducerMax.combine(
+		requested,
+		Math.ceil(
+			Num.divideUnsafe(
+				Num.divideUnsafe(windowMs, 1000),
+				Num.decrement(CH.SCANNER_TIMELINE_MAX_BUCKETS),
+			),
+		),
+	)
 }
 
 export const scannerTimeline = defineQuery({
@@ -1054,6 +1207,8 @@ export const podFacets = defineQuery({
 
 export const nodeFacets = defineQuery({
 	id: "nodeFacets",
+	// 2: node facet counts are distinct (cluster, node) tuples.
+	revision: 2,
 	profile: "discovery",
 	// Bound Map-column decompression memory across the UNION fan-out.
 	settings: { maxThreads: 4 },
@@ -1102,31 +1257,31 @@ const listPodsFilters = (payload: ListPodsRequest) => ({
 	lifecycle: payload.lifecycle,
 })
 
-export const listPods = defineQuery({
-	id: "listPods",
-	profile: "list",
-	cache: timeRangeCache,
-	compile: (payload: ListPodsRequest, orgId: OrgId) =>
-		CH.compile(
-			CH.listPodsQuery({
-				...listPodsFilters(payload),
-				scope: payload.scope,
-				sortBy: payload.sortBy,
-				sortDir: payload.sortDir,
-				limit: payload.limit,
-				offset: payload.offset,
-			}),
-			windowParams(payload, orgId),
-		),
-})
+const listPodsTiers = infraTiered("listPods", "list", (payload: ListPodsRequest, tier, params) =>
+	CH.compile(
+		CH.listPodsQuery({
+			...listPodsFilters(payload),
+			scope: payload.scope,
+			sortBy: payload.sortBy,
+			sortDir: payload.sortDir,
+			limit: payload.limit,
+			offset: payload.offset,
+			tier,
+		}),
+		params,
+	),
+)
+export const listPods = listPodsTiers.hourly
+export const listPodsRaw = listPodsTiers.raw
 
-export const listPodsCount = defineQuery({
-	id: "listPodsCount",
-	profile: "aggregation",
-	cache: timeRangeCache,
-	compile: (payload: ListPodsRequest, orgId: OrgId) =>
-		CH.compile(CH.listPodsSummaryQuery(listPodsFilters(payload)), windowParams(payload, orgId)),
-})
+const listPodsCountTiers = infraTiered(
+	"listPodsCount",
+	"aggregation",
+	(payload: ListPodsRequest, tier, params) =>
+		CH.compile(CH.listPodsSummaryQuery({ ...listPodsFilters(payload), tier }), params),
+)
+export const listPodsCount = listPodsCountTiers.hourly
+export const listPodsCountRaw = listPodsCountTiers.raw
 
 // Containers (Docker) — keep page and denominator filters identical.
 const listContainersFilters = (payload: ListContainersRequest | ContainerFacetsRequest) => ({
@@ -1217,11 +1372,25 @@ export const spanHierarchyProbeRecent = defineQuery({
 	id: "spanHierarchyProbeRecent",
 	profile: "discovery",
 	cache: undefined,
-	compile: (payload: { readonly traceId: string; readonly startTime: string }, orgId: OrgId) =>
-		CH.compile(CH.recentTraceTimeProbeQuery({ traceId: payload.traceId }), {
-			orgId,
-			startTime: payload.startTime,
-		}),
+	// With `endTime`, the probe sees only the index rows between the two bounds.
+	compile: (
+		payload: {
+			readonly traceId: string
+			readonly startTime: string
+			readonly endTime?: string | undefined
+		},
+		orgId: OrgId,
+	) =>
+		payload.endTime === undefined
+			? CH.compile(CH.recentTraceTimeProbeQuery({ traceId: payload.traceId }), {
+					orgId,
+					startTime: payload.startTime,
+				})
+			: CH.compile(CH.recentTraceTimeProbeQuery({ traceId: payload.traceId, endBounded: true }), {
+					orgId,
+					startTime: payload.startTime,
+					endTime: payload.endTime,
+				}),
 })
 
 export const spanHierarchyProbe = defineQuery({
@@ -1253,9 +1422,28 @@ export const spanHierarchy = defineQuery({
 				traceId: payload.traceId,
 				spanId: payload.spanId,
 				narrowByTime,
-				// One sentinel row past the cap, so callers can tell a truncated trace.
-				limit: CH.SPAN_HIERARCHY_MAX_SPANS + 1,
 			}),
+			narrowByTime ? { orgId, startTime: payload.startTime, endTime: payload.endTime } : { orgId },
+		)
+	},
+})
+
+/** The stored span count of a trace whose hierarchy read hit the cap, over the same window. */
+export const spanHierarchyCount = defineQuery({
+	id: "spanHierarchyCount",
+	profile: "list",
+	cache: undefined,
+	compile: (
+		payload: {
+			readonly traceId: string
+			readonly startTime?: string | undefined
+			readonly endTime?: string | undefined
+		},
+		orgId: OrgId,
+	) => {
+		const narrowByTime = payload.startTime != null && payload.endTime != null
+		return CH.compile(
+			CH.traceSpanCountQuery({ traceId: payload.traceId, narrowByTime }),
 			narrowByTime ? { orgId, startTime: payload.startTime, endTime: payload.endTime } : { orgId },
 		)
 	},

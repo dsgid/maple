@@ -3,7 +3,7 @@ import type { McpToolSurface } from "@maple/domain/mcp-manifest"
 import { Effect, Array as Arr, Record as Rec } from "effect"
 import { MCP_TOOL_MODULES } from "../tool-modules.generated"
 import { mapleToolCatalog, mapleToolCatalogFor, mapleToolTitle } from "./registry"
-import { makeModuleToolLookup, mcpToolTitle } from "./tool-lookup"
+import { makeModuleToolLookup, mcpToolPhrase, mcpToolTitle } from "./tool-lookup"
 import { canonicalToolName, TOOL_NAME_ALIASES } from "./tool-name-aliases"
 import { ignoreFamily, type McpToolRegistrar } from "./types"
 
@@ -36,13 +36,20 @@ describe("MCP_TOOL_MODULES", () => {
 			const tool = canonicalToolName(entry.name)
 			const registered = mapleToolCatalog.find((candidate) => candidate.name === tool)
 			expect(
-				{ tool: entry.tool, title: entry.title, audience: entry.audience, readOnly: entry.readOnly },
+				{
+					tool: entry.tool,
+					title: entry.title,
+					audience: entry.audience,
+					readOnly: entry.readOnly,
+					phrases: entry.phrases,
+				},
 				entry.name,
 			).toEqual({
 				tool,
 				title: registered?.title,
 				audience: registered?.audience,
 				readOnly: registered?.hints.readOnly,
+				phrases: registered?.phrases,
 			})
 		}
 	})
@@ -57,45 +64,53 @@ describe("MCP_TOOL_MODULES", () => {
 describe("makeModuleToolLookup", () => {
 	it.effect("defines exactly the tool a name means, the same one the full registry has", () =>
 		Effect.gen(function* () {
-			const lookup = yield* makeModuleToolLookup
-			yield* Effect.forEach(MCP_TOOL_MODULES, (entry) =>
-				Effect.gen(function* () {
-					const definition = yield* lookup.find(entry.name)
-					const registered = mapleToolCatalog.find((candidate) => candidate.name === entry.tool)
-					expect(definition?.name, entry.name).toBe(entry.tool)
-					expect(definition?.description).toBe(registered?.description)
-					expect(definition?.outputSchema).toBe(registered?.outputSchema)
-				}),
-			)
-		}),
-	)
-
-	it.effect("knows no name outside the registry, prototype keys included", () =>
-		Effect.gen(function* () {
-			const lookup = yield* makeModuleToolLookup
-			yield* Effect.forEach(["not_a_maple_tool", "__proto__", "constructor", "toString"], (name) =>
-				Effect.map(lookup.find(name), (definition) => {
-					expect(definition, name).toBeUndefined()
-					expect(mcpToolTitle(name)).toBeUndefined()
-				}),
-			)
-		}),
-	)
-
-	it.effect("lists what each surface may see, as the full registry does", () =>
-		Effect.gen(function* () {
-			const lookup = yield* makeModuleToolLookup
-			Arr.forEach(SURFACES, (surface) =>
-				expect(lookup.namesFor(surface), surface).toEqual(
-					Arr.map(mapleToolCatalogFor(surface), (entry) => entry.name),
-				),
-			)
+			{
+				const lookup = yield* makeModuleToolLookup
+				yield* Effect.forEach(MCP_TOOL_MODULES, (entry) =>
+					Effect.gen(function* () {
+						const definition = yield* lookup.find(entry.name)
+						const registered = mapleToolCatalog.find((candidate) => candidate.name === entry.tool)
+						expect(definition?.name, entry.name).toBe(entry.tool)
+						expect(definition?.description).toBe(registered?.description)
+						expect(definition?.outputSchema).toBe(registered?.outputSchema)
+					}),
+				)
+			}
+			{
+				// knows no name outside the registry, prototype keys included
+				const lookup = yield* makeModuleToolLookup
+				yield* Effect.forEach(["not_a_maple_tool", "__proto__", "constructor", "toString"], (name) =>
+					Effect.map(lookup.find(name), (definition) => {
+						expect(definition, name).toBeUndefined()
+						expect(mcpToolTitle(name)).toBeUndefined()
+					}),
+				)
+			}
+			{
+				// lists what each surface may see, as the full registry does
+				const lookup = yield* makeModuleToolLookup
+				Arr.forEach(SURFACES, (surface) =>
+					expect(lookup.namesFor(surface), surface).toEqual(
+						Arr.map(mapleToolCatalogFor(surface), (entry) => entry.name),
+					),
+				)
+			}
 		}),
 	)
 
 	it("titles a tool as the full registry does, and an alias not at all", () => {
 		for (const entry of MCP_TOOL_MODULES) {
-			expect(mcpToolTitle(entry.name), entry.name).toBe(mapleToolTitle(entry.name))
+			expect.soft(mcpToolTitle(entry.name), entry.name).toBe(mapleToolTitle(entry.name))
 		}
+
+		// picks a phrase from each registered tool's phrases, and undefined for aliases or unknown names
+		for (const entry of MCP_TOOL_MODULES) {
+			if (entry.name === entry.tool) {
+				expect.soft(entry.phrases).toContain(mcpToolPhrase(entry.name))
+			} else {
+				expect.soft(mcpToolPhrase(entry.name), entry.name).toBeUndefined()
+			}
+		}
+		expect.soft(mcpToolPhrase("not_a_maple_tool")).toBeUndefined()
 	})
 })

@@ -1,11 +1,9 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { initialsFrom } from "@maple/ui/lib/initials"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr } from "effect"
-import { warmAvatarTone } from "../ui/avatar-tone"
-import type { PersonCardPerson } from "../ui/person-avatar.helpers"
+import { Number as Num, Array as Arr } from "effect"
+import { warmAvatarTone } from "./avatar-tone"
+import type { PersonCardPerson } from "./person-avatar.helpers"
 import { AvatarFallback } from "./Display"
 import { HStack, VStack } from "./Stack"
 import { personTrigger } from "./TooltipTrigger"
@@ -14,7 +12,7 @@ import { Typography } from "./Typography"
 // `PersonAvatar`, `PersonLabel`, `PersonCard` and `PersonAvatarStack` (Effect UI): a member of the
 // org as a warm initials tile (or their own image), as `../ui/person-avatar` draws them.
 
-export type { PersonCardPerson } from "../ui/person-avatar.helpers"
+export type { PersonCardPerson } from "./person-avatar.helpers"
 
 const SIZE = { xs: "size-5", sm: "size-6", md: "size-8" } as const
 
@@ -92,7 +90,7 @@ const STACK_REST =
  */
 export const PersonAvatarStack = <M>(h: Html.H<M>, options: PersonAvatarStackOptions) => {
 	const shown = Arr.take(options.people, options.max ?? 4)
-	const rest = Math.max(0, options.total - shown.length)
+	const rest = Num.ReducerMax.combine(0, Num.subtract(options.total, shown.length))
 	return h.div
 		.attrs({
 			class: "flex items-center -space-x-1",

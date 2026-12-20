@@ -1,8 +1,9 @@
 ---
-title: "On-call schedules"
-description: "Decide who Maple pages and when: rotations in layers, overrides for a swapped shift, what happens in a gap or when someone leaves, and a calendar feed of the shifts."
+title: "On-call schedules and rotations"
+description: "Set up on-call schedules in Maple with layered rotations, shift overrides, coverage-gap warnings, and subscribable calendar feeds."
 group: "Alerting"
 order: 4.3
+navLabel: "On-call schedules"
 ---
 
 An **on-call schedule** answers one question: who gets paged right now. People take turns in a rotation, and an [escalation chain](/docs/alerting/escalation-chains) pages whoever the schedule says is on call when its step comes up.
@@ -22,10 +23,10 @@ The preview under the form draws the weeks ahead as you type, and marks any stre
 
 A layer is one rotation. A schedule can have up to 5.
 
-| Field                        | What it does                                                                                    |
-| ---------------------------- | ----------------------------------------------------------------------------------------------- |
-| People, in rotation order    | Who takes turns, up to 50. Each person holds the layer until the next handoff.                  |
-| Hand off                     | Daily at a time, weekly on a weekday and time, or every given number of hours.                  |
+| Field                        | What it does                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------ |
+| People, in rotation order    | Who takes turns, up to 50. Each person holds the layer until the next handoff.                   |
+| Hand off                     | Daily at a time, weekly on a weekday and time, or every given number of hours.                   |
 | Only active in these windows | Limits the layer to weekly windows, such as weeknights or weekends. Without one it is always on. |
 
 Later layers sit on top of earlier ones wherever they have someone on call. That is how a "weeknights" layer covers the nights and leaves the days to the layer below it. The **Final schedule** row of the calendar shows the result: the person who is actually paged.
@@ -50,7 +51,7 @@ A chain step that pages a schedule in a gap reaches nobody. Maple writes that on
 
 A person who leaves stays in the rotation until you edit it, but can no longer be paged:
 
-- Their shifts pass to the next person in the rotation order who is still in the organization. When nobody in the layer is, those shifts go uncovered and count as a gap.
+- Their shifts pass to the next person in the rotation order who is still in the organization. When nobody in the layer is, the layer has nobody on call, so the layer below it covers those hours. With no layer below to cover them, they count as a gap.
 - Their overrides are ignored.
 - The schedule's page and the on-call list name them, so you can take them out of the layer.
 

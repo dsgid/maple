@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { vi } from "vitest"
 import {
+	DateTime,
 	ConfigProvider,
 	Context,
 	Effect,
@@ -27,13 +28,7 @@ import * as Policy from "@maple/domain/policy"
 import { alertChartId } from "@maple/backend/platform/signed-ids"
 import { DashboardPublicId, DashboardTemplatePublicId, MapleApiV2 } from "@maple/domain/http/v2"
 import { Env } from "@maple/backend/platform/Env"
-import {
-	cleanupTestDbs,
-	createTestDb,
-	executeSql,
-	queryFirstRow,
-	type TestDb,
-} from "@maple/backend/testing/test-pglite"
+import { useFreshTestDb, executeSql, queryFirstRow } from "@maple/backend/testing/test-pglite"
 import { ApiKeysService } from "@maple/backend/services/org/ApiKeysService"
 import { AuthService } from "@maple/backend/services/auth/AuthService"
 import { DashboardPersistenceService } from "@maple/backend/services/dashboards/DashboardPersistenceService"
@@ -54,10 +49,9 @@ import { OrganizationService } from "@maple/backend/services/org/OrganizationSer
 import { nodeExporterDashboard } from "@maple/backend/services/dashboards/grafana-dashboard-import.fixtures"
 import { ShareRateLimiter } from "@maple/backend/services/auth/ShareRateLimiter"
 
-const createdDbs: TestDb[] = []
+const freshDb = useFreshTestDb()
 const encodeDashboardPublicId = Schema.encodeUnknownSync(DashboardPublicId)
 const USER_OTHER = Schema.decodeSync(UserId)("user_other_org")
-afterEach(() => cleanupTestDbs(createdDbs))
 
 const testConfig = () =>
 	ConfigProvider.layer(
@@ -113,7 +107,7 @@ const SharePublicLive = HttpV2SharePublicLive.pipe(
 
 /** `viewer` stands in for a signed-in Clerk session holding those permissions; a self-hosted one holds all. */
 const makeHarness = (viewer?: Policy.Grants) => {
-	const testDb = createTestDb(createdDbs)
+	const testDb = freshDb()
 	const envLive = Env.layer.pipe(Layer.provide(testConfig()))
 	// Passthrough unless a test arms a failure: the real store cannot fail a read
 	// on demand, nor keep a share live once its dashboard row is gone.
@@ -421,33 +415,7 @@ describe("v2 dashboards over HTTP", () => {
 		await harness.dispose()
 	})
 
-	it("refuses a PATCH based on a stale expected_version, and keeps last-write-wins without one", async () => {
-		const harness = makeHarness()
-		const key = await harness.bootstrapKey(["dashboards:write"])
-		const created = await harness.request("POST", "/v2/dashboards", key.secret, {
-			name: "v1",
-			widgets: [],
-		})
-		const path = `/v2/dashboards/${created.body.id}`
-
-		// Two editors both loaded version 1: the first save lands, the second is a 409.
-		const first = await harness.request("PATCH", path, key.secret, { name: "first", expected_version: 1 })
-		expect(first.status).toBe(200)
-		const stale = await harness.request("PATCH", path, key.secret, {
-			name: "second",
-			expected_version: 1,
-		})
-		expect(stale.status).toBe(409)
-		expect(stale.body.error.code).toBe("dashboard_concurrent_update")
-		expect((await harness.request("GET", path, key.secret)).body.name).toBe("first")
-
-		const blind = await harness.request("PATCH", path, key.secret, { name: "third" })
-		expect(blind.status).toBe(200)
-		expect((await harness.request("GET", path, key.secret)).body.name).toBe("third")
-		await harness.dispose()
-	})
-
-	it("hands out the version an API client sends back as expected_version", async () => {
+	it("rejects stale dashboard versions without overwriting the first edit and permits blind writes", async () => {
 		const harness = makeHarness()
 		const key = await harness.bootstrapKey(["dashboards:write"])
 		const created = await harness.request("POST", "/v2/dashboards", key.secret, {
@@ -459,6 +427,7 @@ describe("v2 dashboards over HTTP", () => {
 
 		const retrieved = await harness.request("GET", path, key.secret)
 		const listed = await harness.request("GET", "/v2/dashboards", key.secret)
+		expect(retrieved.body.version).toBe(created.body.version)
 		expect(listed.body.data[0].version).toBe(retrieved.body.version)
 
 		const saved = await harness.request("PATCH", path, key.secret, {
@@ -474,6 +443,12 @@ describe("v2 dashboards over HTTP", () => {
 			expected_version: retrieved.body.version,
 		})
 		expect(resent.status).toBe(409)
+		expect(resent.body.error.code).toBe("dashboard_concurrent_update")
+		expect((await harness.request("GET", path, key.secret)).body.name).toBe("edited")
+
+		const blind = await harness.request("PATCH", path, key.secret, { name: "third" })
+		expect(blind.status).toBe(200)
+		expect((await harness.request("GET", path, key.secret)).body.name).toBe("third")
 		await harness.dispose()
 	})
 
@@ -653,6 +628,16 @@ describe("v2 dashboards over HTTP", () => {
 		expect(postgres.object).toBe("dashboard_template")
 		expect(postgres.id).toMatch(/^dtpl_/)
 		expect(postgres.required_metric_prefixes).toEqual(["postgresql."])
+		expect(postgres.any_of_metric_prefixes).toEqual([])
+		// A runtime's metrics were renamed: the template is gated on any one name its widgets read.
+		const node = listed.body.data.find((t: { name: string }) => t.name === "Node.js Runtime")
+		expect(node.required_metric_prefixes).toEqual([])
+		expect(node.any_of_metric_prefixes).toEqual(
+			expect.arrayContaining(["nodejs.eventloop.delay.max", "process.runtime.nodejs.memory.heap.used"]),
+		)
+		expect(node.any_of_metric_prefixes).not.toContain("process.runtime.nodejs.")
+		const names = listed.body.data.map((t: { name: string }) => t.name)
+		expect(names).toEqual(expect.arrayContaining(["Go Runtime", ".NET Runtime", "Python Runtime"]))
 		expect(postgres.requirement).toMatchObject({
 			kind: "metrics",
 			collector: "the OpenTelemetry postgresreceiver",
@@ -748,6 +733,47 @@ describe("v2 dashboards over HTTP", () => {
 			"workload",
 		])
 		expect(read.body.variables[0].default_value).toBe("acme-prod")
+
+		await harness.dispose()
+	})
+
+	it("refuses a template parameter no filter can spell, in the preview and on create", async () => {
+		const harness = makeHarness()
+		const key = await harness.bootstrapKey(["dashboards:read", "dashboards:write"])
+
+		const listed = await harness.request("GET", "/v2/dashboards/templates?limit=100", key.secret)
+		const go = listed.body.data.find((t: { name: string }) => t.name === "Go Runtime")
+		// Both quote kinds: the widgets' service filter would be dropped and read every service.
+		const parameters = { service_name: `it's "x"` }
+		for (const action of ["preview", "instantiate"]) {
+			const refused = await harness.request(
+				"POST",
+				`/v2/dashboards/templates/${go.id}/${action}`,
+				key.secret,
+				{ parameters },
+			)
+			expect(refused.status).toBe(400)
+			expect(refused.body.error.code).toBe("parameter_invalid")
+			expect(refused.body.error.message).toContain("service_name")
+		}
+		const after = await harness.request("GET", "/v2/dashboards?limit=100", key.secret)
+		expect(after.body.data).toEqual([])
+
+		// A metric name is a structured selector, never filter text: both quote kinds are fine there.
+		const overview = listed.body.data.find((t: { name: string }) => t.name === "Metric Overview")
+		const selected = await harness.request(
+			"POST",
+			`/v2/dashboards/templates/${overview.id}/preview`,
+			key.secret,
+			{ parameters: { metric_name: `it's "x"`, metric_type: "gauge" } },
+		)
+		expect(selected.status).toBe(200)
+
+		// One quote kind still builds.
+		const built = await harness.request("POST", `/v2/dashboards/templates/${go.id}/preview`, key.secret, {
+			parameters: { service_name: "o'brien-api" },
+		})
+		expect(built.status).toBe(200)
 
 		await harness.dispose()
 	})
@@ -1112,7 +1138,9 @@ describe("v2 dashboard shares", () => {
 		const harness = makeHarness()
 		const key = await harness.bootstrapKey(SHARE_SCOPES)
 		const id = await createDashboard(harness, key.secret)
-		const later = new Date(Date.now() + 60 * 60 * 1000).toISOString()
+		const later = DateTime.formatIso(
+			DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds + 60 * 60 * 1000),
+		)
 
 		const shared = await harness.request("PUT", `/v2/dashboards/${id}/share`, key.secret, {
 			mode: "public",
@@ -1122,7 +1150,7 @@ describe("v2 dashboard shares", () => {
 		const token: string = shared.body.token
 		expect(await resolve(harness, token)).not.toBe("__not_found__")
 
-		const past = new Date(Date.now() - 1000).toISOString()
+		const past = DateTime.formatIso(DateTime.makeUnsafe(DateTime.nowUnsafe().epochMilliseconds - 1000))
 		await harness.request("PUT", `/v2/dashboards/${id}/share`, key.secret, {
 			mode: "public",
 			expires_at: past,
@@ -1360,12 +1388,16 @@ describe("v2 dashboard shares", () => {
 			mode: "public",
 		})
 
-		const at = (ms: number) => Str.replace("T", " ")(Str.slice(0, 19)(new Date(ms).toISOString()))
+		const at = (ms: number) =>
+			Str.replace("T", " ")(Str.slice(0, 19)(DateTime.formatIso(DateTime.makeUnsafe(ms))))
 		const variablesFor = async (token: string) => {
 			const response = await harness.request("POST", "/v2/share/widget-data", undefined, {
 				token,
 				requests: [{ widgetId: "w-1" }],
-				timeRange: { startTime: at(Date.now() - 3_600_000), endTime: at(Date.now() - 60_000) },
+				timeRange: {
+					startTime: at(DateTime.nowUnsafe().epochMilliseconds - 3_600_000),
+					endTime: at(DateTime.nowUnsafe().epochMilliseconds - 60_000),
+				},
 			})
 			expect(response.status).toBe(200)
 			return Rec.keys(response.body.variables).sort()
@@ -1928,16 +1960,6 @@ describe("v2 raw SQL widgets", () => {
 			reason: "unsupported",
 			message: Policy.denialFor("query:sql").message,
 		})
-		await harness.dispose()
-	})
-
-	it("keeps raw SQL working for a dashboard session", async () => {
-		const harness = makeHarness()
-		const session = await harness.bootstrapSession()
-		const created = await harness.request("POST", "/v2/dashboards", session, board([rawSqlWidget(SQL)]))
-		expect(created.status).toBe(200)
-		const admitted = await widgetData(harness, created.body.id, session)
-		expect(admitted.body.results[0]).toMatchObject({ widget_id: "sql", ok: false, reason: "failed" })
 		await harness.dispose()
 	})
 })

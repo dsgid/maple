@@ -3,13 +3,25 @@ import { EdgeCacheService } from "@maple/cache"
 import { membershipGrants, type VerifiedOrgMembership } from "@maple/auth"
 import { AuthorizationUnavailableError, OrgId, RoleName, UserId } from "@maple/domain/http"
 import * as Policy from "@maple/domain/policy"
-import { Array as Arr, Clock, Context, Effect, Layer, Option, Schema, Stream, String as Str } from "effect"
+import {
+	Number as Num,
+	Array as Arr,
+	Clock,
+	Context,
+	Effect,
+	Layer,
+	Option,
+	Schema,
+	Stream,
+	String as Str,
+} from "effect"
 import { Env } from "@maple/backend/platform/Env"
 import { clerkModeApi } from "@maple/auth"
 
 export interface CurrentMembership {
 	readonly id: string
 	readonly grants: Policy.Grants
+	readonly namespaces?: ReadonlyArray<string> | undefined
 }
 
 export interface OrgMembershipServiceApi {
@@ -179,9 +191,9 @@ export const collectMemberships = Effect.fnUntraced(function* (
 	) => Effect.Effect<ReadonlyArray<ClerkMembershipRow>, AuthorizationUnavailableError>,
 ) {
 	const pages = yield* Stream.paginate(0, (page: number) =>
-		listPage(page * MEMBERSHIP_PAGE_SIZE).pipe(
+		listPage(Num.multiply(page, MEMBERSHIP_PAGE_SIZE)).pipe(
 			Effect.map((rows) => {
-				const next = page + 1
+				const next = Num.increment(page)
 				const full = rows.length >= MEMBERSHIP_PAGE_SIZE
 				const truncated = full && next >= MEMBERSHIP_MAX_PAGES
 				return [
@@ -198,7 +210,7 @@ export const collectMemberships = Effect.fnUntraced(function* (
 	// it simply is not a membership we can act on. Counted so the span says
 	// it happened rather than the count quietly disagreeing with Clerk.
 	const memberships = Arr.getSomes(Arr.map(rows, decodeMembershipRow))
-	const undecodable = rows.length - memberships.length
+	const undecodable = Num.subtract(rows.length, memberships.length)
 
 	yield* Effect.annotateCurrentSpan({
 		"maple.auth.membership.count": memberships.length,
@@ -253,7 +265,7 @@ const make = Effect.gen(function* () {
 		// Only successes are memoized. A Clerk failure is not a membership answer,
 		// and caching it would turn one outage into a fixed window of wrong 403s.
 		const value = yield* readShared(userId)
-		membershipMemo.set(userId, { value, freshUntil: now + MEMBERSHIP_MEMO_TTL_MS })
+		membershipMemo.set(userId, { value, freshUntil: Num.sum(now, MEMBERSHIP_MEMO_TTL_MS) })
 		return value
 	})
 
@@ -298,7 +310,7 @@ const make = Effect.gen(function* () {
 					Effect.mapBoth({
 						onFailure: unavailable,
 						onSuccess: (page) => {
-							const next = offset + page.data.length
+							const next = Num.sum(offset, page.data.length)
 							const done = next >= page.total_count || page.data.length === 0
 							return [page.data, done ? Option.none<number>() : Option.some(next)] as const
 						},
@@ -331,6 +343,7 @@ const make = Effect.gen(function* () {
 			Option.map(decodeMembershipRow(row), (membership): CurrentMembership => ({
 				id: row.id,
 				grants: membershipGrants(toVerified(membership)),
+				...(membership.namespaces === undefined ? undefined : { namespaces: membership.namespaces }),
 			})),
 		)
 	})

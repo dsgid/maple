@@ -1,11 +1,9 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Array as Arr } from "effect"
-import { defineNativePage } from "../native/island"
-import { hubPageSpec } from "../native/pages/alerts/hub"
-import { hubFixtureProps, hubIslandFixturePage } from "../native/pages/alerts/hub/fixtures"
-import type { HubAnswers } from "../native/pages/alerts/hub/states"
-import { hubAt } from "../page/kit/alert-test-rows"
+import { Array as Arr, Option } from "effect"
+import { defineNativePage } from "../island"
+import { hubPageSpec } from "../pages/alerts/hub"
+import { hubFixtureProps, hubIslandFixturePage } from "../pages/alerts/hub/fixtures"
+import type { HubAnswers } from "../pages/alerts/hub/states"
+import { hubAt } from "../kit/alert-test-rows"
 import type { LabData } from "./lab-state"
 import { nativeShellLab } from "./native-shell-lab"
 
@@ -15,7 +13,7 @@ import { nativeShellLab } from "./native-shell-lab"
 const LONG = " for the EU payments cluster, weekdays, weekends and the long holiday freeze"
 
 const stretched = <A>(rows: ReadonlyArray<A> | undefined, stretch: (row: A) => A) =>
-	rows === undefined ? undefined : Arr.map(rows, stretch)
+	Option.getOrUndefined(Option.map(Option.fromUndefinedOr(rows), (rows) => Arr.map(rows, stretch)))
 
 /** The answers with every rule, destination and incident name stretched past the row. */
 const worstOf = (answers: HubAnswers): HubAnswers => ({

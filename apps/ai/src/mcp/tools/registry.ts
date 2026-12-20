@@ -22,6 +22,15 @@ import { registerOnCallScheduleTools } from "./manage-oncall-schedule"
 import { registerAcknowledgeAlertIncidentTool } from "./acknowledge-alert-incident"
 import { registerResolveAlertIncidentTool } from "./resolve-alert-incident"
 import { registerListEscalationChainsTool } from "./list-escalation-chains"
+import {
+	registerBacktestAlertFlowTool,
+	registerGetAlertFlowRunTool,
+	registerGetAlertFlowTool,
+	registerListAlertFlowRunsTool,
+	registerListAlertFlowsTool,
+	registerUpsertAlertFlowTool,
+	registerValidateAlertFlowTool,
+} from "./alert-flows"
 import { registerListOnCallSchedulesTool } from "./list-oncall-schedules"
 import { registerWhoIsOnCallTool } from "./who-is-on-call"
 import { registerCreateDashboardTool } from "./create-dashboard"
@@ -64,6 +73,7 @@ import { registerSearchConsoleQueriesTool } from "./search-console-queries"
 import { registerSearchConsolePagesTool } from "./search-console-pages"
 import { registerIngestFreshnessTool } from "./ingest-freshness"
 import { registerDbQueryVolumeTool } from "./db-query-volume"
+import { registerServiceDependenciesTool } from "./service-dependencies"
 import { registerListInfraTool } from "./list-infra"
 import { registerInspectInfraTool } from "./inspect-infra"
 import { registerIngestUsageTool } from "./ingest-usage"
@@ -98,6 +108,7 @@ import { registerListMetricsTool } from "./list-metrics"
 import { registerListServicesTool } from "./list-services"
 import { registerQueryDataTool } from "./query-data"
 import { registerQueryPromqlTool } from "./query-promql"
+import { registerGetMetricDistributionTool } from "./get-metric-distribution"
 import { registerGetMetricExemplarsTool } from "./get-metric-exemplars"
 import { registerRunSqlTool } from "./run-sql"
 import { registerRemoveDashboardWidgetTool } from "./remove-dashboard-widget"
@@ -122,6 +133,8 @@ import { registerGetAgentSessionTool } from "./get-agent-session"
 import { registerGetAgentSessionTranscriptTool } from "./get-agent-session-transcript"
 import { registerGetAgentToolsOverviewTool } from "./get-agent-tools-overview"
 import { registerGetAgentToolErrorTool } from "./get-agent-tool-error"
+import { registerListMcpServersTool } from "./list-mcp-servers"
+import { registerGetMcpServerOverviewTool } from "./get-mcp-server-overview"
 import { registerGetEvaluationScoresTool, registerListEvaluationsTool } from "./evaluations"
 import { registerServiceMapTool } from "./service-map"
 import { registerSourceCodeTools } from "./source-code"
@@ -168,6 +181,8 @@ const MAPLE_TOOL_REGISTERS: ReadonlyArray<McpToolRegister> = [
 	registerGetAgentSessionTranscriptTool,
 	registerGetAgentToolsOverviewTool,
 	registerGetAgentToolErrorTool,
+	registerListMcpServersTool,
+	registerGetMcpServerOverviewTool,
 	registerListEvaluationsTool,
 	registerGetEvaluationScoresTool,
 	registerDiagnoseServiceTool,
@@ -176,6 +191,7 @@ const MAPLE_TOOL_REGISTERS: ReadonlyArray<McpToolRegister> = [
 	registerListMetricsTool,
 	registerQueryDataTool,
 	registerQueryPromqlTool,
+	registerGetMetricDistributionTool,
 	registerGetMetricExemplarsTool,
 	registerRunSqlTool,
 	registerServiceMapTool,
@@ -198,6 +214,13 @@ const MAPLE_TOOL_REGISTERS: ReadonlyArray<McpToolRegister> = [
 	registerResolveAlertIncidentTool,
 	registerListEscalationChainsTool,
 	registerEscalationChainTools,
+	registerListAlertFlowsTool,
+	registerGetAlertFlowTool,
+	registerValidateAlertFlowTool,
+	registerBacktestAlertFlowTool,
+	registerUpsertAlertFlowTool,
+	registerListAlertFlowRunsTool,
+	registerGetAlertFlowRunTool,
 	registerListOnCallSchedulesTool,
 	registerWhoIsOnCallTool,
 	registerOnCallScheduleTools,
@@ -224,6 +247,7 @@ const MAPLE_TOOL_REGISTERS: ReadonlyArray<McpToolRegister> = [
 	registerRouteUsageTool,
 	registerIngestFreshnessTool,
 	registerDbQueryVolumeTool,
+	registerServiceDependenciesTool,
 	registerListInfraTool,
 	registerInspectInfraTool,
 	registerIngestUsageTool,
@@ -299,6 +323,8 @@ const findDefinition = (name: string): MapleToolDefinition | undefined => {
 export const readToolCall = (
 	name: string,
 	input: unknown,
+	/** The clock relative bounds (`-15m`) and lookbacks resolve against; without it they do not decode. */
+	nowMs?: number,
 ):
 	| {
 			readonly args: Readonly<Record<string, unknown>>
@@ -317,7 +343,7 @@ export const readToolCall = (
 		return { args: isArgumentRecord(call.input) ? call.input : {}, unknown: [], decodes: false }
 	}
 	const { target: definition, input: args } = resolved.success
-	const normalized = normalizeFor(definition, args)
+	const normalized = normalizeFor(definition, args, nowMs)
 	return {
 		args: isArgumentRecord(normalized.args) ? normalized.args : {},
 		...("action" in definition ? { action: definition.action } : undefined),
@@ -332,18 +358,6 @@ const titlesByName = new Map(Arr.map(mapleToolDefinitions, ({ name, title }) => 
 
 /** A tool's human title ("Search Repository Checkout"), or undefined for a name outside the registry. */
 export const mapleToolTitle = (name: string): string | undefined => titlesByName.get(name)
-
-const phrasesByName = new Map(Arr.map(mapleToolDefinitions, ({ name, phrases }) => [name, phrases]))
-
-/**
- * One of a tool's {@link McpToolPhrases}, at random, or undefined for a name outside the
- * registry. Picked once, when the call is declared: the event log keeps it, so every re-render of
- * the same call shows the same words.
- */
-export const mapleToolPhrase = (name: string): string | undefined => {
-	const phrases = phrasesByName.get(name)
-	return phrases?.[Math.floor(Math.random() * phrases.length)]
-}
 
 /** The catalog as one surface sees it. What a surface cannot see, it cannot call either. */
 export const mapleToolCatalogFor = (surface: McpToolSurface): ReadonlyArray<MapleToolCatalogEntry> =>

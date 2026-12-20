@@ -1,16 +1,14 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr } from "effect"
-import type { TableSize, TableVariant } from "../ui/table.helpers"
+import { Array as Arr, Option } from "effect"
+import type { TableSize, TableVariant } from "./table.helpers"
 import {
 	tableSkeletonBarStyles,
 	tableSkeletonCardStyles,
 	tableSkeletonDefaultBarStyles,
 	tableSkeletonStyles,
-} from "../ui/table-skeleton.styles"
+} from "./table-skeleton.styles"
 import { Skeleton, SkeletonSlowNote } from "./Skeleton"
 import { styleText } from "./style-text"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./Table"
@@ -48,11 +46,13 @@ export const TableSkeleton = <M>(h: Html.H<M>, options: TableSkeletonOptions<M>)
 			Arr.map(columns, (column) =>
 				TableHead(h, column.header === undefined ? [] : [column.header], column.headClassName).attr(
 					"style",
-					column.width === undefined
-						? undefined
-						: styleText({
-								width: typeof column.width === "number" ? `${column.width}px` : column.width,
+					Option.getOrUndefined(
+						Option.map(Option.fromUndefinedOr(column.width), (width) =>
+							styleText({
+								width: typeof width === "number" ? `${width}px` : width,
 							}),
+						),
+					),
 				),
 			),
 		),

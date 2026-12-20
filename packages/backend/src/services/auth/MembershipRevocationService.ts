@@ -1,34 +1,43 @@
 import { EdgeCacheService } from "@maple/cache"
-import type { MapleDb } from "@maple/db/client"
 import * as PG from "@maple-dev/effect-orm/postgres"
-import {
-	AlertDestinations,
-	ApiKeys,
-	ChatIdentities,
-	CliDeviceAuthorizations,
-	DashboardShares,
-	DeviceCredentials,
-	DigestSubscriptions,
-	LiveActivities,
-	McpOAuthAuthorizations,
-	MobileDevices,
-} from "@maple/db/tables"
+import { ApiKeys, CliDeviceAuthorizations, DeviceCredentials, McpOAuthAuthorizations } from "@maple/db/tables"
 import { RoleName, type OrgId, type UserId } from "@maple/domain/http"
-import { Clock, Context, Effect, Layer, Predicate, Result, Schema, Array as Arr } from "effect"
+import {
+	Clock,
+	Context,
+	Effect,
+	Layer,
+	Option,
+	Predicate,
+	Record as Rec,
+	Result,
+	Schema,
+	Array as Arr,
+} from "effect"
 import { Database } from "@maple/backend/platform/DatabaseLive"
-import { Env } from "@maple/backend/platform/Env"
+import { disableDigests } from "@maple/backend/services/digest/subscription-rows"
+import { deleteMobileDevices } from "@maple/backend/services/push/device-rows"
+import { revokeShares } from "@maple/backend/services/dashboards/share-rows"
+import { deleteMemberIdentities } from "@maple/backend/services/integrations/chat-identity-rows"
+import {
+	revokeMemberKeys,
+	revokeActiveKeys,
+	updateActiveKeyMetadata,
+} from "@maple/backend/services/org/api-key-rows"
 import { AuditLogService } from "@maple/backend/services/audit/AuditLogService"
 import { makeDbExecute } from "@maple/backend/platform/db-execute"
 import {
-	DestinationPublicConfigSchema,
-	SecretConfigFromJson,
-} from "@maple/backend/services/alerts/AlertDestinationHydration"
-import { openSecret, sealSecret, secretKeyringFromEnv } from "@maple/backend/platform/SecretBox"
-import { alertDestinationSecretSlot } from "@maple/backend/platform/secret-slots"
+	AlertDestinationRevocation,
+	type AlertDestinationRevocationError,
+} from "@maple/backend/services/alerts/AlertDestinationRevocation"
 import { ORG_MEMBERSHIP_CACHE_BUCKET, forgetMembershipMemo } from "./OrgMembershipService"
 import * as Policy from "@maple/domain/policy"
-import { revokeFamiliesForAccessKeys, revokeRefreshFamiliesForMember } from "./mcp-oauth-family"
-import { PinnedPermissionCodes, pinnedGrants } from "./pinned-authority"
+import {
+	lockFamiliesForAccessKeys,
+	revokeFamiliesForAccessKeys,
+	revokeRefreshFamiliesForMember,
+} from "./mcp-oauth-family"
+import { PinnedNamespaces, PinnedPermissionCodes, pinnedGrants } from "./pinned-authority"
 
 /**
  * What has to happen the moment somebody stops being a member of an org.
@@ -105,6 +114,7 @@ export interface MembershipRevocationServiceApi {
 		orgId: OrgId,
 		userId: UserId,
 		current: Policy.Grants,
+		currentNamespaces?: ReadonlyArray<string>,
 	) => Effect.Effect<MembershipDemotionSummary, MembershipRevocationError>
 	/** Evict the membership caches only: the one step that never fails. */
 	readonly invalidateMembership: (userId: UserId) => Effect.Effect<void>
@@ -115,91 +125,50 @@ const toRevocationError = (error: unknown) =>
 		message: error instanceof Error ? error.message : "Membership revocation failed",
 	})
 
+const fromAlertRevocationError = (error: AlertDestinationRevocationError) =>
+	new MembershipRevocationError({
+		message: error.message,
+		...Option.match(Option.fromUndefinedOr(error.orgId), {
+			onNone: () => undefined,
+			onSome: (orgId) => ({ orgId }),
+		}),
+		...Option.match(Option.fromUndefinedOr(error.cause), {
+			onNone: () => undefined,
+			onSome: (cause) => ({ cause }),
+		}),
+	})
+
 /**
  * The shape every role-bearing key metadata shares (`maple_cli`, `maple_mcp`,
  * `maple_mcp_oauth`, `maple_ios_widget`): the minting user's roles (and a custom
  * role's permission codes), frozen onto the key. `resolveByKey` reads them back with no membership recheck, which is
  * why a demotion has to come and take them away.
  */
-const PinnedRoles = Schema.Struct({ roles: Schema.Array(RoleName), permissions: PinnedPermissionCodes })
+const PinnedRoles = Schema.Struct({
+	roles: Schema.Array(RoleName),
+	permissions: PinnedPermissionCodes,
+	namespaces: PinnedNamespaces,
+})
 const decodePinnedRoles = Schema.decodeUnknownOption(PinnedRoles)
 
-const decodePublicConfig = Schema.decodeUnknownOption(DestinationPublicConfigSchema)
-const decodeSecretConfig = Schema.decodeOption(SecretConfigFromJson)
-const encodeSecretConfig = Schema.encodeEffect(SecretConfigFromJson)
-
-// Shared by removal and demotion. `orgId` null is every org (`user.deleted`).
-
-/** Disabled the way the daily Clerk reconcile disables a departed member: opt-out stamps stay. */
-const disableDigests = (db: MapleDb, orgId: OrgId | null, userId: UserId, now: number) =>
-	db.run(
-		PG.update(DigestSubscriptions)
-			.set({ enabled: false, webAnalyticsEnabled: false, updatedAt: now })
-			.where(($) => [orgId === null ? undefined : $.orgId.eq(orgId), $.userId.eq(userId)])
-			.returning("id"),
-	)
-
-/** A phone is pushed alert names, values and Live Activity series; its activities go with it. */
-const deleteMobileDevices = Effect.fnUntraced(function* (db: MapleDb, orgId: OrgId | null, userId: UserId) {
-	const deleted = yield* db.run(
-		PG.deleteFrom(MobileDevices)
-			.where(($) => [orgId === null ? undefined : $.orgId.eq(orgId), $.userId.eq(userId)])
-			.returning("id"),
-	)
-	const [first, ...rest] = Arr.map(deleted, (row) => row.id)
-	if (first !== undefined) {
-		yield* db.run(PG.deleteFrom(LiveActivities).where(($) => [$.deviceId.in_(first, ...rest)]))
-	}
-	return deleted.length
-})
-
-/**
- * A share link serves the board to whoever holds it, with no membership check. Revoked, not
- * deleted: the row is the audit record of the link.
- */
-const revokeShares = (db: MapleDb, orgId: OrgId | null, userId: UserId, now: number) =>
-	db.run(
-		PG.update(DashboardShares)
-			.set({ revokedAt: now, updatedAt: now })
-			.where(($) => [
-				orgId === null ? undefined : $.orgId.eq(orgId),
-				$.createdBy.eq(userId),
-				$.revokedAt.isNull(),
-			])
-			.returning("id", "orgId"),
-	)
-
-/**
- * A webhook or chat destination the member pointed somewhere keeps delivering the org's alerts
- * there. Disabled with a reason so an admin can re-enable it.
- */
-const disableDestinations = (
-	db: MapleDb,
-	orgId: OrgId | null,
-	userId: UserId,
-	now: number,
-	disabledReason: string,
-) =>
-	db.run(
-		PG.update(AlertDestinations)
-			.set({ enabled: false, disabledAt: now, disabledReason, updatedAt: now })
-			.where(($) => [
-				orgId === null ? undefined : $.orgId.eq(orgId),
-				$.createdBy.eq(userId),
-				$.type.neq("email"),
-				$.enabled.eq(true),
-			])
-			.returning("id", "orgId"),
-	)
+const namespacesExceed = (
+	pinned: Policy.Grants,
+	pinnedNamespaces: ReadonlyArray<string> | undefined,
+	current: Policy.Grants,
+	currentNamespaces: ReadonlyArray<string> | undefined,
+): boolean => {
+	if (!Policy.isScoped(current) || !Policy.isScoped(pinned)) return false
+	const allowed = new Set(Policy.normalizeNamespaces(currentNamespaces ?? []))
+	const held = Policy.normalizeNamespaces(pinnedNamespaces ?? [])
+	return Arr.some(held, (namespace) => !allowed.has(namespace))
+}
 
 const make = Effect.gen(function* () {
 	const database = yield* Database
-	const env = yield* Env
 	const edgeCache = yield* EdgeCacheService
 	const audit = yield* AuditLogService
+	const alertDestinations = yield* AlertDestinationRevocation
 	const dbExecute = makeDbExecute(database, "MembershipRevocationService", toRevocationError)
-
-	const keyring = yield* secretKeyringFromEnv(env, (message) => new MembershipRevocationError({ message }))
 
 	const invalidateMembership = Effect.fn("MembershipRevocationService.invalidateMembership")(function* (
 		userId: UserId,
@@ -229,105 +198,6 @@ const make = Effect.gen(function* () {
 			{ discard: true },
 		)
 
-	/**
-	 * Email destinations store a snapshot of resolved member addresses inside
-	 * the encrypted secret config, so a removed member keeps receiving alerts
-	 * until somebody re-saves the destination by hand. Rewrite both halves of
-	 * the config with that member dropped.
-	 *
-	 * A destination left with zero members is disabled rather than deleted: the
-	 * rules pointing at it stay valid, and an admin sees why it went quiet.
-	 */
-	const stripFromEmailDestinations = Effect.fn("MembershipRevocationService.stripFromEmailDestinations")(
-		function* (orgId: OrgId | null, userId: UserId) {
-			const rows = yield* dbExecute((db) =>
-				db.run(
-					PG.from(AlertDestinations)
-						.select()
-						.where(($) => [orgId === null ? undefined : $.orgId.eq(orgId), $.type.eq("email")]),
-				),
-			)
-			const outcomes = yield* Effect.forEach(rows, (row) =>
-				Effect.gen(function* () {
-					const ref = { orgId: row.orgId, id: row.id }
-					const secretJson = yield* openSecret(
-						keyring,
-						alertDestinationSecretSlot,
-						ref,
-						{ ciphertext: row.secretCiphertext, iv: row.secretIv, tag: row.secretTag },
-						() =>
-							new MembershipRevocationError({
-								message: `Could not decrypt alert destination ${row.id}`,
-								...(orgId === null ? undefined : { orgId }),
-							}),
-					)
-					const secret = decodeSecretConfig(secretJson)
-					if (secret._tag === "None" || secret.value.type !== "email") return false
-					const remaining = Arr.filter(secret.value.members, (member) => member.userId !== userId)
-					if (remaining.length === secret.value.members.length) return false
-
-					const nextSecret = { type: "email" as const, members: remaining }
-					const nextSecretJson = yield* encodeSecretConfig(nextSecret).pipe(
-						Effect.mapError(
-							() =>
-								new MembershipRevocationError({
-									message: `Could not encode alert destination ${row.id}`,
-									...(orgId === null ? undefined : { orgId }),
-								}),
-						),
-					)
-					const encrypted = yield* sealSecret(
-						keyring,
-						alertDestinationSecretSlot,
-						ref,
-						nextSecretJson,
-						(message) =>
-							new MembershipRevocationError({
-								message,
-								...(orgId === null ? undefined : { orgId }),
-							}),
-					)
-					const publicConfig = decodePublicConfig(row.configJson)
-					const first = remaining[0]
-					const nextPublic = {
-						...(publicConfig._tag === "Some" ? publicConfig.value : { channelLabel: null }),
-						summary:
-							first === undefined
-								? "Email"
-								: remaining.length === 1
-									? (first.name ?? first.email)
-									: `${first.name ?? first.email} +${remaining.length - 1} more`,
-						channelLabel: first?.email ?? null,
-						memberUserIds: Arr.map(remaining, (member) => member.userId),
-					}
-					const now = yield* Clock.currentTimeMillis
-					yield* dbExecute((db) =>
-						db.run(
-							PG.update(AlertDestinations)
-								.set({
-									configJson: nextPublic,
-									secretCiphertext: encrypted.ciphertext,
-									secretIv: encrypted.iv,
-									secretTag: encrypted.tag,
-									updatedAt: now,
-									...(remaining.length === 0
-										? {
-												enabled: false,
-												disabledAt: now,
-												disabledReason: "Last recipient left the organization",
-											}
-										: undefined),
-								})
-								.where(($) => [$.id.eq(row.id)]),
-						),
-					)
-					return true
-				}),
-			)
-			return Arr.filter(outcomes, Boolean).length
-		},
-	)
-
 	const sweep = Effect.fnUntraced(function* (orgId: OrgId | null, userId: UserId) {
 		yield* Effect.annotateCurrentSpan({
 			...(orgId === null ? undefined : { orgId }),
@@ -347,16 +217,7 @@ const make = Effect.gen(function* () {
 					const mcpFamiliesRevoked = yield* revokeRefreshFamiliesForMember(db, orgId, userId, now)
 					// After the families, so an MCP access key retired above is already
 					// `revoked` and is simply not claimed twice.
-					const revokedKeys = yield* db.run(
-						PG.update(ApiKeys)
-							.set({ revoked: true, revokedAt: now })
-							.where(($) => [
-								orgId === null ? undefined : $.orgId.eq(orgId),
-								$.createdBy.eq(userId),
-								$.revoked.eq(false),
-							])
-							.returning("id"),
-					)
+					const revokedKeys = yield* revokeMemberKeys(db, orgId, userId, now)
 					// Device-bound (DPoP) widget keys: every token issued for one re-reads it, so
 					// revoking the row ends the device's access on its next request.
 					const revokedDeviceCredentials = yield* db.run(
@@ -390,23 +251,15 @@ const make = Effect.gen(function* () {
 					// reads the row on every button click and runs the tool under whatever roles the
 					// user holds. Membership ending has to end that too, or the next click from their
 					// chat account still acts for a member who is gone.
-					const identitiesDeleted = yield* db.run(
-						PG.deleteFrom(ChatIdentities)
-							.where(($) => [
-								orgId === null ? undefined : $.orgId.eq(orgId),
-								$.userId.eq(userId),
-							])
-							.returning("id"),
-					)
+					const identitiesDeleted = yield* deleteMemberIdentities(db, orgId, userId)
 					// A member who rejoins is re-enabled by the daily reconcile.
 					const digestsDisabled = yield* disableDigests(db, orgId, userId, now)
 					const sharesRevoked = yield* revokeShares(db, orgId, userId, now)
-					const destinationsDisabled = yield* disableDestinations(
+					const destinationsDisabled = yield* alertDestinations.disableCreatedBy(
 						db,
 						orgId,
 						userId,
 						now,
-						"Creator left the organization",
 					)
 					return {
 						sharesRevoked,
@@ -424,7 +277,9 @@ const make = Effect.gen(function* () {
 			),
 		)
 
-		const emailDestinationsUpdated = yield* stripFromEmailDestinations(orgId, userId)
+		const emailDestinationsUpdated = yield* alertDestinations
+			.stripFromEmailDestinations(orgId, userId)
+			.pipe(Effect.mapError(fromAlertRevocationError))
 
 		// After the commit: a retry finds these rows already retired, so nothing is recorded twice.
 		const { sharesRevoked, destinationsDisabled, ...counts } = credentials
@@ -471,15 +326,31 @@ const make = Effect.gen(function* () {
 		orgId: OrgId,
 		userId: UserId,
 		current: Policy.Grants,
+		currentNamespaces?: ReadonlyArray<string>,
 	) {
 		yield* Effect.annotateCurrentSpan({ orgId, "tenant.userId": userId })
 		yield* invalidateMembership(userId)
-		// Anything pinned to a permission the member no longer holds is retired.
+		const normalizedCurrentNamespaces = Policy.isScoped(current)
+			? Policy.normalizeNamespaces(currentNamespaces ?? [])
+			: undefined
+		const currentScope = Policy.dataScopeOf({
+			permissions: current,
+			namespaces: normalizedCurrentNamespaces,
+		})
+		// Anything pinned to a permission or namespace the member no longer holds is retired.
 		const outlivesDemotion = (
 			roles: ReadonlyArray<string> | null,
 			codes: ReadonlyArray<number> | null | undefined,
-		) => roles !== null && Policy.exceeds(pinnedGrants(roles, codes ?? undefined), current)
-		if (!Policy.exceeds(Policy.allPermissions, current)) {
+			namespaces?: ReadonlyArray<string>,
+		) => {
+			if (roles === null) return false
+			const pinned = pinnedGrants(roles, codes ?? undefined)
+			return (
+				Policy.exceeds(pinned, current) ||
+				namespacesExceed(pinned, namespaces, current, normalizedCurrentNamespaces)
+			)
+		}
+		if (!Policy.exceeds(Policy.allPermissions, current) && !Policy.isScoped(current)) {
 			return {
 				apiKeysRevoked: 0,
 				mcpFamiliesRevoked: 0,
@@ -577,7 +448,11 @@ const make = Effect.gen(function* () {
 						const pinned = decodePinnedRoles(row.metadataJson)
 						return pinned._tag === "Some" &&
 							Predicate.isObject(row.metadataJson) &&
-							outlivesDemotion(pinned.value.roles, pinned.value.permissions)
+							outlivesDemotion(
+								pinned.value.roles,
+								pinned.value.permissions,
+								pinned.value.namespaces,
+							)
 							? Result.succeed({
 									id: row.id,
 									scopes: row.scopes,
@@ -586,6 +461,12 @@ const make = Effect.gen(function* () {
 								})
 							: Result.failVoid
 					})
+					// Lock any MCP refresh families BEFORE updating any `api_keys` rows (narrowed or stale)
+					// to preserve the global lock order and prevent AB-BA deadlocks with `McpOAuthService.refresh`.
+					yield* lockFamiliesForAccessKeys(
+						db,
+						Arr.map(outlived, (key) => key.id),
+					)
 					// A restricted key whose scopes the member could still grant keeps working: its pin
 					// narrows to what they hold now, the way a custom role pins permission codes.
 					const [narrowed, staleKeys] = Arr.partition(outlived, (key) =>
@@ -596,21 +477,26 @@ const make = Effect.gen(function* () {
 					yield* Effect.forEach(
 						narrowed,
 						({ id, metadata, pinned }) => {
-							const held = Arr.filter(
-								pinnedGrants(pinned.roles, pinned.permissions),
-								(permission) => Policy.can(current, permission),
-							)
-							return db.run(
-								PG.update(ApiKeys)
-									.set({
-										metadataJson: {
-											...metadata,
-											roles: [Policy.CUSTOM_ROLE_CLERK_KEY],
-											permissions: Policy.encodePermissions(held),
-										},
-									})
-									.where(($) => [$.id.eq(id), $.revoked.eq(false)]),
-							)
+							const prior = pinnedGrants(pinned.roles, pinned.permissions)
+							const held = Arr.filter(prior, (permission) => Policy.can(current, permission))
+							const baseMetadata = Rec.remove(metadata, "namespaces")
+							const priorScope = Policy.dataScopeOf({
+								permissions: prior,
+								namespaces: pinned.namespaces,
+							})
+							const nextScope = Policy.narrowDataScope(priorScope, currentScope)
+							const nextNamespaces =
+								Policy.isScoped(held) && nextScope._tag === "Namespaces"
+									? [...nextScope.namespaces]
+									: undefined
+							return updateActiveKeyMetadata(db, id, {
+								...baseMetadata,
+								roles: [Policy.CUSTOM_ROLE_CLERK_KEY],
+								permissions: Policy.encodePermissions(held),
+								...(nextNamespaces === undefined
+									? undefined
+									: { namespaces: nextNamespaces }),
+							})
 						},
 						{ discard: true },
 					)
@@ -624,12 +510,7 @@ const make = Effect.gen(function* () {
 							deviceCredentialsRevoked,
 						}
 
-					const revoked = yield* db.run(
-						PG.update(ApiKeys)
-							.set({ revoked: true, revokedAt: now })
-							.where(($) => [$.id.in_(first, ...rest), $.revoked.eq(false)])
-							.returning("id"),
-					)
+					const revoked = yield* revokeActiveKeys(db, [first, ...rest], now)
 					const mcpFamiliesRevoked = yield* revokeFamiliesForAccessKeys(db, stale, now)
 					return {
 						...retired,
@@ -676,5 +557,8 @@ export class MembershipRevocationService extends Context.Service<
 	MembershipRevocationService,
 	MembershipRevocationServiceApi
 >()("@maple/backend/services/auth/MembershipRevocationService", { make }) {
-	static readonly layer = Layer.effect(this, this.make)
+	static readonly layer = Layer.effect(this, this.make).pipe(
+		Layer.provide(AlertDestinationRevocation.layer),
+		Layer.catch((error) => Layer.effect(this, Effect.fail(fromAlertRevocationError(error)))),
+	)
 }

@@ -1,6 +1,8 @@
 import { WarehouseConfigError, WarehouseSchemaDriftError } from "@maple/domain/http"
 import { Array as Arr, Schema, String as Str } from "effect"
-import { isMissingWarehouseTable } from "@maple/query-engine"
+import { isMissingWarehouseColumn, isMissingWarehouseTable } from "@maple/query-engine"
+
+export { isMissingLogFidelityColumns, isMissingSpanFidelityColumns } from "@maple/query-engine"
 import * as Datasources from "@maple/domain/tinybird/datasources"
 
 const isConfigError = Schema.is(WarehouseConfigError)
@@ -54,6 +56,12 @@ export const isMissingCiTables = isMissingWarehouseTable(Datasources.ciRuns, Dat
 /** `aws_metrics_hourly` ships in migration 0066; the AWS infra reads then take raw points only. */
 export const isMissingAwsMetricsHourly = isMissingWarehouseTable(Datasources.awsMetricsHourly)
 
+/** `infra_metrics_hourly` ships in migration 0078; the infra pages then read raw points only. */
+export const isMissingInfraMetricsHourly = isMissingWarehouseTable(Datasources.infraMetricsHourly)
+
+/** `metric_resources` ships in migration 0084; `target_info` then reads raw metric points only. */
+export const isMissingMetricResources = isMissingWarehouseTable(Datasources.metricResources)
+
 export const isMissingServiceOperationsRollup = isMissingWarehouseTable(
 	Datasources.serviceOperationsMinutely,
 	Datasources.serviceOperationsHourly,
@@ -80,6 +88,12 @@ export const isMissingPersonProperties = isMissingWarehouseTable(Datasources.per
 
 /** `user_activity_daily` (migration 0070) is missing; the activity calendar has no days to show. */
 export const isMissingUserActivityDaily = isMissingWarehouseTable(Datasources.userActivityDaily)
+
+/** `user_active_days` (migration 0079) is missing; the Users page's analytics have nothing to count. */
+export const isMissingUserActiveDays = isMissingWarehouseTable(Datasources.userActiveDays)
+
+/** `span_links` (migration 0082) is missing; nothing can say which spans link to a trace. */
+export const isMissingSpanLinks = isMissingWarehouseTable(Datasources.spanLinks)
 
 /** `ai_evaluations` (migration 0072) is missing; evaluation reads degrade to no scores. */
 export const isMissingAiEvaluations = isMissingWarehouseTable(Datasources.aiEvaluations)
@@ -124,3 +138,11 @@ export const isMissingReplayRetentionDays = namesDriftedColumn(/\bRetentionDays\
 /** `service_usage` predates its profile columns (migration 0068): schema drift naming one of them.
  * The billing chart then reads no profile usage. */
 export const isMissingServiceUsageProfiles = namesDriftedColumn(/\bProfile(?:RowCount|SizeBytes)\b/)
+
+/** `metric_catalog` predates `Temporalities` (migration 0084): schema drift naming it. A catalog
+ * read that asks for temporalities then reads none, as for an hour written before the column. */
+export const isMissingMetricCatalogTemporalities = isMissingWarehouseColumn("Temporalities")
+
+/** `ai_trace_index` predates `Provider` and `Operation` (migration 0086): schema drift naming one.
+ * The Agent Sessions facets then count without the two, as for a row written before the columns. */
+export const isMissingAiProviderOperationColumns = isMissingWarehouseColumn("Provider", "Operation")

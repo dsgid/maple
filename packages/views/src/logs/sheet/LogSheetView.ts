@@ -1,12 +1,11 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * The log sheet's markup (Effect UI), as `../log-sheet/view-*` draws it: the hero, the meta strip,
  * the error banner, the trace timeline, the surrounding logs and the raw JSON.
  */
-import { Component, Mount, type View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import { Component, Mount, type View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import type { SpanId, TraceId } from "@maple/domain"
+import { warehouseDateTimeToIso } from "@maple/query-client"
 import { formatDuration } from "@maple/domain/format"
 import { parseErrorBody } from "@maple/ui/lib/error-body"
 import { formatErrorPrompt } from "@maple/ui/lib/error-prompt"
@@ -14,7 +13,7 @@ import { shortId } from "@maple/ui/lib/ids"
 import { getSeverityColor, getSeverityInk, SEVERITY_COLORS } from "@maple/ui/lib/severity"
 import { formatCompactTimeInTimezone, formatTimestampInTimezone } from "@maple/ui/lib/timezone-format"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, Effect, Option, String as Str } from "effect"
+import { Number as Num, Array as Arr, Effect, Option, String as Str } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import type { LoadFailure } from "../../data/load-failure"
 import { BorderedBox } from "../../kit/BorderedBox"
@@ -41,10 +40,10 @@ import { Typography } from "../../kit/Typography"
 import { styleText } from "../../kit/style-text"
 import { ROW_LINE_CHARS } from "../../lib/display-text"
 import { encodeLogKey } from "../../lib/log-key"
-import { logMessageOf } from "../../ui/logs/log-message.helpers"
-import { type LogRecord, severityLabel } from "../../ui/logs/log-row-view"
-import { stripClass } from "../../ui/rule.helpers"
-import { typographyClass } from "../../ui/typography.helpers"
+import { logMessageOf } from "../../kit/logs/log-message.helpers"
+import { type LogRecord, severityLabel } from "../../kit/logs/log-row-view"
+import { stripClass } from "../../kit/rule.helpers"
+import { typographyClass } from "../../kit/typography.helpers"
 import { buildLogJsonPayload } from "../log-sheet/derive"
 import {
 	contextKey,
@@ -53,6 +52,7 @@ import {
 	timestampMs,
 	TRACE_LOG_LIMIT,
 } from "../log-sheet/panels"
+import { droppedAttributesLabel, logEventName, observedDelay } from "../log-fidelity"
 import type { TraceSpans } from "../log-source"
 import { COPYABLE_CLASS } from "../classes"
 
@@ -121,12 +121,12 @@ export const tooltipContent = <M>(state: SheetState<M>, triggerId: string): stri
 /** A faint wash of the severity colour; unknown levels keep the plain border. */
 const heroToneStyle = (severity: string): Readonly<Record<string, string>> | undefined => {
 	const color = SEVERITY_COLORS[Str.toUpperCase(severity)]
-	return color === undefined
-		? undefined
-		: {
-				backgroundColor: `color-mix(in oklch, ${color} 5%, transparent)`,
-				borderColor: `color-mix(in oklch, ${color} 20%, transparent)`,
-			}
+	return Option.getOrUndefined(
+		Option.map(Option.fromUndefinedOr(color), (color) => ({
+			backgroundColor: `color-mix(in oklch, ${color} 5%, transparent)`,
+			borderColor: `color-mix(in oklch, ${color} 20%, transparent)`,
+		})),
+	)
 }
 
 /** `CopyableValue`: inline text that copies itself, tinted by the copy's outcome. */
@@ -252,6 +252,7 @@ export const MetaStrip = <M>(
 	showOpenFullPage = true,
 ) => {
 	const { log, timeZone, hourCycle } = state
+	const eventName = logEventName(log)
 	return HStack(h, {
 		gap: "2",
 		align: "center",
@@ -269,7 +270,10 @@ export const MetaStrip = <M>(
 						label: formatTimestampInTimezone(log.timestamp, {
 							timeZone,
 							withMilliseconds: true,
-							...(hourCycle === undefined ? undefined : { hourCycle }),
+							...Option.match(Option.fromUndefinedOr(hourCycle), {
+								onNone: () => undefined,
+								onSome: (hourCycle) => ({ hourCycle }),
+							}),
 						}),
 					}),
 				]),
@@ -296,6 +300,46 @@ export const MetaStrip = <M>(
 			Typography(h, { size: "2xs", tone: "muted", mono: true, className: "shrink-0" }).children(
 				Copyable(h, state, "meta-span", log.spanId, ["span:", shortId(log.spanId, "span")]),
 			),
+		// The instrumentation scope (library or logger) that emitted the record, with its version.
+		log.scopeName !== undefined &&
+			log.scopeName !== "" &&
+			Typography(h, { size: "2xs", tone: "muted", mono: true, className: "min-w-0 truncate" }).children(
+				Copyable(h, state, "meta-scope", log.scopeName, [
+					"scope:",
+					log.scopeName,
+					log.scopeVersion === undefined || log.scopeVersion === "" ? "" : ` ${log.scopeVersion}`,
+				]),
+			),
+		// An OTel event says what it is in its name; its body is often empty.
+		eventName !== "" &&
+			Typography(h, { size: "2xs", tone: "muted", mono: true, className: "shrink-0" }).children(
+				Copyable(h, state, "meta-event", eventName, ["event:", eventName]),
+			),
+		// Only where the pipeline saw the record at another instant than its own time.
+		Option.match(observedDelay(log), {
+			onNone: () => false,
+			onSome: (delay) =>
+				Typography(h, {
+					size: "2xs",
+					tone: delay.delayMs < 0 ? "warning" : "muted",
+					className: "shrink-0",
+				})
+					.attr(
+						"title",
+						`First seen by the collection pipeline at ${formatTimestampInTimezone(
+							warehouseDateTimeToIso(delay.observedTimestamp),
+							{ timeZone, withMilliseconds: true },
+						)}${delay.delayMs < 0 ? ", before the record's own time: the clocks disagree" : ""}`,
+					)
+					.children(delay.label),
+		}),
+		Option.match(droppedAttributesLabel(log), {
+			onNone: () => false,
+			onSome: (label) =>
+				Typography(h, { size: "2xs", tone: "warning", className: "shrink-0" })
+					.attr("title", "The SDK left these off the record at its attribute limit")
+					.children(label),
+		}),
 		HStack(h, { gap: "0.5", align: "center", className: "ml-auto shrink-0" }).children(
 			state.logPagePath === null
 				? []
@@ -353,7 +397,11 @@ export const ErrorBanner = <M>(h: Html.H<M>, state: SheetState<M>, tooltip: Shee
 export const CenterContextRow = Mount.make("CenterLogContextRow", {}, (element: HTMLElement) =>
 	Effect.sync(() => {
 		const list = element.parentElement
-		if (list !== null) list.scrollTop = element.offsetTop - (list.clientHeight - element.offsetHeight) / 2
+		if (list !== null)
+			list.scrollTop = Num.subtract(
+				element.offsetTop,
+				Num.divideUnsafe(Num.subtract(list.clientHeight, element.offsetHeight), 2),
+			)
 		return Component.noop
 	}),
 )
@@ -450,7 +498,7 @@ const ContextList = <M>(
 					.attr("style", styleText({ borderLeftColor: getSeverityColor(row.severityText) }))
 				return (isCurrent ? item.onMount(CenterContextRow({})) : item).children(
 					isCurrent
-						? h.div.class(cn(ROW_CLASS, "bg-primary-a1")).children(cells)
+						? HStack(h, { className: cn(ROW_CLASS, "bg-primary-a1") }).children(cells)
 						: Pressable(h, {
 								className: cn(
 									ROW_CLASS,
@@ -535,9 +583,7 @@ const TimelineRows = <M>(h: Html.H<M>, state: SheetState<M>, data: ReadonlyArray
 	if (logs.length <= 1) return EmptyMessage(h).children("No other logs in this trace")
 	const spans = AsyncResult.isSuccess(state.traceSpans) ? state.traceSpans.value : undefined
 	const spanStart =
-		spans !== undefined && spans.traceStartTime !== null
-			? timestampMs(spans.traceStartTime)
-			: Number.NaN
+		spans !== undefined && spans.traceStartTime !== null ? timestampMs(spans.traceStartTime) : Number.NaN
 	const hasSpanStart = Number.isFinite(spanStart)
 	const traceStart = hasSpanStart ? spanStart : timestampMs(logs[0]?.timestamp ?? "")
 	const spanNames = new Map(
@@ -546,18 +592,17 @@ const TimelineRows = <M>(h: Html.H<M>, state: SheetState<M>, data: ReadonlyArray
 	return BorderedBox(h, { overflow: "hidden" }).children(
 		Arr.map(logs, (log, index) => {
 			const isCurrent = isCurrentLog(log, current)
-			const relativeMs = timestampMs(log.timestamp) - traceStart
-			const previous = index > 0 ? logs[index - 1] : undefined
+			const relativeMs = Num.subtract(timestampMs(log.timestamp), traceStart)
+			const previous = index > 0 ? logs[Num.decrement(index)] : undefined
 			const spanChanged =
 				previous !== undefined && previous.spanId !== log.spanId ? log.spanId : undefined
-			const row = h.div
-				.class(
-					cn(
-						"border-l-2 flex items-center gap-1.5 px-2 py-1 text-xs font-mono cursor-pointer border-b border-border last:border-b-0 hover:bg-surface-sunken active:bg-surface-sunken",
-						isCurrent && "bg-primary-a1",
-					),
-				)
-				.attr("style", styleText({ borderLeftColor: getSeverityColor(log.severityText) }))
+			const row = HStack(h, {
+				gap: "1.5",
+				className: cn(
+					"border-l-2 px-2 py-1 text-xs font-mono cursor-pointer border-b border-border last:border-b-0 hover:bg-surface-sunken active:bg-surface-sunken",
+					isCurrent && "bg-primary-a1",
+				),
+			}).attr("style", styleText({ borderLeftColor: getSeverityColor(log.severityText) }))
 			return h.div
 				.key(`${log.timestamp}-${log.spanId}-${Str.slice(0, 20)(log.body)}-${index}`)
 				.children(

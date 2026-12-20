@@ -1,4 +1,4 @@
-import { Array as Arr, Effect, Schema, String as Str } from "effect"
+import { Number as Num, Array as Arr, Effect, Schema, String as Str } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { readBoundedText } from "@maple/backend/http/bounded-body"
 import { Env } from "@maple/backend/platform/Env"
@@ -8,6 +8,7 @@ import {
 	McpOAuthRateLimitError,
 	McpOAuthService,
 } from "@maple/backend/services/auth/McpOAuthService"
+import { clientIpFromRequest } from "../http/client-ip"
 
 const RegistrationRequest = Schema.Struct({
 	client_name: Schema.String,
@@ -20,11 +21,7 @@ const RegistrationRequest = Schema.Struct({
 
 const decodeRegistrationRequest = Schema.decodeUnknownEffect(RegistrationRequest)
 
-const forwardedValue = (value: string | undefined) =>
-	value === undefined ? undefined : Str.trim(Str.split(",")(value)[0])
-
-const requesterKey = (request: HttpServerRequest.HttpServerRequest) =>
-	request.headers["cf-connecting-ip"] ?? forwardedValue(request.headers["x-forwarded-for"]) ?? "unknown"
+const requesterKey = (request: HttpServerRequest.HttpServerRequest) => clientIpFromRequest(request)
 
 const noStoreHeaders = { "cache-control": "no-store", pragma: "no-cache" }
 
@@ -56,7 +53,7 @@ const protectedResourceMetadata = (origin: string) => ({
 })
 
 /** A registration or token request is a few hundred bytes, and these routes read it before any credential. */
-const OAUTH_MAX_BODY_BYTES = 64 * 1024
+const OAUTH_MAX_BODY_BYTES = Num.multiply(64, 1024)
 
 const readBody = Effect.fn("McpOAuthRouter.readBody")(function* () {
 	const request = yield* HttpServerRequest.HttpServerRequest
@@ -267,16 +264,17 @@ export const OAuthDiscoveryRouter = HttpRouter.use((router) =>
 				}),
 			)
 
-		const revoke = () =>
+		const revoke = (request: HttpServerRequest.HttpServerRequest) =>
 			Effect.gen(function* () {
 				const form = yield* readForm()
 				const token = yield* requireFormValue(form, "token")
 				const clientId = yield* requireFormValue(form, "client_id")
-				yield* oauth.revoke(token, clientId)
+				yield* oauth.revoke(token, clientId, requesterKey(request))
 				return HttpServerResponse.empty({ status: 200, headers: noStoreHeaders })
 			}).pipe(
 				Effect.catchTags({
 					"@maple/backend/errors/McpOAuthProtocolError": protocolResponse,
+					"@maple/backend/errors/McpOAuthRateLimitError": rateLimitResponse,
 					"@maple/http/errors/McpOAuthPersistenceError": () =>
 						Effect.succeed(HttpServerResponse.empty({ status: 200, headers: noStoreHeaders })),
 				}),

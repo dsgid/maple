@@ -1,17 +1,15 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { formatNumber } from "@maple/domain/format"
 import { countLabel } from "@maple/ui/lib/format"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, String as Str } from "effect"
-import { badgeVariants } from "../../ui/badge.styles"
-import { collapsiblePanelStyles } from "../../ui/collapsible.styles"
-import { emptyMessageStyles } from "../../ui/empty.styles"
-import { eyebrowVariants } from "../../ui/eyebrow.styles"
-import { type FilterOption, visibleFilterOptions } from "../../ui/filters/filter-section.helpers"
-import type { IconName } from "../../ui/icons.generated"
+import { Array as Arr, String as Str, Option } from "effect"
+import { badgeVariants } from "../badge.styles"
+import { collapsiblePanelStyles } from "../collapsible.styles"
+import { emptyMessageStyles } from "../empty.styles"
+import { eyebrowVariants } from "../eyebrow.styles"
+import { type FilterOption, visibleFilterOptions } from "./filter-section.helpers"
+import type { IconName } from "../icons.generated"
 import { Button } from "../Button"
 import { Checkbox, labelId } from "../Checkbox"
 import { Badge } from "../Display"
@@ -26,7 +24,7 @@ import { FilterSectionsMessage, type FilterSectionsModel, sectionOf } from "./Fi
 // it: searchable when long, tri-state with Only and Exclude when the page excludes values.
 // Alt+click on a label toggles the exclusion through the root's `altClickExclude` (`data-alt-exclude`).
 
-export type { FilterOption } from "../../ui/filters/filter-section.helpers"
+export type { FilterOption } from "./filter-section.helpers"
 
 export type FilterSectionConfig<M> = Readonly<{
 	title: string
@@ -58,22 +56,49 @@ export type FilterSectionConfig<M> = Readonly<{
 	formatCount?: ((count: number) => string) | undefined
 	/** The info mark beside the title, this text in its tooltip. */
 	description?: string | undefined
+	/** A row action that makes one row a threshold ("WARN and above"), beside Only and Exclude. */
+	threshold?: FilterThreshold<M> | undefined
+}>
+
+export type FilterThreshold<M> = Readonly<{
+	/** The action's text on a hovered row. */
+	text: string
+	/** A row's action: what it does and its message, or none when the row cannot be a threshold. */
+	actionOf: (name: string) => Readonly<{ label: string; onPick: M }> | undefined
+	/** The words after the threshold row's label ("and above"). */
+	suffix: string
+	isThreshold: (name: string) => boolean
+	/** Rows the threshold leaves out: drawn faded. */
+	isBelow: (name: string) => boolean
+	/** What the collapsed section shows for the threshold ("WARN+"). */
+	collapsedLabel: string | undefined
 }>
 
 /** The `tag` badge as a button, transparent until the row is hovered; chain `.on("click", message)`. */
-const RowAction = <M>(h: Html.H<M>, text: string, labelText: string, isPressed: boolean | undefined) =>
+const PRESSED_ACTION_CLASS = {
+	exclude:
+		"bg-destructive-a2 text-destructive [button&]:hover:bg-destructive-a3 [button&]:active:bg-destructive-a3 [button&]:hover:text-destructive [button&]:active:text-destructive",
+	threshold:
+		"bg-primary-a2 text-primary [button&]:hover:bg-primary-a3 [button&]:active:bg-primary-a3 [button&]:hover:text-primary [button&]:active:text-primary",
+} as const
+
+const RowAction = <M>(
+	h: Html.H<M>,
+	text: string,
+	labelText: string,
+	isPressed: boolean | undefined,
+	tone: keyof typeof PRESSED_ACTION_CLASS = "exclude",
+) =>
 	h.button
 		.attrs({
 			"aria-label": labelText,
-			"aria-pressed": isPressed === undefined ? undefined : `${isPressed}`,
+			"aria-pressed": Option.getOrUndefined(
+				Option.map(Option.fromUndefinedOr(isPressed), (pressed) => (pressed ? "true" : "false")),
+			),
 			class: cn(
 				badgeVariants({
 					variant: "tag",
-					className: cn(
-						isPressed === true
-							? "bg-destructive-a2 text-destructive [button&]:hover:bg-destructive-a3 [button&]:active:bg-destructive-a3 [button&]:hover:text-destructive [button&]:active:text-destructive"
-							: "bg-transparent",
-					),
+					className: cn(isPressed === true ? PRESSED_ACTION_CLASS[tone] : "bg-transparent"),
 				}),
 			),
 			"data-slot": "badge",
@@ -128,7 +153,12 @@ const OptionIcon = <M>(h: Html.H<M>, config: FilterSectionConfig<M>, name: strin
 		const color = config.getOptionIconColor?.(name)
 		return Icon(h, iconName, {
 			className: cn("size-3.5 shrink-0", isExcluded && "opacity-40"),
-			style: color === undefined ? undefined : { color },
+			style: Option.getOrUndefined(
+				Option.map(Option.fromUndefinedOr(color), (color) => ({
+					"--model-brand": color,
+					color: "var(--model-brand)",
+				})),
+			),
 		})
 	}
 	return config.renderOptionIcon?.(name) ?? false
@@ -145,13 +175,18 @@ const OptionRow = <M>(h: Html.H<M>, config: FilterSectionConfig<M>, option: Filt
 	const optionLabel = isExcluded ? `${text} (excluded)` : text
 	const title = isExcluded ? optionLabel : (config.getOptionDescription?.(option.name) ?? text)
 	const isTriState = config.onExclude !== undefined
-	const { onOnly, onExclude } = config
+	const { onOnly, onExclude, threshold } = config
+	const thresholdAction = threshold?.actionOf(option.name)
+	const isThreshold = threshold?.isThreshold(option.name) ?? false
+	const isBelow = threshold?.isBelow(option.name) ?? false
 	// Keyed by name: a reorder (selected first) moves the focused row with it.
 	return h.div
 		.key(option.name)
 		.attrs({
-			class: "group/option flex items-center gap-2",
+			class: cn("group/option flex items-center gap-2", isBelow && "opacity-45"),
 			"data-excluded": isExcluded ? "" : undefined,
+			"data-threshold": isThreshold ? "" : undefined,
+			"data-below-threshold": isBelow ? "" : undefined,
 		})
 		.children(
 			...Checkbox(h, {
@@ -184,6 +219,9 @@ const OptionRow = <M>(h: Html.H<M>, config: FilterSectionConfig<M>, option: Filt
 					Swatch(h, config.colorOf?.(option.name), isExcluded),
 					OptionIcon(h, config, option.name, isExcluded),
 					h.span.class("truncate").children(text),
+					threshold !== undefined &&
+						isThreshold &&
+						h.span.class("shrink-0 text-muted-foreground").children(threshold.suffix),
 				),
 			h.span
 				.class("relative flex shrink-0 items-center justify-end")
@@ -193,6 +231,15 @@ const OptionRow = <M>(h: Html.H<M>, config: FilterSectionConfig<M>, option: Filt
 						h.span
 							.class(ROW_ACTIONS_CLASS)
 							.children(
+								threshold !== undefined &&
+									thresholdAction !== undefined &&
+									RowAction(
+										h,
+										threshold.text,
+										thresholdAction.label,
+										isThreshold,
+										"threshold",
+									).on("click", thresholdAction.onPick),
 								onOnly !== undefined &&
 									RowAction(h, "Only", `Show only ${text}`, undefined).on(
 										"click",
@@ -209,9 +256,18 @@ const OptionRow = <M>(h: Html.H<M>, config: FilterSectionConfig<M>, option: Filt
 		)
 }
 
-/** The collapsed trigger's badges: how many are included, and (in red) excluded. */
-const CollapsedBadges = <M>(h: Html.H<M>, selected: number, excluded: number) =>
+/** The collapsed trigger's badges: the threshold, how many are included, and (in red) excluded. */
+const CollapsedBadges = <M>(
+	h: Html.H<M>,
+	selected: number,
+	excluded: number,
+	thresholdLabel: string | undefined,
+) =>
 	[
+		thresholdLabel !== undefined &&
+			Badge(h, { variant: "muted", size: "xs", mono: true, className: "tracking-normal" }).children(
+				thresholdLabel,
+			),
 		selected > 0 &&
 			Badge(h, { variant: "muted", size: "xs", mono: true, className: "tracking-normal" }).children(
 				String(selected),
@@ -316,7 +372,10 @@ export const FilterSection = <M>(h: Html.H<M>, config: FilterSectionConfig<M>) =
 		search: isSearchable ? state.search : "",
 		isShowingAll: state.isShowingAll,
 		maxVisible: config.maxVisible ?? 5,
-		...(config.getOptionLabel !== undefined && { labelOf: config.getOptionLabel }),
+		...Option.match(Option.fromUndefinedOr(config.getOptionLabel), {
+			onNone: () => undefined,
+			onSome: (getOptionLabel) => ({ labelOf: getOptionLabel }),
+		}),
 	})
 	const panelId = `filter-section-${config.title}-panel`
 	const toSections = config.toSectionsMessage
@@ -328,7 +387,14 @@ export const FilterSection = <M>(h: Html.H<M>, config: FilterSectionConfig<M>) =
 				h.span
 					.class("flex items-center gap-1.5")
 					.children(
-						...(state.isOpen ? [] : CollapsedBadges(h, config.selected.length, excluded.length)),
+						...(state.isOpen
+							? []
+							: CollapsedBadges(
+									h,
+									config.selected.length,
+									excluded.length,
+									config.threshold?.collapsedLabel,
+								)),
 						SectionChevron(h, state.isOpen),
 					),
 			),
@@ -378,7 +444,8 @@ export const SingleCheckboxFilter = <M>(
 	h: Html.H<M>,
 	config: Readonly<{ title: string; isChecked: boolean; onToggle: M; count?: number | undefined }>,
 ) => {
-	const inputId = `filter-${config.title}`
+	// No spaces: `aria-labelledby` reads a space as the gap between two ids, and neither exists.
+	const inputId = `filter-${Str.replaceAll(/\s+/g, "-")(config.title)}`
 	return h.div.class("flex items-center gap-2 py-1.5").children(
 		...Checkbox(h, {
 			id: `${inputId}-checkbox`,

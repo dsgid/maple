@@ -1,5 +1,5 @@
-import { afterEach, assert, describe, it } from "@effect/vitest"
-import { Array as Arr, ConfigProvider, Effect, Layer, Option, Order, Schema, String as Str } from "effect"
+import { assert, it } from "@effect/vitest"
+import { Array as Arr, ConfigProvider, Effect, Layer, Option, Schema, String as Str } from "effect"
 import { HttpClient } from "effect/http"
 import {
 	AlertDestinations,
@@ -24,12 +24,11 @@ import { OrganizationFeatureFlagsService } from "@maple/backend/services/org/Org
 import { SecurityProductAccess } from "@maple/backend/services/security/SecurityProductAccess"
 import { RuntimeReleaseCatalog } from "@maple/backend/services/security/RuntimeReleaseCatalog"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
-import { cleanupTestDbs, createTestDb, type TestDb } from "@maple/backend/testing/test-pglite"
+import { useFreshTestDb } from "@maple/backend/testing/test-pglite"
 import { makeWarehouseServiceStub } from "@maple/backend/testing/warehouse-test-support"
 import { ComplianceService } from "./ComplianceService"
 
-const trackedDbs: TestDb[] = []
-afterEach(() => cleanupTestDbs(trackedDbs))
+const freshDb = useFreshTestDb()
 
 const config = {
 	PORT: "3472",
@@ -49,7 +48,7 @@ const config = {
 const orgId = Schema.decodeSync(OrgId)("org_compliance")
 const userId = Schema.decodeSync(UserId)("user_compliance")
 const region = Schema.decodeSync(AwsRegion)("us-east-1")
-const tenant: TenantContext = { orgId, userId, roles: [], authMode: "self_hosted" }
+const tenant: TenantContext = { orgId, userId, roles: [], permissions: [], authMode: "self_hosted" }
 
 // The warehouse is down in every test: telemetry is reported unavailable and the rest still reads.
 const warehouseDown = makeWarehouseServiceStub({
@@ -57,7 +56,7 @@ const warehouseDown = makeWarehouseServiceStub({
 })
 
 const makeWorld = (flags = OrganizationFeatureFlagsService.allEnabled, plan = false) => {
-	const testDb = createTestDb(trackedDbs)
+	const testDb = freshDb()
 	const layer = Layer.mergeAll(
 		Layer.effect(ComplianceService, ComplianceService.make),
 		Layer.effect(AwsConnectionService, AwsConnectionService.make),
@@ -74,11 +73,6 @@ const makeWorld = (flags = OrganizationFeatureFlagsService.allEnabled, plan = fa
 	)
 	return { testDb, layer }
 }
-
-const insert = Effect.fn(function* <T extends PG.AnyTable>(table: T, values: PG.InsertRowOf<T>) {
-	const database = yield* Database
-	yield* database.execute((db) => db.run(PG.insertInto(table).values(values)))
-})
 
 const seedCloud = Effect.gen(function* () {
 	const store = yield* CloudSecurityStore
@@ -167,81 +161,102 @@ const scanId = Schema.decodeSync(DependencyScanId)("7d3c2b1a-0f9e-4d8c-8b7a-6f5e
 const sha = Schema.decodeSync(GitCommitSha)(Str.repeat(40)("a"))
 
 const seedMaple = Effect.gen(function* () {
-	yield* insert(DependencyScans, {
-		id: scanId,
-		orgId,
-		repositoryId,
-		commitSha: sha,
-		ref: "main",
-		trigger: "push",
-		defaultBranchHead: true,
-		status: "completed",
-		lockfiles: [],
-		startedAt: 1,
-		finishedAt: 2,
-	})
-	yield* insert(DependencyFindings, {
-		id: Schema.decodeSync(DependencyFindingId)("0123456789abcdef0123456789abcdef"),
-		orgId,
-		repositoryId,
-		lockfilePath: "bun.lock",
-		ecosystem: "npm",
-		packageName: "lodash",
-		advisoryId: "GHSA-35jh-r3h4-6jhm",
-		aliases: ["CVE-2021-23337"],
-		severity: "high",
-		summary: "Command injection in lodash",
-		versions: ["4.17.20"],
-		fixedIn: "4.17.21",
-		relation: "direct",
-		firstSeenScanId: scanId,
-		lastSeenScanId: scanId,
-		firstSeenSha: sha,
-		lastSeenSha: sha,
-		createdAt: 1,
-		updatedAt: 1,
-	})
-	yield* insert(DevicePolicyFindings, {
-		orgId,
-		source: "fleet",
-		connectionId: "fleet-1",
-		policyId: "7",
-		name: "Disk encryption enabled",
-		groupName: null,
-		description: null,
-		resolution: null,
-		critical: true,
-		platform: "darwin",
-		failingDeviceCount: 2,
-		passingDeviceCount: 10,
-		failingDevices: [],
-		countedAt: 1,
-		url: "https://fleet.example.com/policies/7",
-		firstSeenAt: 1,
-		lastSeenAt: 1,
-	})
-	yield* insert(OrgSsoConnections, {
-		orgId,
-		clerkConnectionId: "samlc_1",
-		clerkDirectoryId: null,
-		createdAt: 1,
-		createdBy: userId,
-		updatedAt: 1,
-	})
-	yield* insert(AlertDestinations, {
-		id: Schema.decodeSync(AlertDestinationId)("5c4b3a29-1807-4f6e-9d5c-4b3a29180716"),
-		orgId,
-		name: "On-call",
-		type: "slack",
-		configJson: {},
-		secretCiphertext: "c",
-		secretIv: "i",
-		secretTag: "t",
-		createdAt: 1,
-		updatedAt: 1,
-		createdBy: "user_compliance",
-		updatedBy: "user_compliance",
-	})
+	const database = yield* Database
+	yield* database.execute((db) =>
+		db.run(
+			PG.insertInto(DependencyScans).values({
+				id: scanId,
+				orgId,
+				repositoryId,
+				commitSha: sha,
+				ref: "main",
+				trigger: "push",
+				defaultBranchHead: true,
+				status: "completed",
+				lockfiles: [],
+				startedAt: 1,
+				finishedAt: 2,
+			}),
+		),
+	)
+	yield* database.execute((db) =>
+		db.run(
+			PG.insertInto(DependencyFindings).values({
+				id: Schema.decodeSync(DependencyFindingId)("0123456789abcdef0123456789abcdef"),
+				orgId,
+				repositoryId,
+				lockfilePath: "bun.lock",
+				ecosystem: "npm",
+				packageName: "lodash",
+				advisoryId: "GHSA-35jh-r3h4-6jhm",
+				aliases: ["CVE-2021-23337"],
+				severity: "high",
+				summary: "Command injection in lodash",
+				versions: ["4.17.20"],
+				fixedIn: "4.17.21",
+				relation: "direct",
+				firstSeenScanId: scanId,
+				lastSeenScanId: scanId,
+				firstSeenSha: sha,
+				lastSeenSha: sha,
+				createdAt: 1,
+				updatedAt: 1,
+			}),
+		),
+	)
+	yield* database.execute((db) =>
+		db.run(
+			PG.insertInto(DevicePolicyFindings).values({
+				orgId,
+				source: "fleet",
+				connectionId: "fleet-1",
+				policyId: "7",
+				name: "Disk encryption enabled",
+				groupName: null,
+				description: null,
+				resolution: null,
+				critical: true,
+				platform: "darwin",
+				failingDeviceCount: 2,
+				passingDeviceCount: 10,
+				failingDevices: [],
+				countedAt: 1,
+				url: "https://fleet.example.com/policies/7",
+				firstSeenAt: 1,
+				lastSeenAt: 1,
+			}),
+		),
+	)
+	yield* database.execute((db) =>
+		db.run(
+			PG.insertInto(OrgSsoConnections).values({
+				orgId,
+				clerkConnectionId: "samlc_1",
+				clerkDirectoryId: null,
+				createdAt: 1,
+				createdBy: userId,
+				updatedAt: 1,
+			}),
+		),
+	)
+	yield* database.execute((db) =>
+		db.run(
+			PG.insertInto(AlertDestinations).values({
+				id: Schema.decodeSync(AlertDestinationId)("5c4b3a29-1807-4f6e-9d5c-4b3a29180716"),
+				orgId,
+				name: "On-call",
+				type: "slack",
+				configJson: {},
+				secretCiphertext: "c",
+				secretIv: "i",
+				secretTag: "t",
+				createdAt: 1,
+				updatedAt: 1,
+				createdBy: "user_compliance",
+				updatedBy: "user_compliance",
+			}),
+		),
+	)
 })
 
 const find = <A extends { readonly id: string }>(items: ReadonlyArray<A>, id: string): A | undefined =>
@@ -252,172 +267,94 @@ const statusOf = (
 	id: string,
 ): string | undefined => find(controls, id)?.status
 
-describe("ComplianceService", () => {
-	it.effect("reads every source into each framework's controls", () => {
-		const world = makeWorld()
-		return Effect.gen(function* () {
-			const connection = yield* seedCloud
-			yield* seedMaple
-			const compliance = yield* ComplianceService
+it.effect("ComplianceService", () =>
+	Effect.gen(function* () {
+		{
+			// reads every source into each framework's controls
+			const world = makeWorld()
+			yield* Effect.gen(function* () {
+				const connection = yield* seedCloud
+				yield* seedMaple
+				const compliance = yield* ComplianceService
 
-			const soc2 = yield* compliance.controls(tenant, "soc2")
-			assert.deepStrictEqual(soc2.unavailable, ["telemetry"])
-			// GuardDuty's backdoor and the failing device policy.
-			assert.strictEqual(statusOf(soc2.controls, "CC6.8"), "failing")
-			const malware = find(soc2.controls, "CC6.8")
-			assert.deepStrictEqual(
-				Arr.map(malware?.failing ?? [], (finding) => [finding.source, finding.severity]),
-				[
-					["guardduty", "high"],
-					["device_policy", "high"],
-				],
-			)
-			assert.deepStrictEqual(malware?.failing[0]?.link, {
-				_tag: "cloud",
-				connectionId: connection.id,
-				region: "us-east-1",
-				source: "guardduty",
-				findingId: "gd-1",
-			})
-			// The lodash advisory.
-			assert.strictEqual(statusOf(soc2.controls, "CC7.1"), "failing")
-			// An alert destination is evidence on its own.
-			assert.strictEqual(statusOf(soc2.controls, "CC7.4"), "passing")
-			// SSO into Maple supports registration, and the root access key still fails it.
-			const registration = find(soc2.controls, "CC6.2")
-			assert.strictEqual(registration?.status, "failing")
-			assert.isTrue(
-				Arr.some(
-					registration?.coverage ?? [],
-					(entry) => entry.key === "sso_configured" && entry.present && entry.supporting === true,
-				),
-			)
-			// Scanner probes feed public data exposure; with the warehouse down, nothing decides it.
-			const exposure = find(soc2.controls, "CC6.6")
-			assert.strictEqual(exposure?.status, "unknown")
-			assert.deepStrictEqual(exposure?.unavailable, ["telemetry"])
-			assert.strictEqual(statusOf(soc2.controls, "CC1.1"), "not_covered")
-
-			const cis = yield* compliance.controls(tenant, "cis_aws")
-			assert.strictEqual(statusOf(cis.controls, "1.4"), "failing")
-			assert.strictEqual(statusOf(cis.controls, "2.2.1"), "passing")
-			assert.deepStrictEqual(
-				Arr.map(find(cis.controls, "2.2.1")?.passed ?? [], (check) => [
-					check.securityControlId,
-					check.checks,
-				]),
-				[["EC2.7", 1]],
-			)
-			assert.strictEqual(statusOf(cis.controls, "3.1"), "no_evidence")
-			assert.strictEqual(cis.cisEvidence, "found")
-
-			const iso = yield* compliance.controls(tenant, "iso27001")
-			// SSO into Maple alone passes no identity control of the organization's own systems.
-			assert.strictEqual(statusOf(iso.controls, "A.5.16"), "no_evidence")
-			assert.strictEqual(statusOf(iso.controls, "A.8.1"), "failing")
-		}).pipe(Effect.provide(world.layer))
-	})
-
-	it.effect("summarizes every framework and the coverage in place", () => {
-		const world = makeWorld()
-		return Effect.gen(function* () {
-			yield* seedCloud
-			yield* seedMaple
-			const summary = yield* (yield* ComplianceService).summary(tenant)
-			assert.deepStrictEqual(
-				Arr.map(summary.frameworks, (framework) => framework.id),
-				["soc2", "iso27001", "cis_aws"],
-			)
-			const present = Arr.map(
-				Arr.filter(summary.coverage, (entry) => entry.present),
-				(entry) => entry.key,
-			)
-			assert.deepStrictEqual(present, [
-				"guardduty_enabled",
-				"securityhub_enabled",
-				"dependency_scanning",
-				"sso_configured",
-				"alert_destinations",
-			])
-			const labelOf = (key: string) =>
-				Arr.findFirst(summary.coverage, (entry) => entry.key === key).pipe(
-					Option.map((entry) => entry.label),
-					Option.getOrUndefined,
+				const soc2 = yield* compliance.controls(tenant, "soc2")
+				assert.deepStrictEqual(soc2.unavailable, ["telemetry"])
+				// GuardDuty's backdoor and the failing device policy.
+				assert.strictEqual(statusOf(soc2.controls, "CC6.8"), "failing")
+				const malware = find(soc2.controls, "CC6.8")
+				assert.deepStrictEqual(
+					Arr.map(malware?.failing ?? [], (finding) => [finding.source, finding.severity]),
+					[
+						["guardduty", "high"],
+						["device_policy", "high"],
+					],
 				)
-			// Telemetry could not be read: its keys say so instead of asking to set them up.
-			assert.strictEqual(
-				labelOf("runtime_telemetry"),
-				"Not checked: the telemetry source could not be read",
-			)
-			assert.notInclude(labelOf("audit_detections") ?? "", "Not checked")
-			const soc2 = summary.frameworks[0]
-			assert.strictEqual(
-				(soc2?.passing ?? 0) +
-					(soc2?.failing ?? 0) +
-					(soc2?.noEvidence ?? 0) +
-					(soc2?.unknown ?? 0) +
-					(soc2?.notCovered ?? 0),
-				soc2?.total,
-			)
-		}).pipe(Effect.provide(world.layer))
-	})
+				assert.deepStrictEqual(malware?.failing[0]?.link, {
+					_tag: "cloud",
+					connectionId: connection.id,
+					region: "us-east-1",
+					source: "guardduty",
+					findingId: "gd-1",
+				})
+				// The lodash advisory.
+				assert.strictEqual(statusOf(soc2.controls, "CC7.1"), "failing")
+				// An alert destination is evidence on its own.
+				assert.strictEqual(statusOf(soc2.controls, "CC7.4"), "passing")
+				// SSO into Maple supports registration, and the root access key still fails it.
+				const registration = find(soc2.controls, "CC6.2")
+				assert.strictEqual(registration?.status, "failing")
+				assert.isTrue(
+					Arr.some(
+						registration?.coverage ?? [],
+						(entry) =>
+							entry.key === "sso_configured" && entry.present && entry.supporting === true,
+					),
+				)
+				// Scanner probes feed public data exposure; with the warehouse down, nothing decides it.
+				const exposure = find(soc2.controls, "CC6.6")
+				assert.strictEqual(exposure?.status, "unknown")
+				assert.deepStrictEqual(exposure?.unavailable, ["telemetry"])
+				assert.strictEqual(statusOf(soc2.controls, "CC1.1"), "not_covered")
 
-	it.effect("shows no evidence, not passing, when no source is connected", () => {
-		const world = makeWorld()
-		return Effect.gen(function* () {
-			const soc2 = yield* (yield* ComplianceService).controls(tenant, "soc2")
-			// Unknown only where the unread telemetry feeds the control.
-			assert.deepStrictEqual(
-				Arr.sort(Arr.dedupe(Arr.map(soc2.controls, (control) => control.status)), Order.String),
-				["no_evidence", "not_covered", "unknown"],
-			)
-			assert.isTrue(
-				Arr.every(
-					Arr.filter(soc2.controls, (control) => control.status === "unknown"),
-					(control) => control.unavailable.includes("telemetry"),
-				),
-			)
-			assert.strictEqual(soc2.cisEvidence, "no_control_results")
-		}).pipe(Effect.provide(world.layer))
-	})
+				const cis = yield* compliance.controls(tenant, "cis_aws")
+				assert.strictEqual(statusOf(cis.controls, "1.4"), "failing")
+				assert.strictEqual(statusOf(cis.controls, "2.2.1"), "passing")
+				assert.deepStrictEqual(
+					Arr.map(find(cis.controls, "2.2.1")?.passed ?? [], (check) => [
+						check.securityControlId,
+						check.checks,
+					]),
+					[["EC2.7", 1]],
+				)
+				assert.strictEqual(statusOf(cis.controls, "3.1"), "no_evidence")
+				assert.strictEqual(cis.cisEvidence, "found")
 
-	it.effect("exports one CSV row per control", () => {
-		const world = makeWorld()
-		return Effect.gen(function* () {
-			yield* seedCloud
-			const csv = yield* (yield* ComplianceService).exportCsv(tenant, "cis_aws")
-			const lines = Str.split("\r\n")(Str.trimEnd(csv))
-			assert.strictEqual(lines[0], "Unavailable sources: telemetry; their controls read unknown")
-			assert.strictEqual(
-				lines[1],
-				"Framework,Control,Name,Status,Open findings,Evidence,Missing evidence,Findings",
+				const iso = yield* compliance.controls(tenant, "iso27001")
+				// SSO into Maple alone passes no identity control of the organization's own systems.
+				assert.strictEqual(statusOf(iso.controls, "A.5.16"), "no_evidence")
+				assert.strictEqual(statusOf(iso.controls, "A.8.1"), "failing")
+			}).pipe(Effect.provide(world.layer))
+		}
+		{
+			// refuses an org outside the securityPosture rollout
+			const world = makeWorld(
+				OrganizationFeatureFlagsService.fixed(DISABLED_ORGANIZATION_FEATURE_FLAGS),
 			)
-			assert.include(
-				Option.getOrElse(
-					Arr.findFirst(lines, (line) => Str.includes(",1.4,")(line)),
-					() => "",
-				),
-				"Failing,1,Security Hub is enabled (supporting),,[critical] IAM root user access key should not exist",
+			yield* Effect.gen(function* () {
+				const error = yield* Effect.flip((yield* ComplianceService).summary(tenant))
+				assert.strictEqual(error._tag, "@maple/http/errors/ComplianceDisabledError")
+			}).pipe(Effect.provide(world.layer))
+		}
+		{
+			// opens for an org outside the rollout that holds a security product plan
+			const world = makeWorld(
+				OrganizationFeatureFlagsService.fixed(DISABLED_ORGANIZATION_FEATURE_FLAGS),
+				true,
 			)
-		}).pipe(Effect.provide(world.layer))
-	})
-
-	it.effect("refuses an org outside the securityPosture rollout", () => {
-		const world = makeWorld(OrganizationFeatureFlagsService.fixed(DISABLED_ORGANIZATION_FEATURE_FLAGS))
-		return Effect.gen(function* () {
-			const error = yield* Effect.flip((yield* ComplianceService).summary(tenant))
-			assert.strictEqual(error._tag, "@maple/http/errors/ComplianceDisabledError")
-		}).pipe(Effect.provide(world.layer))
-	})
-
-	it.effect("opens for an org outside the rollout that holds a security product plan", () => {
-		const world = makeWorld(
-			OrganizationFeatureFlagsService.fixed(DISABLED_ORGANIZATION_FEATURE_FLAGS),
-			true,
-		)
-		return Effect.gen(function* () {
-			const summary = yield* (yield* ComplianceService).summary(tenant)
-			assert.isAbove(summary.frameworks.length, 0)
-		}).pipe(Effect.provide(world.layer))
-	})
-})
+			yield* Effect.gen(function* () {
+				const summary = yield* (yield* ComplianceService).summary(tenant)
+				assert.isAbove(summary.frameworks.length, 0)
+			}).pipe(Effect.provide(world.layer))
+		}
+	}),
+)

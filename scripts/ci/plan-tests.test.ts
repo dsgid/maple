@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import {
+	affectedTargets,
 	affectedWorkspaces,
 	discoverWorkspaces,
 	MAX_LANES,
@@ -55,8 +56,28 @@ describe("plan", () => {
 		expect(grown.length).toBeLessThanOrEqual(MAX_LANES)
 	})
 
+	test("sizes regular lanes without opt-in warehouse suites but counts mixed files", () => {
+		const backend = {
+			name: "@maple/backend",
+			directory: "packages/backend",
+			dependencies: [],
+			testScript: "vitest run",
+			browser: false,
+		}
+		const suites = suitesOf(
+			[backend],
+			[
+				"packages/backend/src/warehouse.clickhouse.e2e.test.ts",
+				"packages/backend/src/warehouse.tinybird.e2e.test.ts",
+				"packages/backend/src/warehouse.test.ts",
+				"packages/backend/src/telemetry.http.test.ts",
+			],
+		)
+		expect(suites[0]?.files).toBe(2)
+	})
+
 	test("shards a new large workspace and ignores input order", () => {
-		const suites = [suite("@new/tests", 500), suite("@new/empty", 0)]
+		const suites = [suite("@new/tests", 700), suite("@new/empty", 0)]
 		expectCoverage(suites)
 		expect(plan(suites)).toEqual(plan(suites.toReversed()))
 	})
@@ -73,7 +94,7 @@ describe("plan", () => {
 	})
 
 	test("refuses a matrix past GitHub's job limit", () => {
-		expect(() => plan([suite("huge", 100_000)])).toThrow(String(MAX_LANES))
+		expect(() => plan([suite("huge", 200_000)])).toThrow(String(MAX_LANES))
 	})
 
 	test("installs a browser on every lane that holds a browser suite", () => {
@@ -121,6 +142,21 @@ describe("affectedWorkspaces", () => {
 		expect(affected(["apps/web/src/app.tsx"])).toEqual(["web"])
 	})
 
+	test("keeps test cases local while following declared readers and shared helpers", () => {
+		const entry = "packages/sdk/src/client.test.ts"
+		expect(affected([entry])).toEqual(["sdk"])
+		expect(affectedWorkspaces(workspaces, [entry], [["domain", "packages/sdk/src/**"]])).toEqual(
+			new Set(["sdk", "domain"]),
+		)
+		expect(affected([entry, "packages/sdk/src/test-support.ts"])).toEqual(["api", "domain", "sdk", "web"])
+		expect(affected(["packages/domain/src/range.test.ts", "packages/sdk/src/index.ts"])).toEqual([
+			"api",
+			"domain",
+			"sdk",
+			"web",
+		])
+	})
+
 	test("does not confuse a workspace with one whose path it prefixes", () => {
 		expect(affected(["apps/docs-site/src/a.ts"])).toEqual(["docs-site"])
 	})
@@ -138,5 +174,26 @@ describe("affectedWorkspaces", () => {
 	test("ignores docs/ and root markdown, but not markdown a workspace owns", () => {
 		expect(affected(["docs/ci-performance.md", "README.md"])).toEqual([])
 		expect(affected(["apps/web/content/page.md"])).toEqual(["web"])
+	})
+
+	test("computes non-Vitest CI targets from the affected workspace set", () => {
+		expect(affectedTargets(undefined)).toEqual({ cli: true, workers: true })
+		expect(affectedTargets(new Set(["@maple/backend", "@maple/api"]))).toEqual({
+			cli: false,
+			workers: true,
+		})
+		expect(affectedTargets(new Set(["@maple/web"]))).toEqual({ cli: false, workers: false })
+		expect(affectedTargets(new Set(["@maple/local-ui"]))).toEqual({ cli: true, workers: false })
+	})
+
+	test("db and backend edits do not fan out into web or the native CLI", async () => {
+		const files = await trackedFiles()
+		const workspaces = await discoverWorkspaces(files)
+		const dbAffected = affectedWorkspaces(workspaces, ["packages/db/src/tables/vcs.ts"], [])
+		expect(dbAffected).toBeDefined()
+		expect(dbAffected?.has("@maple/web")).toBe(false)
+		expect(affectedTargets(dbAffected)).toEqual({ cli: false, workers: true })
+		const webAffected = affectedWorkspaces(workspaces, ["apps/web/src/boot.ts"], [])
+		expect(affectedTargets(webAffected)).toEqual({ cli: false, workers: false })
 	})
 })

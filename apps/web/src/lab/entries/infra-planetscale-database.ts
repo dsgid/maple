@@ -1,18 +1,16 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Component } from "@effect/ui"
-import { Array as Arr, Option } from "effect"
-import { defineNativePage } from "../../native/island"
-import { planetscaleDatabasePageSpec } from "../../native/pages/infra-integrations/planetscale-db"
+import { Component } from "effect/ui"
+import { Number as Num, Array as Arr, Option } from "effect"
+import { defineNativePage } from "../../island"
+import { planetscaleDatabasePageSpec } from "../../pages/infra-integrations/planetscale-db"
 import {
 	branchStat,
 	DATABASE_STATES,
 	type DatabaseAnswers,
 	DB,
-} from "../../native/pages/infra-integrations/planetscale-db/fixture-data"
-import { databaseIslandLayers } from "../../native/pages/infra-integrations/planetscale-db/fixtures"
-import { PlanetscaleDatabasePageNoDeps } from "../../native/pages/infra-integrations/planetscale-db/PlanetscaleDatabasePage"
-import { database, inventory } from "../../native/pages/infra-integrations/planetscale-list/fixture-data"
+} from "../../pages/infra-integrations/planetscale-db/fixture-data"
+import { databaseIslandLayers } from "../../pages/infra-integrations/planetscale-db/fixtures"
+import { PlanetscaleDatabasePageNoDeps } from "../../pages/infra-integrations/planetscale-db/PlanetscaleDatabasePage"
+import { database, inventory } from "../../pages/infra-integrations/planetscale-list/fixture-data"
 import { AppRoute } from "../../route"
 import { nativeShellLab } from "../native-shell-lab"
 
@@ -48,7 +46,13 @@ const BRANCHES = Arr.makeBy(12, (index) =>
 const WORST: DatabaseAnswers = {
 	databases: { ok: inventory([database(DB, "postgresql", "ap-southeast-2", "ready", BRANCHES)]) },
 	branchStats: {
-		ok: Arr.map(BRANCHES, (branch, index) => branchStat(branch, 120 - index * 9, 50 + index * 4)),
+		ok: Arr.map(BRANCHES, (branch, index) =>
+			branchStat(
+				branch,
+				Num.subtract(120, Num.multiply(index, 9)),
+				Num.sum(50, Num.multiply(index, 4)),
+			),
+		),
 	},
 }
 

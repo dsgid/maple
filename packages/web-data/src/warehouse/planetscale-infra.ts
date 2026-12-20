@@ -1,16 +1,10 @@
-import { Clock, Effect, Schema, Array as Arr } from "effect"
+import { DateTime, Number as Num, Clock, Effect, Schema, Array as Arr } from "effect"
 import { PlanetScaleInfraTimeseriesRequest } from "@maple/domain/http"
-import { MapleInternalHttp } from "./warehouse-services"
 import { MapleApiV2Http } from "./warehouse-services"
-import {
-	WarehouseDateTimeString,
-	decodeInput,
-	runWarehouseQuery,
-	wireString,
-	runWarehouseQueryV2,
-} from "./effect-utils"
+import { WarehouseDateTimeString, decodeInput, wireString, runWarehouseQueryV2 } from "./effect-utils"
+import { runInternalHttp } from "./internal-http"
+import { default24hTimeRange as defaultTimeRange } from "./timeseries-utils"
 
-import { formatWarehouseDateTime } from "@maple/query-engine"
 /**
  * /infra/planetscale data access. The fleet view composes the polled inventory
  * (integrations `planetscaleDatabases`) with the service-map stat rollups; the
@@ -38,15 +32,8 @@ const GetPlanetScaleInfraTimeseriesInputSchema = Schema.Struct({
 
 export type GetPlanetScaleInfraTimeseriesInput = (typeof GetPlanetScaleInfraTimeseriesInputSchema)["Encoded"]
 
-const defaultTimeRange = (nowMillis: number) => {
-	return {
-		startTime: formatWarehouseDateTime(nowMillis - 24 * 60 * 60 * 1000),
-		endTime: formatWarehouseDateTime(nowMillis),
-	}
-}
-
 /** The v2 wire format is ISO-8601; every caller in here still speaks epoch ms. */
-const toIso = (epochMs: number) => new Date(epochMs).toISOString()
+const toIso = (epochMs: number) => DateTime.formatIso(DateTime.makeUnsafe(epochMs))
 
 /**
  * One lifecycle event, in the camelCase/epoch-ms shape the infra components
@@ -129,7 +116,7 @@ export const getPlanetScaleQueryInsights = Effect.fn("Integrations.getPlanetScal
 			statementType: row.statement_type,
 			queryCount: row.query_count,
 			errorCount: row.error_count,
-			errorRate: row.query_count > 0 ? row.error_count / row.query_count : 0,
+			errorRate: row.query_count > 0 ? Num.divideUnsafe(row.error_count, row.query_count) : 0,
 			totalDurationMillis: row.total_duration_millis,
 			timePerQueryMillis: row.time_per_query_millis,
 			p50LatencyMillis: row.p50_latency_millis,
@@ -205,18 +192,15 @@ export const getPlanetScaleInfraTimeseries = Effect.fn("QueryEngine.getPlanetSca
 		const now = yield* Clock.currentTimeMillis
 		const fallback = defaultTimeRange(now)
 
-		const result = yield* runWarehouseQuery("planetscaleInfraTimeseries", () =>
-			Effect.gen(function* () {
-				const client = yield* MapleInternalHttp
-				return yield* client.queryEngine.planetscaleInfraTimeseries({
-					payload: new PlanetScaleInfraTimeseriesRequest({
-						startTime: input.startTime ?? fallback.startTime,
-						endTime: input.endTime ?? fallback.endTime,
-						bucketSeconds: input.bucketSeconds,
-						database: input.database,
-						...(!(input.branch === undefined) ? { branch: input.branch } : undefined),
-					}),
-				})
+		const result = yield* runInternalHttp("planetscaleInfraTimeseries", (client) =>
+			client.queryEngine.planetscaleInfraTimeseries({
+				payload: new PlanetScaleInfraTimeseriesRequest({
+					startTime: input.startTime ?? fallback.startTime,
+					endTime: input.endTime ?? fallback.endTime,
+					bucketSeconds: input.bucketSeconds,
+					database: input.database,
+					...(!(input.branch === undefined) ? { branch: input.branch } : undefined),
+				}),
 			}),
 		)
 

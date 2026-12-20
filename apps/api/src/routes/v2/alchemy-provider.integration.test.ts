@@ -1,3 +1,4 @@
+import { OrganizationFeatureFlagsService } from "@maple/backend/services/org/OrganizationFeatureFlagsService"
 import { OrgProductService } from "@maple/backend/services/org/OrgProductService"
 import { LiveActivitiesService } from "@maple/backend/services/push/LiveActivitiesService"
 import { MobileDevicesService } from "@maple/backend/services/push/MobileDevicesService"
@@ -13,7 +14,7 @@ import { ChatAlertPoster } from "@maple/backend/services/alerts/ChatAlertPoster"
  * with the package's own HTTP client routed at the in-process web handler
  * via a custom `fetch`.
  */
-import { afterEach, describe, expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { Clock, ConfigProvider, Context, Effect, Layer, ManagedRuntime, Redacted, Schema } from "effect"
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http"
 import { HttpApi, HttpApiBuilder } from "effect/http-api"
@@ -36,7 +37,7 @@ import { MapleEnvironment } from "../../../../../packages/alchemy-maple/src/Mapl
 import { CacheBackendLive } from "@maple/backend/platform/CacheBackendLive"
 import { EmailService } from "@maple/backend/platform/EmailService"
 import { EnvTestLive } from "@maple/backend/testing/env-test-support"
-import { cleanupTestDbs, createTestDb, type TestDb } from "@maple/backend/testing/test-pglite"
+import { useFreshTestDb } from "@maple/backend/testing/test-pglite"
 
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
 import { ApiAuthorizationV2Live } from "@maple/backend/services/auth/ApiAuthorizationV2Live"
@@ -51,12 +52,13 @@ import { AnomalyAlertSource } from "@maple/backend/services/alerts/anomaly/Anoma
 import { SloAlertSource } from "@maple/backend/services/slos/SloAlertSource"
 import { AuditTrailService } from "@maple/backend/services/audit-trail/AuditTrailService"
 import { CostBudgetSource } from "@maple/backend/services/cost/CostBudgetSource"
+import { AlertDestinationDelivery } from "@maple/backend/services/alerts/AlertDestinationDelivery"
 import { AlertDestinationsService } from "@maple/backend/services/alerts/AlertDestinationsService"
 import { AlertReadModelsService } from "@maple/backend/services/alerts/AlertReadModelsService"
 import { AlertRulesService } from "@maple/backend/services/alerts/AlertRulesService"
 import { LinearOAuthService } from "@maple/backend/services/auth/LinearOAuthService"
 import { LinearIssueTracker } from "@maple/backend/services/alerts/LinearIssueTracker"
-import { OrgClickHouseSettingsService } from "@maple/backend/services/org/OrgClickHouseSettingsService"
+import { OrgClickHouseRuntimeConfig } from "@maple/backend/services/org/OrgClickHouseRuntimeConfig"
 import { OrgMembersService } from "@maple/backend/services/org/OrgMembersService"
 import { QueryEngineService } from "@maple/backend/services/warehouse/QueryEngineService"
 import { V2TransportErrorBoundaryLive } from "./error-envelope"
@@ -77,8 +79,7 @@ import { InvestigationStarter } from "@maple/backend/services/errors/Investigati
 import { SloReadService } from "@maple/backend/services/slos/SloReadService"
 import { PromqlQueryService } from "@maple/backend/services/promql/PromqlQueryService"
 
-const createdDbs: TestDb[] = []
-afterEach(() => cleanupTestDbs(createdDbs))
+const freshDb = useFreshTestDb()
 
 const testConfig = () =>
 	ConfigProvider.layer(
@@ -109,7 +110,7 @@ const warehouseStub = makeWarehouseServiceStub({
 const session = noopSession
 
 const makeHarness = () => {
-	const testDb = createTestDb(createdDbs)
+	const testDb = freshDb()
 	const configLive = testConfig()
 	const envLive = EnvTestLive.pipe(Layer.provide(configLive))
 	const orgProductLive = OrgProductService.layer.pipe(Layer.provide(envLive))
@@ -149,8 +150,18 @@ const makeHarness = () => {
 	const investigationsLive = InvestigationService.layer.pipe(
 		Layer.provide(Layer.mergeAll(envLive, testDb.layer)),
 	)
-	const orgChSettingsLive = OrgClickHouseSettingsService.layer.pipe(
+	const orgChSettingsLive = OrgClickHouseRuntimeConfig.layer.pipe(
 		Layer.provide(Layer.mergeAll(envLive, testDb.layer, edgeCacheLive)),
+	)
+	const destinationDeliveryLive = Layer.effect(
+		AlertDestinationDelivery,
+		AlertDestinationDelivery.make,
+	).pipe(
+		Layer.provide(FetchHttpClient.layer),
+		Layer.provide(ChatAlertPoster.layer),
+		Layer.provide(
+			Layer.mergeAll(envLive, testDb.layer, runtimeLive, linearIssuesLive, emailLive, orgProductLive),
+		),
 	)
 	const alertDestinationsLive = Layer.effect(AlertDestinationsService, AlertDestinationsService.make).pipe(
 		Layer.provide(FetchHttpClient.layer),
@@ -161,10 +172,8 @@ const makeHarness = () => {
 				testDb.layer,
 				runtimeLive,
 				linearOAuthLive,
-				linearIssuesLive,
-				emailLive,
-				orgProductLive,
 				orgMembersLive,
+				destinationDeliveryLive,
 			),
 		),
 	)
@@ -186,7 +195,7 @@ const makeHarness = () => {
 		),
 	)
 	const alertsLive = Layer.effect(AlertsService, AlertsService.make).pipe(
-		Layer.provide(InvestigationStarter.layer),
+		Layer.provide(Layer.mergeAll(InvestigationStarter.layer, OrganizationFeatureFlagsService.allEnabled)),
 		Layer.provide(FetchHttpClient.layer),
 		Layer.provide(ChatAlertPoster.layer),
 		Layer.provide(mobilePushLive),
@@ -197,9 +206,8 @@ const makeHarness = () => {
 				queryEngineLive,
 				warehouseLive,
 				runtimeLive,
+				destinationDeliveryLive,
 				linearOAuthLive,
-				linearIssuesLive,
-				emailLive,
 				orgProductLive,
 				orgMembersLive,
 				orgChSettingsLive,

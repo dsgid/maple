@@ -320,8 +320,9 @@ and routes are handed out.
 1. Open `http://localhost:3471` (or `https://web.localhost` with portless).
 2. Sign in (self-hosted root password or Clerk test user).
 3. Send test OTLP to `http://localhost:3474/v1/traces` (or your ingest port) with a
-   well-formed ingest key, or rely on static-key mode (any `maple_pk_*` key resolves to
-   `MAPLE_ORG_ID_OVERRIDE`).
+   well-formed ingest key, or rely on static-key mode (any `maple_pk_<body>` key resolves to
+   `MAPLE_ORG_ID_OVERRIDE`; the body must be non-empty `[A-Za-z0-9_-]` and the whole key at
+   most 256 bytes, e.g. `maple_pk_local_dev_key`).
 4. Confirm data in the traces/logs UI after the collector batch flushes (~seconds).
 
 Health checks:
@@ -340,16 +341,87 @@ bun run format   # oxfmt + oxlint --fix
 
 Vitest uses embedded PGlite — no Docker Postgres required for unit tests.
 
+### Reviewing Effect services
+
+Run the read-only audit from the repository root. It uses `tsrs` to resolve declarations and
+imports, then builds a directed graph with `effect/Graph`. It runs under Node without starting
+Maple or connecting to a database.
+
+```bash
+bun run audit:effect
+bun run audit:effect --score
+dir=$(mktemp -d)
+bun run audit:effect --score --json > "$dir/maple-score.json"
+bun run audit:effect --score --baseline "$dir/maple-score.json"
+bun run audit:effect --serve
+bun run audit:effect --graph split --json
+bun run audit:effect --graph writes --search ScrapeTargets --json
+bun run audit:effect --graph cross --from backend/auth --to backend/alerts --json
+bun run audit:effect --focus AlertFlowRunner --json
+bun run audit:effect --tree ErrorsService
+bun run audit:effect --json > /tmp/maple-effect.json
+bun run audit:effect --html > /tmp/maple-effect.html
+bun test scripts/effect-audit.test.ts
+```
+
+Use `--score` (optionally with `--json` and `--limit`) for a deterministic architecture score, action signal (`continue`, `review`, or `stop`), ranked reasons with source locations, and explicit stopping-rule checks. It keeps strict guardrail violations (`hard`), advisory boundary pressure (`advisory`), and scan coverage uncertainty (`coverage`) separate, and exempts same-domain collaborators, shared/owner-mediated table writes, and cohesive/no-direct-write coordinators. Pass `--baseline <path>` (a saved `--score --json` or `--json` snapshot) after a change to verify improvements without masking regressions across hard finding identities, cross-domain writers, sprawl severity, unattributed writes, or `Layer.provide` shifts.
+
+Open the [local node graph](http://127.0.0.1:4545/#nodes) with `--serve`. Use **Rescan** after
+editing services. Restart the server after changing the scanner. The CLI scans on every run.
+Use `--graph split` to explore services with eight dependencies or a 900-line factory, and
+`--graph issues` to see the stricter audit findings. For a service of interest, `--focus` includes
+its neighbors, access sites, external consumers and writes. The [architecture review](docs/effect-architecture-plan.md)
+shows which dependencies changed and how to verify the boundaries.
+
+Open the exported HTML file in a browser to explore the codebase offline. The map includes paths from
+`git ls-files` plus local files in the TypeScript audit. Without a Git inventory it shows only
+scanned files. Size tiles by file count, Effect keys, service reads or findings. Select a folder
+to drill down. Counts use the declaration, read or finding location. A dash means that the
+audit scanned no files under that path.
+
+Select a key, read or finding to open the service graph. Follow callers and dependencies, or
+search by name or `file#name`. Reads and Writes show source locations for the selected key.
+The graph's Findings tab covers the whole workspace. Use `--html --tree ErrorsService` to open
+the report directly on a particular service. The report includes repository paths, service keys
+and audit metadata, so keep it private if those are sensitive.
+
+To test the generated report offline, install Chromium once with `bun run playwright install chromium`
+and run `bun test scripts/effect-audit.browser.test.ts`.
+
+Use `--graph writes` to see which services change the same table. Search by table or service.
+Follow the write locations to distinguish intentional collaboration from competing writes.
+The scanner recognizes ORM mutations, static Postgres mutations in `Orm.sql` and calls to
+top-level helpers. The JSON report lists the limits of this analysis in `limitations`.
+
+The report points to route, handler and MCP code that accesses storage directly, repositories
+that depend on services, overlapping writes to Maple tables, and dependency cycles. It recognizes
+repository names ending in `Repository`, `Repo` or `Store`. The split check flags 10 or more distinct
+keys accessed or a factory spanning at least 1,000 lines. These are review prompts. Findings leave
+the exit code at zero.
+
+The audit scans TypeScript in `apps/*/src`, `packages/*/src` and `lib/*/src` with the exclusions in
+`tsconfig.effect-audit.json`. It follows literal-key `Context.Service` and `Context.Reference`
+declarations, their `make` factories and explicit `Layer.effect` and `Layer.succeed` implementations.
+Reads include service keys passed directly to `Effect.map` and `Effect.flatMap`, as well as
+`yield*`, `.use` and `Effect.serviceOption`. The tree and split check count each distinct
+dependency once. Use `path/to/file.ts#Name` for ambiguous names. JSON keeps individual access sites,
+including reads outside recognized factories in `consumers`. For each group of mutually reachable
+services the audit shows one example cycle. It also reports self-loops.
+
+The graph combines alternative implementations, optional reads and direct construction via `.make`.
+It can miss dependencies behind helpers, dynamic keys and app-specific import aliases. Check the
+runtime wiring before acting on a finding.
+
 ## Troubleshooting
 
-| Symptom                  | Check                                                                                      |
-| ------------------------ | ------------------------------------------------------------------------------------------ |
-| API fails on startup     | Missing `MAPLE_INGEST_KEY_*`, `MAPLE_ROOT_PASSWORD`, or `TINYBIRD_*`                       |
-| Ingest 401 on OTLP       | Static key store: use `maple_pk_…` prefix; postgres store: seed keys via API               |
-| Empty traces UI          | ClickHouse schema applied? Collector running? `INGEST_WRITE_MODE=forward`?                 |
-| API DB errors            | `docker compose … up -d postgres` + `bun run db:migrate:local`                             |
-| Ingest/API HMAC mismatch | `MAPLE_INGEST_KEY_LOOKUP_HMAC_KEY` must be identical; compare startup fingerprints in logs |
-| Chat MCP tools fail      | `INTERNAL_SERVICE_TOKEN` mismatch or API not running                                       |
+| Symptom                  | Check                                                                                               |
+| ------------------------ | --------------------------------------------------------------------------------------------------- |
+| API fails on startup     | Missing `MAPLE_INGEST_KEY_*`, `MAPLE_ROOT_PASSWORD`, or `TINYBIRD_*`                                |
+| Ingest 401 on OTLP       | Static key store: use `maple_pk_` plus a base64url body (no `.`); postgres store: seed keys via API |
+| Empty traces UI          | ClickHouse schema applied? Collector running? `INGEST_WRITE_MODE=forward`?                          |
+| API DB errors            | `docker compose … up -d postgres` + `bun run db:migrate:local`                                      |
+| Ingest/API HMAC mismatch | `MAPLE_INGEST_KEY_LOOKUP_HMAC_KEY` must be identical; compare startup fingerprints in logs          |
+| Chat MCP tools fail      | `INTERNAL_SERVICE_TOKEN` mismatch or API not running                                                |
 
 ## Further reading
 

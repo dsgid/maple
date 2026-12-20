@@ -1,9 +1,14 @@
-import { Array as Arr, Record as Rec } from "effect"
+import { Array as Arr, Option, Record as Rec } from "effect"
 import { type Model } from "./chart"
 import { ChartSpec, specCache, type TimeseriesAxisSpec } from "./chart-spec"
 import { resolveColor, type ThemeColors } from "./theme-colors"
 import { type RateBasis, SERIES_FALLBACK_COLOR, seriesColorTokens, seriesDefinitionsOf } from "./timeseries"
-import { hiddenChartKeys, type TimeseriesLegendInputs } from "./timeseries-legend"
+import {
+	focusedChartKey,
+	hiddenChartKeys,
+	type SeriesMark,
+	type TimeseriesLegendInputs,
+} from "./timeseries-legend"
 
 // The query-builder area chart with a hidden, bottom or right legend.
 // TODO(legend): the hoisted header legend is not ported.
@@ -12,13 +17,17 @@ import { hiddenChartKeys, type TimeseriesLegendInputs } from "./timeseries-legen
 export const AREA_CHART_TOKENS = [
 	"--border",
 	"--background",
+	"--foreground",
 	"var(--chart-1)",
 	"var(--chart-p50)",
 	"var(--chart-p95)",
 	"var(--chart-p99)",
+	"var(--severity-trace)",
+	"var(--severity-debug)",
 	"var(--severity-info)",
-	"var(--severity-error)",
 	"var(--severity-warn)",
+	"var(--severity-error)",
+	"var(--severity-fatal)",
 	"var(--muted-foreground)",
 ]
 
@@ -34,8 +43,17 @@ export interface AreaChartInputs {
 	readonly nowMs: number
 	readonly className?: string
 	readonly showTooltip?: boolean
-	/** `visible` under the plot, `right` beside it; otherwise the legend hoists (nothing here). */
-	readonly legend?: "hidden" | "visible" | "right"
+	/** `visible` under the plot, `top` above it, `right` beside it; otherwise the legend hoists (nothing here). */
+	readonly legend?: "hidden" | "visible" | "right" | "top"
+	/** Room above the plot for marker labels (`ChartSpec.QueryBuilderArea.marginTop`). */
+	readonly marginTop?: number | undefined
+	readonly legendClickAction?: "hide" | "isolate" | undefined
+	/** A mark beside each series' name in the compact legend, by the series' label. */
+	readonly seriesMarks?: Readonly<Record<string, SeriesMark>> | undefined
+	/** Optional compact secondary text beside each series' name (e.g. share "%"). */
+	readonly seriesSecondary?: Readonly<Record<string, string>> | undefined
+	/** Label shown in the tooltip heading for partial/in-flight buckets (defaults to "so far"). */
+	readonly partialBadge?: string | undefined
 	/** Lines instead of bands. */
 	readonly mark?: "area" | "line"
 	readonly stacked?: boolean
@@ -45,7 +63,7 @@ export interface AreaChartInputs {
 	readonly seriesStats?: boolean
 	/** Thresholds, log scale and soft bounds. */
 	readonly axis?: TimeseriesAxisSpec | undefined
-	/** Tooltip names by series key; the colour and legend still follow the key. */
+	/** Tooltip and legend names by series key; the colour and what a series hides by still follow the key. */
 	readonly seriesLabels?: Readonly<Record<string, string>> | undefined
 	/** Report the plot's geometry (`Chart.Model.plot`) for an overlay the page draws beside the chart. */
 	readonly reportPlot?: boolean
@@ -73,7 +91,10 @@ export const areaChartParts = (model: Model, inputs: AreaChartInputs) => {
 	const series = Arr.map(definitions, (definition) => ({
 		key: definition.chartKey,
 		label: definition.rawKey,
+		name: inputs.seriesLabels?.[definition.rawKey],
 		color: colors[definition.chartKey] ?? SERIES_FALLBACK_COLOR,
+		mark: inputs.seriesMarks?.[definition.rawKey],
+		secondary: inputs.seriesSecondary?.[definition.rawKey],
 	}))
 	const legend: TimeseriesLegendInputs = {
 		series,
@@ -84,7 +105,10 @@ export const areaChartParts = (model: Model, inputs: AreaChartInputs) => {
 		nowMs: inputs.nowMs,
 		legend: inputs.legend,
 		seriesStats: inputs.seriesStats === true,
+		clickAction: inputs.legendClickAction,
 	}
+	const focusedKey = focusedChartKey(model, definitions)
+	const foreground = resolveColor(inputs.theme, "--foreground", "")
 	const spec = areaSpec(inputs.data, {
 		colors,
 		hidden: hiddenChartKeys(model.hiddenKeys, definitions),
@@ -92,20 +116,51 @@ export const areaChartParts = (model: Model, inputs: AreaChartInputs) => {
 		chrome: {
 			border: resolveColor(inputs.theme, "--border"),
 			background: resolveColor(inputs.theme, "--background"),
+			...(foreground === "" ? undefined : { foreground }),
 		},
+		...(focusedKey === null ? undefined : { focusedKey }),
+		...Option.match(Option.fromUndefinedOr(inputs.partialBadge), {
+			onNone: () => undefined,
+			onSome: (partialBadge) => ({ partialBadge }),
+		}),
 		unit: inputs.unit ?? null,
-		...(inputs.rateBasis === undefined ? undefined : { rateBasis: inputs.rateBasis }),
+		...Option.match(Option.fromUndefinedOr(inputs.rateBasis), {
+			onNone: () => undefined,
+			onSome: (rateBasis) => ({ rateBasis }),
+		}),
 		timeZone: inputs.timeZone ?? null,
 		nowMs: inputs.nowMs,
 		containerWidth: model.containerWidth,
 		gradientPrefix: `qbArea-${inputs.chartId}`,
 		showTooltip: inputs.showTooltip ?? true,
-		...(inputs.mark === undefined ? undefined : { mark: inputs.mark }),
-		...(inputs.stacked === undefined ? undefined : { stacked: inputs.stacked }),
-		...(inputs.curveType === undefined ? undefined : { curve: inputs.curveType }),
-		...(inputs.showPoints === undefined ? undefined : { showPoints: inputs.showPoints }),
-		...(inputs.axis === undefined ? undefined : { axis: inputs.axis }),
-		...(inputs.seriesLabels === undefined ? undefined : { seriesLabels: inputs.seriesLabels }),
+		...Option.match(Option.fromUndefinedOr(inputs.mark), {
+			onNone: () => undefined,
+			onSome: (mark) => ({ mark }),
+		}),
+		...Option.match(Option.fromUndefinedOr(inputs.stacked), {
+			onNone: () => undefined,
+			onSome: (stacked) => ({ stacked }),
+		}),
+		...Option.match(Option.fromUndefinedOr(inputs.curveType), {
+			onNone: () => undefined,
+			onSome: (curveType) => ({ curve: curveType }),
+		}),
+		...Option.match(Option.fromUndefinedOr(inputs.showPoints), {
+			onNone: () => undefined,
+			onSome: (showPoints) => ({ showPoints }),
+		}),
+		...Option.match(Option.fromUndefinedOr(inputs.axis), {
+			onNone: () => undefined,
+			onSome: (axis) => ({ axis }),
+		}),
+		...Option.match(Option.fromUndefinedOr(inputs.seriesLabels), {
+			onNone: () => undefined,
+			onSome: (seriesLabels) => ({ seriesLabels }),
+		}),
+		...Option.match(Option.fromUndefinedOr(inputs.marginTop), {
+			onNone: () => undefined,
+			onSome: (marginTop) => ({ marginTop }),
+		}),
 	})
 	return { legend, spec }
 }

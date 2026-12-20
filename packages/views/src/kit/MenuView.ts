@@ -1,19 +1,17 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, Option } from "effect"
+import { Number as Num, Array as Arr, Option } from "effect"
 import {
 	dropdownMenuContentStyles,
 	dropdownMenuPositionerStyles,
 	dropdownMenuSubContentStyles,
-} from "../ui/dropdown-menu.styles"
-import type { ItemRef } from "../ui/menu.helpers"
-import { itemTooltipId, itemTooltipTriggerId } from "../ui/menu.helpers"
-import { popupId, portalId, triggerId } from "../ui/overlay/popup-state.helpers"
-import type { Side } from "../ui/overlay/position"
-import { SR_ONLY_STYLE } from "../ui/overlay/transition.helpers"
+} from "./dropdown-menu.styles"
+import type { ItemRef } from "./menu.helpers"
+import { itemTooltipId, itemTooltipTriggerId } from "./menu.helpers"
+import { popupId, portalId, triggerId } from "./overlay/popup-state.helpers"
+import type { Side } from "./overlay/position"
+import { SR_ONLY_STYLE } from "./overlay/transition.helpers"
 import {
 	MenuCheckableItem,
 	MenuGroup,
@@ -222,7 +220,7 @@ const renderEntries = <M>(
 	entries: ReadonlyArray<MenuEntry<M>>,
 	start: number,
 ): ReadonlyArray<Content<M>> => {
-	const offsets = Arr.scan(entries, start, (index, entry) => index + countOf(entry))
+	const offsets = Arr.scan(entries, start, (index, entry) => Num.sum(index, countOf(entry)))
 	return Arr.map(entries, (entry, position) => renderEntry(ctx, entry, offsets[position] ?? start))
 }
 
@@ -255,7 +253,8 @@ const renderEntry = <M>(ctx: Ctx<M>, entry: MenuEntry<M>, index: number): Conten
 		case "Group": {
 			const labelId = `${id}-group-${index}`
 			const labelChildren =
-				entry.labelContent ?? (entry.label === undefined ? undefined : [entry.label])
+				entry.labelContent ??
+				Option.getOrUndefined(Option.map(Option.fromUndefinedOr(entry.label), (label) => [label]))
 			return MenuGroup(h, labelChildren === undefined ? undefined : labelId, [
 				labelChildren !== undefined && MenuLabel(h, { id: labelId }, labelChildren),
 				...renderEntries(ctx, entry.entries, index),
@@ -294,8 +293,8 @@ const renderEntry = <M>(ctx: Ctx<M>, entry: MenuEntry<M>, index: number): Conten
 						MenuCheckableItem(
 							h,
 							{
-								id: itemId(id, index + offset),
-								isHighlighted: menu.highlighted === index + offset,
+								id: itemId(id, Num.sum(index, offset)),
+								isHighlighted: menu.highlighted === Num.sum(index, offset),
 								kind: "radio",
 								isChecked: item.isChecked,
 							},
@@ -305,7 +304,7 @@ const renderEntry = <M>(ctx: Ctx<M>, entry: MenuEntry<M>, index: number): Conten
 									h.span.class("text-muted-foreground text-3xs").children(item.hint),
 							],
 						),
-						index + offset,
+						Num.sum(index, offset),
 						{ kind: "Radio", value: item.value },
 					),
 				),

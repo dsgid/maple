@@ -1,5 +1,3 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /** The root's pure steps: history tracking and what the open page reads from the root. */
 import type { LoadFailure } from "@maple/views/data/load-failure"
 import {
@@ -7,10 +5,10 @@ import {
 	type TelemetrySignalKind,
 	UNKNOWN_PRESENCE,
 } from "@maple/views/data/signal-presence"
-import { Array as Arr, Option, Record as Rec } from "effect"
+import { Number as Num, Array as Arr, Option, Record as Rec } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import type { PresenceResult } from "../data/signal-presence"
-import type { NativeContext } from "../native/context"
+import type { NativeContext } from "../context"
 import { parseLocation } from "../route"
 import type { RootModel, RootProps } from "./model"
 
@@ -24,7 +22,7 @@ export const trackVisit = (
 	isReplacing: boolean,
 ): ReadonlyArray<string> => {
 	if (isReplacing) return [...visited.slice(0, -1), hash]
-	if (visited.length > 1 && visited[visited.length - 2] === hash) return visited.slice(0, -1)
+	if (visited.length > 1 && visited[Num.subtract(visited.length, 2)] === hash) return visited.slice(0, -1)
 	return [...visited, hash]
 }
 

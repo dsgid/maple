@@ -3,7 +3,17 @@
  * preview them; creating, changing and deleting needs an engineer or admin, like the REST routes, since a
  * rule rewrites or discards the whole organization's incoming data.
  */
-import { Effect, Option, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+import {
+	DateTime,
+	BigInt as Big,
+	Number as Num,
+	Effect,
+	Option,
+	Schema,
+	Array as Arr,
+	Record as Rec,
+	String as Str,
+} from "effect"
 import { type IngestRuleRow } from "@maple/domain/mcp-outputs"
 import {
 	decodePublicId,
@@ -22,7 +32,6 @@ import {
 	type IngestRuleSpec,
 } from "@maple/domain/ingest-rules"
 import { IngestRuleValidationError, type SelfDescribingHttpError } from "@maple/domain/http"
-import type { ListLogsRow as ListLogsOutput } from "@maple/query-engine/ch"
 import type { OrgId } from "@maple/primitives"
 import { IngestRuleService } from "@maple/backend/services/org/IngestRuleService"
 import { provideWarehouseExecutorFromTenant } from "@maple/backend/services/warehouse/WarehouseQueryService"
@@ -32,6 +41,7 @@ import {
 	compileRules,
 	hasAttr,
 	logSampleToRecord,
+	REDACTED_KEYS,
 	spanSampleToRecord,
 	type AttrMap,
 	type AttrValue,
@@ -163,7 +173,7 @@ const sampleRecords = Effect.fnUntraced(function* (
 		...(service === undefined ? undefined : { service }),
 	}
 	if (signal === "logs") {
-		const result = yield* executor.query<ListLogsOutput>("list_logs", params, { profile: "list" })
+		const result = yield* executor.query("list_logs", params, { profile: "list" })
 		return yield* Effect.forEach(result.data, (row) =>
 			Effect.all({
 				logAttributes: parseAttributes(row.logAttributes),
@@ -171,14 +181,7 @@ const sampleRecords = Effect.fnUntraced(function* (
 			}).pipe(Effect.map((attributes) => logSampleToRecord({ ...row, ...attributes }))),
 		)
 	}
-	const result = yield* executor.query<{
-		readonly serviceName: string
-		readonly spanName: string
-		readonly statusCode: string
-		readonly traceId: string
-		readonly spanAttributes?: Record<string, string>
-		readonly resourceAttributes?: Record<string, string>
-	}>("span_search", params, { profile: "list" })
+	const result = yield* executor.query("span_search", params, { profile: "list" })
 	return Arr.map(result.data, (row) =>
 		spanSampleToRecord({
 			...row,
@@ -208,14 +211,18 @@ const sameValue = (left: AttrValue, right: AttrValue) =>
 
 /** `key -> after` for every top-level value a rule changed or added; the value before stays out of the transcript. */
 const changedValues = (before: RuleRecord, after: RuleRecord): ReadonlyArray<string> => {
+	// `maple.redacted.keys` only records what a Remove did; the `removed` lines already say it.
 	const diff = (scope: string, a: AttrMap, b: AttrMap) => [
 		...Arr.flatMap(Rec.toEntries(a), ([key, value]) => {
+			if (key === REDACTED_KEYS) return []
 			const next = hasAttr(b, key) ? b[key] : undefined
 			if (next === undefined) return [`${scope}${key}: removed`]
 			return sameValue(next, value) ? [] : [`${scope}${key} -> ${truncate(valueText(next), 60)}`]
 		}),
 		...Arr.flatMap(Rec.toEntries(b), ([key, value]) =>
-			hasAttr(a, key) ? [] : [`${scope}${key} = ${truncate(valueText(value), 60)}`],
+			hasAttr(a, key) || key === REDACTED_KEYS
+				? []
+				: [`${scope}${key} = ${truncate(valueText(value), 60)}`],
 		),
 	]
 	const severity =
@@ -224,7 +231,9 @@ const changedValues = (before: RuleRecord, after: RuleRecord): ReadonlyArray<str
 			: []
 	const time =
 		after.timeUnixNano !== undefined && after.timeUnixNano !== before.timeUnixNano
-			? [`time -> ${new Date(Number(after.timeUnixNano / 1_000_000n)).toISOString()}`]
+			? [
+					`time -> ${DateTime.formatIso(DateTime.makeUnsafe(Number(Big.divideUnsafe(after.timeUnixNano, 1_000_000n))))}`,
+				]
 			: []
 	const body =
 		before.body !== undefined && (after.body === undefined || !sameValue(before.body, after.body))
@@ -268,7 +277,9 @@ export const previewOver = (spec: IngestRuleSpec, records: ReadonlyArray<RuleRec
 	const outcomes = Arr.map(records, (record, index) => ({
 		record,
 		// Records without a trace id sample at random in the gateway; a fixed draw keeps answers stable.
-		outcome: applyRules(compiled, record, () => (((index * 0.618_033_988_75) % 1) + 1) % 1),
+		outcome: applyRules(compiled, record, () =>
+			Num.remainder(Num.increment(Num.remainder(Num.multiply(index, 0.618_033_988_75), 1)), 1),
+		),
 	}))
 	const dropped = Arr.filter(outcomes, ({ outcome }) => outcome._tag === "dropped")
 	const redacted = Arr.flatMap(outcomes, ({ record, outcome }) =>
@@ -284,10 +295,11 @@ export const previewOver = (spec: IngestRuleSpec, records: ReadonlyArray<RuleRec
 		sampled: records.length,
 		dropped: dropped.length,
 		redactedRecords: redacted.length,
-		redactedValues: Arr.reduce(
-			redacted,
-			0,
-			(total, { outcome }) => total + Arr.reduce([...outcome.redactions.values()], 0, (a, b) => a + b),
+		redactedValues: Arr.reduce(redacted, 0, (total, { outcome }) =>
+			Num.sum(
+				total,
+				Arr.reduce([...outcome.redactions.values()], 0, (a, b) => Num.sum(a, b)),
+			),
 		),
 		...(spec.action._tag === "parse" ? { parsed: parsed.length, parseFailed: failed.length } : undefined),
 		examples: [
@@ -390,6 +402,7 @@ export function registerIngestRuleTools(server: McpToolRegistrar) {
 			limit: P.limit({ default: 200, max: 500, noun: "sample records" }),
 		}),
 		aliases: { ...P.SERVICE_ALIASES, action: "rule_action" },
+		untrustedOutput: true,
 		hints: { readOnly: true, destructive: false, idempotent: true },
 		permission: "telemetry:read",
 		scopeFamily: "ingest_rules",

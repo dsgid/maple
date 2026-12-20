@@ -1,6 +1,6 @@
 ---
-title: "Trace LiteLLM agents and the LiteLLM Proxy with OpenTelemetry"
-description: "Send LiteLLM's model-call spans to Maple from the Python SDK or the LiteLLM Proxy, and add the agent and tool spans that group each conversation into one Agent Session."
+title: "Trace LiteLLM SDK & Proxy with OpenTelemetry"
+description: "Send LiteLLM Python SDK or Proxy spans to Maple with OpenTelemetry, plus agent and tool spans for one Agent Session per conversation."
 group: "AI Gateways"
 order: 3
 navLabel: "LiteLLM"
@@ -41,7 +41,7 @@ Point the exporter at Maple:
 
 ```bash
 export OTEL_EXPORTER_OTLP_ENDPOINT="https://ingest.maple.dev"
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer YOUR_INGEST_KEY"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20YOUR_INGEST_KEY"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
 ```
 
@@ -201,7 +201,7 @@ Set these in the proxy's environment:
 ```bash
 LITELLM_OTEL_V2=true
 OTEL_EXPORTER_OTLP_ENDPOINT=https://ingest.maple.dev
-OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer YOUR_INGEST_KEY"
+OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20YOUR_INGEST_KEY"
 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 OTEL_SERVICE_NAME=litellm-proxy
 OTEL_ENVIRONMENT_NAME=production
@@ -287,3 +287,4 @@ Run a conversation with two messages and a tool call, then open **Agent sessions
 
 - [Agent Sessions overview](/docs/agent-sessions/overview)
 - [LiteLLM: OpenTelemetry v2](https://docs.litellm.ai/docs/observability/opentelemetry_v2)
+- [All agent tracing guides](/docs/agent-tracing): compare supported frameworks, provider SDKs, and gateways.

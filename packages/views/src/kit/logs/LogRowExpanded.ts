@@ -1,12 +1,10 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { getSeverityColor } from "@maple/ui/lib/severity"
 import { stripAnsi } from "@maple/ui/lib/strip-ansi"
-import { Array as Arr, Option, String as Str } from "effect"
+import { Number as Num, Array as Arr, Option, String as Str } from "effect"
 import { capForDisplay, prettyJson } from "../../lib/display-text"
-import type { CopyStatus } from "../../ui/copy-button.helpers"
-import type { LogRecord } from "../../ui/logs/log-row-view"
+import type { CopyStatus } from "../copy-button.helpers"
+import type { LogRecord } from "./log-row-view"
 import { AttributesPanel, type AttributesPanelEvents } from "../attributes/AttributesPanel"
 import { CopyButtonView } from "../CopyButton"
 import { Icon } from "../Icon"
@@ -17,7 +15,7 @@ import { TruncationNote } from "./LogMessage"
 // An expanded log row (Effect UI), as `../../ui/logs/log-row-expanded`: the full body on a
 // severity-coloured edge, Details and JSON actions, then every attribute in its own panel.
 
-export { buildLogJsonPayload } from "../../ui/logs/log-row-expanded.helpers"
+export { buildLogJsonPayload } from "./log-row-expanded.helpers"
 
 /** Stack frames (`at …`, `File "…"`) read as context under the message line. */
 const FRAME = /^\s+(at |File "|from )/
@@ -81,7 +79,7 @@ export const LogRowExpanded = <M>(
 									.attr("class", FRAME.test(line) ? "text-muted-foreground" : undefined)
 									.children(
 										...HighlightedText(h, line, options.highlight),
-										index < lines.length - 1 ? "\n" : false,
+										index < Num.decrement(lines.length) ? "\n" : false,
 									),
 							),
 						),

@@ -6,12 +6,43 @@ import { formatDurationFromMs, toSecondTimestamp, untrustedText } from "../lib/f
 import * as P from "../lib/params"
 import { readHorizonDays } from "../lib/read-horizon"
 import { doc, type DocBlock } from "../lib/tool-doc"
-import { DateTime, Effect, Option, Schema, Array as Arr, Record as Rec, String as Str } from "effect"
+import {
+	Number as Num,
+	DateTime,
+	Effect,
+	Option,
+	Schema,
+	Array as Arr,
+	Record as Rec,
+	String as Str,
+} from "effect"
 import { hasAiSignal, renderAiSpan } from "../lib/render-ai-span"
+import {
+	MAX_LINKED_FROM,
+	MAX_NAME_CHARS,
+	boundLinkedFrom,
+	boundSpanEvents,
+	boundSpanLinks,
+	clipText,
+	droppedText,
+	eventBlocks,
+	flagsText,
+	infraNextCalls,
+	linkBlocks,
+	linkedFromBlocks,
+	oneIn,
+	spanInfraTargets,
+} from "../lib/span-detail-fields"
 import { InspectSpanOutput } from "@maple/domain/mcp-outputs"
 import { detectPlatform, type PlatformSummary } from "@maple/domain/cloud-platform"
 import { parseWarehouseDateTime } from "@maple/query-engine"
-import { spanDetail, type SpanDetailResult } from "@maple/query-engine/observability"
+import {
+	linkedFrom,
+	MIN_SAMPLED_RATE,
+	spanDetail,
+	spanFidelity,
+	type SpanDetailResult,
+} from "@maple/query-engine/observability"
 import { AI_SESSION_SPANS_MAX_SPANS, GetAiSessionSpansRequest, TraceIdHex } from "@maple/domain/http"
 import { AiSessionReadService } from "@maple/backend/services/ai-sessions/AiSessionReadService"
 import { padSessionWindow } from "@maple/agent-sessions"
@@ -38,6 +69,15 @@ export const spanDetailOutput = (result: SpanDetailResult) => {
 	const platform = result.found
 		? detectPlatform(result.spanAttributes, result.resourceAttributes)
 		: undefined
+	const scope = Option.filter(
+		Option.fromNullishOr(result.scope),
+		(value) => value.name !== "" || value.version !== "",
+	)
+	const sampleRate = Option.filter(
+		Option.fromNullishOr(result.sampleRate),
+		(rate) => rate > MIN_SAMPLED_RATE,
+	)
+	const infra = result.found ? spanInfraTargets(result.resourceAttributes) : []
 	return {
 		traceId: result.traceId,
 		spanId: result.spanId,
@@ -46,6 +86,17 @@ export const spanDetailOutput = (result: SpanDetailResult) => {
 		...(platform === undefined ? undefined : { platform }),
 		attributes: result.spanAttributes,
 		resourceAttributes: result.resourceAttributes,
+		...(result.events === undefined ? undefined : boundSpanEvents(result.events)),
+		...(result.links === undefined ? undefined : boundSpanLinks(result.links)),
+		...Option.match(scope, {
+			onNone: () => undefined,
+			onSome: ({ name, version }) => ({
+				scope: { name: clipText(name, MAX_NAME_CHARS), version: clipText(version, MAX_NAME_CHARS) },
+			}),
+		}),
+		...(Option.isSome(sampleRate) ? { sampleRate: sampleRate.value } : undefined),
+		...(result.found ? spanFidelity(result) : undefined),
+		...(infra.length === 0 ? undefined : { infra }),
 	}
 }
 
@@ -67,6 +118,20 @@ const spanBlocks = (output: Output): Array<DocBlock> => {
 			],
 			["Started", output.startTime],
 			["Status", status],
+			[
+				"Scope",
+				output.scope === undefined
+					? undefined
+					: untrustedText(Str.trim(`${output.scope.name} ${output.scope.version}`), 200),
+			],
+			[
+				"Sampled",
+				output.sampleRate === undefined
+					? undefined
+					: `${oneIn(output.sampleRate)}: this stored span stands for about ${Number(output.sampleRate.toFixed(2))} spans`,
+			],
+			["Flags", flagsText(output)],
+			["Dropped by SDK", droppedText(output)],
 		]),
 	]
 }
@@ -138,6 +203,49 @@ const attributeBlocks = (label: string, attrs: Output["attributes"]): Array<DocB
 	]
 }
 
+/** How many linked spans get their own next step. */
+const MAX_LINK_NEXT = 2
+
+const linkNextCalls = (output: Output) =>
+	Arr.map(Arr.take(output.links ?? [], MAX_LINK_NEXT), (link) =>
+		doc.next(
+			"inspect_span",
+			{ trace_id: link.traceId, span_id: link.spanId },
+			link.traceId === output.traceId
+				? "the span this one links to, in the same trace"
+				: "the span this one links to, in another trace",
+		),
+	)
+
+/**
+ * The spans that link to this one. An add-on to the span's own row: a store without the span
+ * links table, or a role that may not read it, leaves the section out instead of failing the tool.
+ */
+const spanLinkedFrom = Effect.fn("McpTool.inspectSpan.linkedFrom")(function* (
+	traceId: string,
+	spanId: string,
+	lookbackHours: number,
+) {
+	return yield* withTenantExecutor(
+		linkedFrom({ traceId, spanId, lookbackHours, limit: MAX_LINKED_FROM }),
+	).pipe(
+		Effect.map((result) => Option.some(boundLinkedFrom(result))),
+		Effect.tapError((error) => Effect.annotateCurrentSpan("maple.ai.linked_from_error", error._tag)),
+		Effect.orElseSucceed(() => Option.none<ReturnType<typeof boundLinkedFrom>>()),
+	)
+})
+
+const linkedFromNextCalls = (output: Output) =>
+	Arr.map(Arr.take(output.linkedFrom ?? [], MAX_LINK_NEXT), (link) =>
+		doc.next(
+			"inspect_span",
+			{ trace_id: link.traceId, span_id: link.spanId, timestamp: toSecondTimestamp(link.startTime) },
+			link.traceId === output.traceId
+				? "a span whose producer recorded a link to this one, in the same trace"
+				: "a span whose producer recorded a link to this one, in another trace",
+		),
+	)
+
 const aiBlocks = (output: Output): Array<DocBlock> => {
 	const ai = output.ai
 	if (ai === undefined) return []
@@ -162,7 +270,7 @@ export function registerInspectSpanTool(server: McpToolRegistrar) {
 		name: "inspect_span",
 		title: "Inspect Span",
 		description:
-			"Full attribute set for one span, with its stored name, status and duration; `inspect_trace` shows only a trimmed set per span. For a span that ran on a cloud platform (a Cloudflare Worker, a Lambda or other `cloud.*`/`faas.*` producer) it summarizes the platform fields. For an AI agent span (an LLM call, a tool execution, an agent invocation) it also decodes the captured messages and the tool calls it made or executed, with each call's result resolved from the rest of the trace.",
+			"Full attribute set for one span, with its stored name, status and duration, its span events (name, offset from the span start, attributes; exceptions included), its links to other spans, the spans that link to it (in this trace or another, newest first; a link is a reference the linking span's producer recorded, not verified causation), its instrumentation scope and its sampling rate; `inspect_trace` shows only a trimmed set per span. Events and links are capped and their attribute text clipped, with the count left out stated. It also returns the span's OTLP flags (`sampledFlag`: the W3C sampled bit, which services that follow it use to decide whether to record their part of the trace; `parentIsRemote`: the parent span ran in another process) and `droppedAttributesCount`, `droppedEventsCount` and `droppedLinksCount`: how many of each the SDK dropped at its limits. A count above 0 means the attributes, events or links shown are incomplete at the source; 0 means nothing was dropped. A span stored before these were recorded carries none of them, which means unknown, not zero, and `sampledFlag` is also absent when the SDK reported no flags. When the span's resource names a pod, container, node or host, the next steps include the matching `inspect_infra` call. For a span that ran on a cloud platform (a Cloudflare Worker, a Lambda or other `cloud.*`/`faas.*` producer) it summarizes the platform fields. For an AI agent span (an LLM call, a tool execution, an agent invocation) it also decodes the captured messages and the tool calls it made or executed, with each call's result resolved from the rest of the trace.",
 		parameters: Schema.Struct({
 			trace_id: P.traceId("The trace ID the span belongs to"),
 			span_id: P.spanId("The span ID to inspect (from `inspect_trace` output)"),
@@ -193,7 +301,8 @@ export function registerInspectSpanTool(server: McpToolRegistrar) {
 					: Option.getOrUndefined(Option.map(DateTime.make(timestampMs), DateTime.toDateUtc))
 
 			// Without a timestamp the trace is located as far back as the org keeps traces.
-			const lookbackHours = (yield* readHorizonDays("traces")) * 24
+			const horizonDays = yield* readHorizonDays("traces")
+			const lookbackHours = Num.multiply(horizonDays, 24)
 			const result = yield* withTenantExecutor(
 				spanDetail({
 					traceId: trace_id,
@@ -223,9 +332,17 @@ export function registerInspectSpanTool(server: McpToolRegistrar) {
 
 			const output = spanDetailOutput(result)
 			yield* Effect.annotateCurrentSpan("maple.span.platform", output.platform?._tag ?? "none")
+			const linked = result.found
+				? yield* spanLinkedFrom(trace_id, span_id, lookbackHours)
+				: Option.none()
+			yield* Effect.annotateCurrentSpan(
+				"maple.span.linked_from",
+				Option.match(linked, { onNone: () => -1, onSome: (value) => value.linkedFrom.length }),
+			)
 
 			return {
 				...output,
+				...Option.getOrUndefined(linked),
 				...(ai === undefined ? undefined : { ai }),
 				...(timestamp === undefined ? undefined : { timestamp }),
 				...(result.widened === true ? { widened: true } : undefined),
@@ -273,6 +390,9 @@ export function registerInspectSpanTool(server: McpToolRegistrar) {
 					...spanBlocks(output),
 					...platformBlocks(output.platform),
 					...aiBlocks(output),
+					...eventBlocks(output),
+					...linkBlocks(output),
+					...linkedFromBlocks(output),
 					...attributeBlocks("Span attributes", output.attributes),
 					...attributeBlocks("Resource attributes", output.resourceAttributes),
 					...(noAttributes ? [doc.text("This span has no attributes recorded.")] : []),
@@ -297,6 +417,9 @@ export function registerInspectSpanTool(server: McpToolRegistrar) {
 						{ trace_id: output.traceId, span_id: output.spanId },
 						"logs for this span",
 					),
+					...infraNextCalls(output),
+					...linkNextCalls(output),
+					...linkedFromNextCalls(output),
 					// A vendor that exposed no session key still has a session: the
 					// trace itself, under the id the session model synthesises for it.
 					...(ai?._tag === "decoded"
@@ -316,7 +439,7 @@ export function registerInspectSpanTool(server: McpToolRegistrar) {
 
 const undecoded = (reason: string) => Effect.succeed({ _tag: "undecoded" as const, reason })
 
-const DECODE_LOOKAHEAD_MS = 24 * 60 * 60_000
+const DECODE_LOOKAHEAD_MS = Num.multiply(Num.multiply(24, 60), 60_000)
 
 /**
  * The span's trace, read as agent spans and decoded. The decode is an add-on:
@@ -350,7 +473,7 @@ const decodeAiSpan = Effect.fn("McpInspectSpan.decodeAiSpan")(
 		const window =
 			opts.timestampMs === undefined
 				? (yield* reads.resolveWindow(tenant, sessionId)).window
-				: padSessionWindow(opts.timestampMs, opts.timestampMs + DECODE_LOOKAHEAD_MS)
+				: padSessionWindow(opts.timestampMs, Num.sum(opts.timestampMs, DECODE_LOOKAHEAD_MS))
 		// No bounds at all: the trace carries nothing the AI reads can key on, so
 		// the raw attributes below are the whole answer.
 		if (window === undefined) return undefined

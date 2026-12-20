@@ -9,14 +9,15 @@
 // So callers POST `compiled.sql` verbatim.
 
 import { Effect, Schema, String as Str, Option } from "effect"
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
-import { OrgId } from "@maple/primitives"
+import { HttpClient, HttpClientRequest } from "effect/http"
+import { OrgId, UserId } from "@maple/primitives"
 
 /**
  * Local mode's single synthetic tenant. The ingest binary writes every span,
  * log and metric under this `OrgId`, so every local query compiles with it.
  */
 export const LOCAL_ORG_ID = OrgId.make("local")
+export const LOCAL_USER_ID = UserId.make("local")
 
 /**
  * The local server refused the query. Its own tag, and structured fields, so
@@ -122,18 +123,6 @@ export const executeLocalQuery = (
 			)
 		}),
 	)
-
-/**
- * Promise edge for the SPA's hooks, which hand TanStack Query an `AbortSignal`.
- * Runs `executeLocalQuery` on the platform `fetch`; aborting the signal
- * interrupts the fiber, which aborts the request.
- */
-export const runLocalQuery = (
-	sql: string,
-	baseUrl = "",
-	signal?: AbortSignal,
-): Promise<ReadonlyArray<LocalQueryRow>> =>
-	Effect.runPromise(executeLocalQuery(sql, baseUrl).pipe(Effect.provide(FetchHttpClient.layer)), { signal })
 
 /**
  * chDB renders its failures as `query failed: Code: 60. DB::Exception: … (UNKNOWN_TABLE)`.

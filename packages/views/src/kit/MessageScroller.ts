@@ -1,6 +1,4 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { Html } from "@effect/ui/html"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
 import {
 	messageScrollerButtonIconStyles,
@@ -10,7 +8,7 @@ import {
 	messageScrollerItemStyles,
 	messageScrollerStyles,
 	messageScrollerViewportStyles,
-} from "../ui/message-scroller.styles"
+} from "./message-scroller.styles"
 import { Button } from "./Button"
 import { Icon } from "./Icon"
 

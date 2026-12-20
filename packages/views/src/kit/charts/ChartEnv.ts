@@ -1,6 +1,4 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Command, Mount } from "@effect/ui"
+import { Command, Mount } from "effect/ui"
 import { Effect, Schema } from "effect"
 import { ChartRuntimeLoadError, ChartRuntimeMessage } from "../../charts/chart-runtime"
 import { themeColorsStream } from "../../charts/theme-colors"
@@ -9,7 +7,7 @@ import { themeColorsStream } from "../../charts/theme-colors"
 // chart library's load state (`LoadChartRuntime`) and the theme colours its canvases draw with
 // (`ResolveThemeColors`). Both answer with the Foldkit modules' messages; the owner maps them.
 
-export { ChartEnvFields, chartEnvHandlers, chartRuntimeHandlers } from "../../charts/chart-env"
+export { ChartEnvFields } from "../../charts/chart-env"
 export { ChartRuntime, ChartRuntimeMessage, isChartRuntimeReady } from "../../charts/chart-runtime"
 export { resolveColor, ThemeColors, ThemeMessage } from "../../charts/theme-colors"
 

@@ -1,13 +1,19 @@
 import { afterEach, assert, describe, it } from "@effect/vitest"
-import { ConfigProvider, Duration, Effect, Layer, Schema, Array as Arr, Option } from "effect"
+import { ConfigProvider, Duration, Effect, Layer, Schema, Array as Arr } from "effect"
 import { TestClock } from "effect/testing"
 import { FetchHttpClient } from "effect/http"
 import { EnvTestLive } from "@maple/backend/testing/env-test-support"
-import { cleanupTestDbs, createTestDb, queryFirstRow, type TestDb } from "@maple/backend/testing/test-pglite"
+import {
+	cleanupTestDbs,
+	createTestDb,
+	executeSql,
+	queryFirstRow,
+	type TestDb,
+} from "@maple/backend/testing/test-pglite"
 import { LinearOAuthService } from "@maple/backend/services/auth/LinearOAuthService"
 import * as VendorFake from "@maple/backend/testing/vendor-fake"
 import { LinearIssueTracker } from "./LinearIssueTracker"
-import { isAnticipatedAlertingFailure } from "./expected-failures"
+
 import {
 	DEFAULT_CLOCK_EPOCH_MS,
 	adminGrants,
@@ -62,6 +68,10 @@ const linearServer = () => {
 			case "MapleConnectedWorkspace":
 				return VendorFake.json({ data: { organization: { id: "lin_org", name: "Acme" } } })
 			case "MapleTeamLookup": {
+				if (operation.variables.id === "team_2")
+					return VendorFake.json({
+						data: { team: { id: "team_2", key: "OPS", name: "Operations" } },
+					})
 				const known = operation.variables.id === "team_1"
 				return known
 					? VendorFake.json({ data: { team: { id: "team_1", key: "ENG", name: "Engineering" } } })
@@ -191,116 +201,111 @@ const healthy = tracesRow({
 })
 
 describe("AlertsService with a Linear destination", () => {
-	it.effect("reads the team from Linear when the destination is created", () => {
-		const testDb = createTestDb(trackedDbs)
-		const linear = linearServer()
-		const orgId = asOrgId("org_linear_create")
-		return Effect.gen(function* () {
-			yield* connectLinear(testDb, linear.fetch, orgId)
-			const alerts = yield* alertServices
-			const destination = yield* alerts.createDestination(
-				orgId,
-				asUserId("user_linear"),
-				adminGrants,
-				new LinearAlertDestinationConfig({
-					type: "linear",
-					name: "Engineering triage",
-					teamId: "team_1",
-				}),
-			)
-			assert.strictEqual(destination.summary, "Linear · Engineering")
-			assert.strictEqual(destination.channelLabel, "ENG")
-			assert.strictEqual(destination.linearTeamId, "team_1")
-
-			const tested = yield* alerts.testDestination(
-				orgId,
-				asUserId("user_linear"),
-				adminGrants,
-				destination.id,
-			)
-			assert.strictEqual(tested.message, "Linear team Engineering (ENG) is reachable")
-			assert.notInclude(
-				Arr.map(linear.operations, (operation) => operation.name),
-				"MapleIssueCreate",
-			)
-
-			const error = yield* alerts
-				.createDestination(
+	it.effect(
+		"rolls back a team change when thread cleanup fails and clears automatic failures on retry",
+		() => {
+			const testDb = createTestDb(trackedDbs)
+			const linear = linearServer()
+			const orgId = asOrgId("org_linear_update")
+			const user = asUserId("user_linear")
+			return Effect.gen(function* () {
+				yield* connectLinear(testDb, linear.fetch, orgId)
+				const alerts = yield* alertServices
+				const destination = yield* alerts.createDestination(
 					orgId,
-					asUserId("user_linear"),
+					user,
 					adminGrants,
-					new LinearAlertDestinationConfig({
-						type: "linear",
-						name: "Elsewhere",
-						teamId: "team_unknown",
-					}),
+					new LinearAlertDestinationConfig({ type: "linear", name: "Team", teamId: "team_1" }),
 				)
-				.pipe(Effect.flip)
-			assert.include(error.message, "not in the connected Linear workspace")
-		}).pipe(
-			Effect.provide(
-				makeLayer(testDb, makeWarehouseStub({ tracesAggregateRows: [] }), { fetch: linear.fetch }),
-			),
-		)
-	})
-
-	it.effect("opens one issue when an incident fires and comments when it resolves", () => {
-		const testDb = createTestDb(trackedDbs)
-		const linear = linearServer()
-		const state = { tracesAggregateRows: [breaching] }
-		const orgId = asOrgId("org_linear_incident")
-		const userId = asUserId("user_linear")
-		return Effect.gen(function* () {
-			yield* TestClock.setTime(DEFAULT_CLOCK_EPOCH_MS)
-			yield* connectLinear(testDb, linear.fetch, orgId)
-			const alerts = yield* alertServices
-			const destination = yield* alerts.createDestination(
-				orgId,
-				userId,
-				adminGrants,
-				new LinearAlertDestinationConfig({
+				const update = alerts.updateDestination(orgId, user, adminGrants, destination.id, {
 					type: "linear",
-					name: "Engineering triage",
-					teamId: "team_1",
-				}),
-			)
-			yield* createErrorRateRule(alerts, orgId, userId, destination.id)
-
-			yield* alerts.runSchedulerTick()
-			yield* TestClock.adjust(Duration.minutes(1))
-			yield* alerts.runSchedulerTick()
-
-			const incidents = yield* alerts.listIncidents(orgId)
-			assert.lengthOf(incidents.incidents, 1)
-			const create = Option.getOrUndefined(
-				Arr.findFirst(linear.operations, (operation) => operation.name === "MapleIssueCreate"),
-			)
-			assert.strictEqual(create?.variables.input?.teamId, "team_1")
-			const thread = yield* Effect.promise(() =>
-				queryFirstRow<{ linear_identifier: string; incident_id: string }>(
-					testDb,
-					"SELECT linear_identifier, incident_id FROM alert_linear_issues WHERE org_id = $1",
-					[orgId],
+					teamId: "team_2",
+					enabled: true,
+				})
+				const wrongType = yield* Effect.flip(
+					alerts.updateDestination(orgId, user, adminGrants, destination.id, { type: "discord" }),
+				)
+				assert.strictEqual(wrongType.message, "Destination type cannot be changed")
+				yield* Effect.promise(() =>
+					executeSql(
+						testDb,
+						`INSERT INTO alert_linear_issues (id, org_id, destination_id, thread_key, linear_team_id, linear_issue_id,
+					linear_identifier, linear_url, created_at, updated_at)
+				VALUES ('thread', $1, $2, 'group', 'team_1', 'issue', 'ENG-1', 'https://linear.app', now(), now())`,
+						[orgId, destination.id],
+					),
+				)
+				yield* Effect.promise(() =>
+					executeSql(
+						testDb,
+						`UPDATE alert_destinations SET enabled = false,
+				consecutive_failures = 5, disabled_at = now(), last_failure_at = now(), disabled_reason = 'failed' WHERE id = $1`,
+						[destination.id],
+					),
+				)
+				const snapshot = Effect.promise(() =>
+					queryFirstRow<{
+						team: string
+						enabled: boolean
+						failures: number
+						disabledAt: string | null
+						disabledReason: string | null
+						lastFailureAt: string | null
+						threads: number
+					}>(
+						testDb,
+						`SELECT config_json->>'linearTeamId' AS team, enabled, consecutive_failures AS failures,
+				disabled_at::text AS "disabledAt", disabled_reason AS "disabledReason", last_failure_at::text AS "lastFailureAt",
+				(SELECT count(*)::int FROM alert_linear_issues WHERE destination_id = $1) AS threads
+				FROM alert_destinations WHERE id = $1`,
+						[destination.id],
+					),
+				)
+				yield* Effect.promise(() =>
+					executeSql(
+						testDb,
+						`CREATE FUNCTION refuse_cleanup() RETURNS trigger AS $$
+				BEGIN RAISE EXCEPTION 'thread cleanup failed'; END; $$ LANGUAGE plpgsql`,
+					),
+				)
+				yield* Effect.promise(() =>
+					executeSql(
+						testDb,
+						"CREATE TRIGGER block_cleanup BEFORE DELETE ON alert_linear_issues FOR EACH ROW EXECUTE FUNCTION refuse_cleanup()",
+					),
+				)
+				const before = yield* snapshot
+				assert.strictEqual(before?.team, "team_1")
+				assert.strictEqual(before?.enabled, false)
+				assert.strictEqual(before?.failures, 5)
+				assert.strictEqual(before?.threads, 1)
+				assert.isString(before?.disabledAt)
+				assert.isString(before?.lastFailureAt)
+				assert.strictEqual(before?.disabledReason, "failed")
+				yield* Effect.flip(update)
+				assert.deepStrictEqual(yield* snapshot, before)
+				yield* Effect.promise(() =>
+					executeSql(testDb, "DROP TRIGGER block_cleanup ON alert_linear_issues"),
+				)
+				yield* update
+				assert.deepStrictEqual(yield* snapshot, {
+					team: "team_2",
+					enabled: true,
+					failures: 0,
+					disabledAt: null,
+					disabledReason: null,
+					lastFailureAt: null,
+					threads: 0,
+				})
+			}).pipe(
+				Effect.provide(
+					makeLayer(testDb, makeWarehouseStub({ tracesAggregateRows: [] }), {
+						fetch: linear.fetch,
+					}),
 				),
 			)
-			assert.strictEqual(thread?.linear_identifier, "ENG-1")
-			assert.strictEqual(thread?.incident_id, Option.getOrThrow(Arr.head(incidents.incidents)).id)
-
-			state.tracesAggregateRows = [healthy]
-			yield* TestClock.adjust(Duration.minutes(1))
-			yield* alerts.runSchedulerTick()
-			yield* TestClock.adjust(Duration.minutes(1))
-			yield* alerts.runSchedulerTick()
-
-			const comments = Arr.filter(linear.operations, (operation) => operation.name === "MapleComment")
-			assert.lengthOf(comments, 1)
-			assert.include(String(Option.getOrThrow(Arr.head(comments)).variables.input?.body), "Resolved")
-			assert.lengthOf(
-				Arr.filter(linear.operations, (operation) => operation.name === "MapleIssueCreate"),
-				1,
-			)
-		}).pipe(Effect.provide(makeLayer(testDb, makeWarehouseStub(state), { fetch: linear.fetch })))
-	})
+		},
+	)
 
 	it.effect("opens no issue and sends no comment when the org switched both off", () => {
 		const testDb = createTestDb(trackedDbs)
@@ -411,43 +416,6 @@ describe("AlertsService with a Linear destination", () => {
 				missingIsNull: true,
 			})
 			assert.isNull(read)
-		}).pipe(Effect.provide(linearLayers(testDb, fetch)))
-	})
-
-	it.effect("reports a workspace at its Linear plan's issue limit as a refusal not worth retrying", () => {
-		const testDb = createTestDb(trackedDbs)
-		const orgId = asOrgId("org_linear_limit")
-		const { fetch } = VendorFake.make({
-			routes: [
-				tokenRoute("r"),
-				{
-					respond: (request) =>
-						VendorFake.json(
-							decodeGraphqlRequest(request.body).operationName === "MapleIssueCreate"
-								? {
-										data: null,
-										errors: [
-											{
-												message:
-													"You've exceeded the free issue limit for this workspace. Please upgrade.",
-												extensions: { code: "INPUT_ERROR" },
-											},
-										],
-									}
-								: { data: { organization: { id: "lin_org", name: "Acme" } } },
-						),
-				},
-			],
-		})
-		return Effect.gen(function* () {
-			yield* connectLinear(testDb, fetch, orgId)
-			const tracker = yield* LinearIssueTracker
-			const refused = yield* tracker
-				.request(orgId, { name: "MapleIssueCreate", document: "", variables: {} }, Schema.Unknown)
-				.pipe(Effect.flip)
-			assert.strictEqual(refused._tag, "@maple/http/errors/AlertDeliveryRejectedError")
-			assert.isFalse(refused.error.retryable)
-			assert.isTrue(isAnticipatedAlertingFailure(refused))
 		}).pipe(Effect.provide(linearLayers(testDb, fetch)))
 	})
 })

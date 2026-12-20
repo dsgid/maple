@@ -1,11 +1,21 @@
 // SAFETY-FILE: JSON rows here come from fixed internal formats and are validated before domain use.
 // BOUNDARY: This module intentionally carries opaque values; callers decode them before domain use.
-import { randomUUID } from "node:crypto"
+import { makeSchemaApplication } from "./clickhouse-schema-application"
+import {
+	OrgClickHouseRuntimeConfig,
+	decryptStoredClickHouseAccessSecret,
+	decryptStoredClickHousePassword,
+	loadClickHouseSchema,
+	resolveClickHouseAccessHeaders,
+	toOrgClickHouseEncryptionError,
+	validateClickHouseCredentialTransport,
+} from "./OrgClickHouseRuntimeConfig"
+import { BRING_YOUR_OWN_CLOUD_FEATURE_ID, customerHasFlag } from "@maple/domain/billing"
 import * as Policy from "@maple/domain/policy"
 import {
 	IsoDateTimeString,
-	OrgClickHouseApplySchemaStarted,
-	OrgClickHouseApplySchemaStatus,
+	type OrgClickHouseApplySchemaStarted,
+	type OrgClickHouseApplySchemaStatus,
 	OrgClickHouseCollectorConfigResponse,
 	OrgClickHouseSchemaDiffResponse,
 	OrgClickHouseSettingsDeleteResponse,
@@ -13,7 +23,6 @@ import {
 	OrgClickHouseSettingsForbiddenError,
 	OrgClickHouseSettingsPersistenceError,
 	OrgClickHouseSettingsResponse,
-	OrgClickHouseSettingsStoredConfigInvalidError,
 	OrgClickHouseSettingsUpstreamRejectedError,
 	OrgClickHouseSettingsUpstreamUnavailableError,
 	OrgClickHouseSettingsValidationError,
@@ -23,19 +32,17 @@ import {
 } from "@maple/domain/http"
 import type { ActualTable, DesiredTable, TableDiffEntry } from "@maple/domain/clickhouse"
 import { EdgeCacheService, sharedAcrossPartitions } from "@maple/cache"
-import * as PG from "@maple-dev/effect-orm/postgres"
-import {
-	OrgClickHouseSchemaApplyRuns,
-	OrgClickHouseSettings,
-	type OrgClickHouseSettingsRow,
-} from "@maple/db/tables"
+import { escapeClickHouseString } from "@maple-dev/effect-orm/sql"
+import type { OrgClickHouseSettingsRow } from "@maple/db/tables"
 import {
 	Array as Arr,
 	Clock,
 	Context,
+	DateTime,
 	Duration,
 	Effect,
 	Layer,
+	Number as Num,
 	Option,
 	Ref,
 	Schedule,
@@ -45,237 +52,24 @@ import {
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
 import type { EncryptedValue } from "@maple/backend/platform/Crypto"
 import { SchemaApplyWorkflow } from "@maple/backend/platform/bindings"
-import { Database } from "@maple/backend/platform/DatabaseLive"
-import { makeDbExecute } from "@maple/backend/platform/db-execute"
+import { ClickHouseSettingsStore } from "./ClickHouseSettingsStore"
 import { Env } from "@maple/backend/platform/Env"
+import { sealSecret, secretKeyringFromEnv, type SecretKeyring } from "@maple/backend/platform/SecretBox"
 import {
-	openSecret,
-	sealSecret,
-	secretKeyringFromEnv,
-	type SecretKeyring,
-} from "@maple/backend/platform/SecretBox"
-import { clickHousePasswordSlot, type ClickHousePasswordRef } from "@maple/backend/platform/secret-slots"
-import { forkRequestScoped } from "@maple/backend/platform/fork-request-scoped"
+	clickHouseAccessSecretSlot,
+	clickHousePasswordSlot,
+	type ClickHousePasswordRef,
+} from "@maple/backend/platform/secret-slots"
+import { BillingCustomerResolver } from "@maple/backend/services/billing/BillingCustomerResolver"
+import { ensureOk, readCustomerCached } from "@maple/backend/services/billing/autumn-client"
+import { AutumnClient } from "@maple/backend/services/billing/autumn-http"
 import { readTextWithin, validateExternalUrl } from "@maple/safe-fetch"
-
-/**
- * Resolved per-org backend config, returned to the runtime SQL layer.
- *
- * Only ClickHouse is supported for BYO now — the BYO-Tinybird path was
- * retired. Default Maple-managed Tinybird Cloud rows have no persisted
- * settings row, so callers will see `Option.none()` from
- * `resolveRuntimeConfig` for those orgs.
- */
-type RuntimeBackendConfig = {
-	readonly backend: "clickhouse"
-	readonly url: string
-	readonly user: string
-	readonly password: string
-	readonly database: string
-}
 
 type ActiveRow = OrgClickHouseSettingsRow
 
-/** The columns `resolveRuntimeConfig` actually caches — see `selectCachedRow`. */
-type CachedSettingsRow = Pick<
-	ActiveRow,
-	| "schemaVersion"
-	| "syncStatus"
-	| "chUrl"
-	| "chUser"
-	| "chDatabase"
-	| "chPasswordCiphertext"
-	| "chPasswordIv"
-	| "chPasswordTag"
->
-
-// In-isolate value cache for the runtime-config lookup, served
-// stale-while-revalidate. Workers reuse an isolate across many requests, so a
-// module-scoped memo lets a warm isolate resolve config with ZERO network.
-//
-// SWR rather than a hard TTL because expiry used to mean *block*, and blocking
-// here is disastrous: the read sits synchronously in front of every widget
-// query on a dashboard. Production traces over 7 days measured 1079 blocking
-// resolutions at a p50 of 2547ms — one of them 6020ms, in a request whose two
-// actual ClickHouse queries took 135ms and 158ms. The config it was fetching
-// changes only on BYO-CH onboarding/rotation.
-//
-//   now <  freshUntil  -> serve, no work
-//   now <  hardUntil   -> serve the stale value AND refresh in the background
-//   otherwise          -> block on Postgres (cold isolate, or a memo so idle
-//                         that no background refresh ever completed)
-//
-// The SOFT TTL is what bounds staleness. Every write through this service busts
-// the memo AND the shared edge-cache entry, but the memo only in the isolate
-// that served the write — other isolates converge by re-reading at the soft TTL
-// (which now hits the shared entry, not Postgres). That degree of staleness is
-// safe because the warehouse executor self-heals on `WarehouseAuthError`: it
-// calls `invalidateRuntimeConfig` and retries once, so a credential rotation
-// costs the first request one extra round-trip instead of costing the org every
-// request until the entry ages out.
-//
-// The HARD ceiling is not a staleness bound — it is an isolate-lifetime backstop.
-// A background refresh is best-effort: it is forked into the triggering request's
-// scope and interrupted if that request finishes first (see
-// `refreshCachedSettings`). Without a ceiling, a pathological isolate serving
-// only sub-refresh-length requests could serve one value forever. It is set well
-// past a typical Workers isolate lifetime so that the blocking read happens once
-// per cold isolate and never again — a bursty dashboard workload (idle isolate,
-// then a widget fan-out) must not pay it on the first query of every burst, with
-// the rest of the fan-out queued behind it.
-const ORG_CH_CONFIG_MEMO_TTL_MS = 300_000
-const ORG_CH_CONFIG_MEMO_HARD_MS = 21_600_000
-
-/**
- * Shared tier between the in-isolate memo and Postgres, on the Workers Cache
- * API. This is the tier that keeps queries off the database; the memo in front
- * of it only saves the ~10ms read.
- *
- * Six hours here, five minutes on the memo, and the asymmetry is the point.
- * Lengthening the MEMO would not avoid a single database read — past its soft
- * TTL the refresh lands on this entry, not Postgres — it would only widen the
- * window in which an isolate that missed a write keeps serving the old value,
- * since a write can evict this shared entry for everyone but can only evict the
- * memo of the isolate that served it. So the long TTL belongs on the tier that
- * can be invalidated globally, and the short one on the tier that cannot.
- *
- * Holds the ENCRYPTED projection, exactly as the memo does — see
- * `CachedChSettings`. That property matters more here than in an isolate-local
- * map, so the envelope must never be flattened into plaintext.
- */
-export const ORG_CH_CONFIG_CACHE_BUCKET = "org-ch-config"
-const ORG_CH_CONFIG_CACHE_TTL_SECONDS = 21_600
-/** How long a password that did not open straight from Postgres goes without another read of its row. */
-const UNOPENABLE_PASSWORD_RECHECK_MS = 60_000
-interface RuntimeConfigMemoEntry {
-	readonly value: CachedChSettings | null
-	readonly freshUntil: number
-	readonly hardUntil: number
-}
-const runtimeConfigMemo = new Map<string, RuntimeConfigMemoEntry>()
-
-/**
- * Recent failures of the blocking read, so one unreachable origin is not
- * re-discovered by every caller.
- *
- * Only successes were ever memoized, which meant a failing Postgres cost every
- * branch of an in-request fan-out its own full dial budget — the 22-per-trace
- * shape described below, at ~10s each. Giving each request a single socket did
- * not help: that reduced how many dials a HEALTHY request makes, not how many a
- * failing one retries.
- *
- * Held for seconds, not the success TTL. The cost of being wrong is bounded and
- * symmetric: an org whose database recovers within the window waits it out, and
- * in exchange a degraded origin stops being hammered by callers that would each
- * spend 10s failing. Failing fast also returns outbound connection slots, which
- * is what lets the isolate recover at all.
- */
-const ORG_CH_CONFIG_FAILURE_TTL_MS = 2_000
-interface RuntimeConfigFailureEntry {
-	readonly error: OrgClickHouseSettingsPersistenceError
-	readonly atMs: number
-}
-const runtimeConfigFailures = new Map<string, RuntimeConfigFailureEntry>()
-
-// Dedup marker for in-flight background refreshes, so N concurrent widget
-// requests that all find the same stale entry fork ONE Postgres read rather
-// than N.
-//
-// Deliberately a plain `Map` of timestamps and not a shared `Deferred`/`Fiber`/
-// `Promise`: Cloudflare ties I/O objects to the request that created them, so a
-// follower awaiting a leader's in-flight Effect can fail with "Cannot perform
-// I/O on behalf of a different request" (the same hazard documented in
-// `EdgeCacheService.getOrCompute`). Inert data is safe to share across
-// requests; I/O handles are not. Followers here don't wait for the leader —
-// they serve the stale value they already have.
-//
-// The age check is the backstop for a marker whose fiber died without running
-// its finalizer (isolate eviction); `Effect.ensuring` covers the normal paths,
-// including interruption.
-const refreshInFlight = new Map<string, number>()
-const REFRESH_MARKER_STALE_MS = 10_000
-
-/**
- * Drop an org's memoized runtime config, for writers that live OUTSIDE this
- * service and so have no service instance to call — today the schema-apply
- * workflow, which stamps `schema_version`/`sync_status` on the row directly.
- *
- * The two maps must always be cleared together: a refresh forked before a write
- * must not land after it and restore the value that was just dropped.
- *
- * The workflow runs in its own isolate, so this clears that isolate's memo and
- * not the API's — API isolates still converge at `ORG_CH_CONFIG_MEMO_TTL_MS`.
- * It exists so the invariant "every writer of this row busts the memo" holds at
- * every write site rather than at most of them.
- */
-export const invalidateOrgRuntimeConfigMemo = (orgId: string): void => {
-	runtimeConfigMemo.delete(orgId)
-	refreshInFlight.delete(orgId)
-	// Third map, same rule: a stale failure must not outlive an explicit
-	// invalidation and turn a fresh write into a spurious read error.
-	runtimeConfigFailures.delete(orgId)
-}
-
-/**
- * Projection of the settings row memoized by `resolveRuntimeConfig`. Holds the
- * ENCRYPTED password material (ciphertext/iv/tag) — never the plaintext — so
- * decryption still happens per-request after the memo. `null` encodes "no BYO
- * ClickHouse row" (the common managed-org case), memoized too so managed orgs
- * stop paying the Postgres round-trip just to learn "use Tinybird".
- */
-const CachedChSettings = Schema.Struct({
-	schemaVersion: Schema.NullOr(Schema.String),
-	chUrl: Schema.String,
-	chUser: Schema.String,
-	chDatabase: Schema.String,
-	chPasswordCiphertext: Schema.NullOr(Schema.String),
-	chPasswordIv: Schema.NullOr(Schema.String),
-	chPasswordTag: Schema.NullOr(Schema.String),
-})
-type CachedChSettings = typeof CachedChSettings.Type
-
-/**
- * What actually goes into the edge cache.
- *
- * Deliberately an envelope rather than a bare `CachedChSettings | null`.
- * `getOrCompute` treats `read.value !== undefined` as a hit, so a stored `null`
- * would work only for as long as the backend keeps distinguishing "no entry"
- * from "entry holding null" through a JSON round-trip. Managed orgs — the
- * common case — are exactly the ones that cache `null`, so if that distinction
- * ever slipped, the majority of orgs would silently never cache and the tier
- * would look like it was working while doing nothing.
- */
-const CachedChSettingsEnvelope = Schema.Struct({
-	settings: Schema.NullOr(CachedChSettings),
-})
-
-const toCachedChSettings = (row: CachedSettingsRow): CachedChSettings => ({
-	schemaVersion: row.schemaVersion,
-	chUrl: row.chUrl,
-	chUser: row.chUser,
-	chDatabase: row.chDatabase,
-	chPasswordCiphertext: row.chPasswordCiphertext,
-	chPasswordIv: row.chPasswordIv,
-	chPasswordTag: row.chPasswordTag,
-})
-
 const decodeIsoDateTimeStringSync = Schema.decodeUnknownSync(IsoDateTimeString)
 
-const SkippedEntries = Schema.Array(Schema.Struct({ id: Schema.String, reason: Schema.String }))
-const decodeSkippedEntriesOption = Schema.decodeUnknownOption(SkippedEntries)
-
-/**
- * The run row's `skipped` jsonb, written by the schema-apply workflow as
- * `{ id, reason }` entries (non-gating migrations and optional features it
- * could not apply). Exposed on the status response: a "succeeded" run that
- * silently skipped a failed view recreation left the cluster without that
- * writer, and nothing else tells the operator to re-apply. Lenient — an
- * unrecognised shape (old rows, nulls) reads as no skips.
- */
-export const decodeSkippedEntries = (
-	value: unknown,
-): ReadonlyArray<{ readonly id: string; readonly reason: string }> =>
-	Option.getOrElse(decodeSkippedEntriesOption(value), () => [])
+export { decodeSkippedEntries } from "./clickhouse-schema-application"
 
 export interface OrgClickHouseSettingsServiceApi {
 	readonly get: (
@@ -335,55 +129,6 @@ export interface OrgClickHouseSettingsServiceApi {
 		OrgClickHouseApplySchemaStatus,
 		OrgClickHouseSettingsForbiddenError | OrgClickHouseSettingsPersistenceError
 	>
-	readonly resolveRuntimeConfig: (
-		orgId: OrgId,
-	) => Effect.Effect<
-		Option.Option<RuntimeBackendConfig>,
-		| OrgClickHouseSettingsPersistenceError
-		| OrgClickHouseSettingsEncryptionError
-		| OrgClickHouseSettingsStoredConfigInvalidError
-	>
-	/**
-	 * Warm the runtime-config memo for many orgs in ONE Postgres round-trip.
-	 *
-	 * For a caller that is about to fan out across orgs (the alerting tick), the
-	 * per-org `resolveRuntimeConfig` read is the wrong shape: every concurrent
-	 * sibling misses the memo, because none of them has finished writing it yet.
-	 * That is why no shared cache tier ever fixed this — a cache turns N Postgres
-	 * reads into N cache reads that contend for the same connection budget. The
-	 * fix is to collapse them into one read *before* the fan-out starts.
-	 *
-	 * Orgs with no settings row are memoized as `null` (the managed/Tinybird
-	 * answer), which is the common case and the biggest win — otherwise every
-	 * managed org re-reads Postgres forever to be told again that it has no row.
-	 *
-	 * Best-effort by contract: entries that are still fresh are left alone, so
-	 * this can never un-stale a newer write, and callers may ignore its failure
-	 * and fall back to per-org resolution.
-	 */
-	readonly primeRuntimeConfigs: (
-		orgIds: ReadonlyArray<OrgId>,
-	) => Effect.Effect<void, OrgClickHouseSettingsPersistenceError>
-	/**
-	 * Drop this org's cached runtime config, returning whether a BYO override was
-	 * actually dropped.
-	 *
-	 * `resolveRuntimeConfig` serves its answer from a stale-tolerant memo, so a
-	 * credential rotation keeps resolving to the retired password until the entry
-	 * ages out. The warehouse executor calls this on `WarehouseAuthError` and
-	 * retries once; the boolean gates that retry, so an auth failure against the
-	 * shared managed credential is not run twice.
-	 */
-	readonly invalidateRuntimeConfig: (orgId: OrgId) => Effect.Effect<boolean>
-	/**
-	 * Whether the ingest gateway is currently routing this org's frames to its
-	 * own ClickHouse (vs. falling back to managed Tinybird). Mirror of the
-	 * gateway's `clickhouse_ready` gate — read paths for gateway-written data
-	 * consult this to hit the warehouse the write actually landed in.
-	 */
-	readonly isWarehouseWriteReady: (
-		orgId: OrgId,
-	) => Effect.Effect<boolean, OrgClickHouseSettingsPersistenceError>
 	readonly collectorConfig: (
 		orgId: OrgId,
 		permissions: Policy.Grants,
@@ -396,38 +141,30 @@ export interface OrgClickHouseSettingsServiceApi {
 	>
 }
 
-const toPersistenceError = (error: unknown) =>
-	new OrgClickHouseSettingsPersistenceError({
-		message: error instanceof Error ? error.message : "Org ClickHouse settings persistence failed",
-	})
-
-/**
- * A queued/running apply-run row whose `updatedAt` is older than this is
- * treated as abandoned and may be reclaimed by a new applySchema call. The
- * workflow touches the row on every durable step, so half an hour of silence
- * means the instance died somewhere its catch could not reach.
- */
-const STALE_APPLY_RUN_MS = 30 * 60_000
-
-const toEncryptionError = (message: string) => new OrgClickHouseSettingsEncryptionError({ message })
-
 const encryptToken = (
 	keyring: SecretKeyring,
 	ref: ClickHousePasswordRef,
 	plaintext: string,
 ): Effect.Effect<EncryptedValue, OrgClickHouseSettingsEncryptionError> =>
 	sealSecret(keyring, clickHousePasswordSlot, ref, plaintext, () =>
-		toEncryptionError("Failed to encrypt ClickHouse password"),
+		toOrgClickHouseEncryptionError("Failed to encrypt ClickHouse password"),
 	)
 
-const decryptToken = (
+const encryptAccessSecret = (
 	keyring: SecretKeyring,
 	ref: ClickHousePasswordRef,
-	encrypted: EncryptedValue,
-): Effect.Effect<string, OrgClickHouseSettingsEncryptionError> =>
-	openSecret(keyring, clickHousePasswordSlot, ref, encrypted, () =>
-		toEncryptionError("Failed to decrypt ClickHouse password"),
+	plaintext: string,
+): Effect.Effect<EncryptedValue, OrgClickHouseSettingsEncryptionError> =>
+	sealSecret(keyring, clickHouseAccessSecretSlot, ref, plaintext, () =>
+		toOrgClickHouseEncryptionError("Failed to encrypt ClickHouse Access client secret"),
 	)
+
+const hasStoredAccessSecret = (
+	row: Pick<ActiveRow, "accessClientSecretCiphertext" | "accessClientSecretIv" | "accessClientSecretTag">,
+): boolean =>
+	row.accessClientSecretCiphertext !== null &&
+	row.accessClientSecretIv !== null &&
+	row.accessClientSecretTag !== null
 
 // Image reference baked into the rendered collector config. Bumping this
 // here is the single edit needed to roll customers onto a newer maple-otel
@@ -462,10 +199,7 @@ const renderCollectorYaml = (input: {
 	// reading this file sees something stable and diffable.
 	const lines = [
 		"# Generated by Maple — your per-org OpenTelemetry Collector config.",
-		"# Run with: docker run -e " +
-			COLLECTOR_PASSWORD_ENV +
-			"=$PASS -v ./collector.yaml:/etc/otel/config.yaml -p 4317:4317 -p 4318:4318 " +
-			COLLECTOR_IMAGE_REF,
+		`# Run with: docker run -e ${COLLECTOR_PASSWORD_ENV}=$PASS -v ./collector.yaml:/etc/otel/config.yaml -p 4317:4317 -p 4318:4318 ${COLLECTOR_IMAGE_REF}`,
 		"",
 		"extensions:",
 		"  health_check:",
@@ -563,8 +297,14 @@ const renderCollectorYaml = (input: {
  */
 const quoteYaml = (value: string): string => `"${Str.replace(/[\\"]/g, "\\$&")(value)}"`
 
-const normalizeHttpUrl = (raw: string): Effect.Effect<string, OrgClickHouseSettingsValidationError> =>
+export const normalizeHttpUrl = (raw: string): Effect.Effect<string, OrgClickHouseSettingsValidationError> =>
 	validateExternalUrl(raw).pipe(
+		Effect.mapError(
+			(error) =>
+				new OrgClickHouseSettingsValidationError({
+					message: error.reason === "invalid_url" ? "ClickHouse URL is invalid" : error.message,
+				}),
+		),
 		Effect.flatMap((url) =>
 			url.username.length > 0 || url.password.length > 0
 				? Effect.fail(
@@ -573,93 +313,47 @@ const normalizeHttpUrl = (raw: string): Effect.Effect<string, OrgClickHouseSetti
 								"ClickHouse credentials must use the user/password fields, not URL userinfo",
 						}),
 					)
-				: Effect.succeed(Str.replace(/\/+$/, "")(Str.trim(raw))),
-		),
-		Effect.mapError(
-			(error) =>
-				new OrgClickHouseSettingsValidationError({
-					message: error.message,
-				}),
+				: url.search !== "" || url.hash !== ""
+					? Effect.fail(
+							new OrgClickHouseSettingsValidationError({
+								message:
+									"Use the bare HTTP interface URL, without query parameters or a fragment.",
+							}),
+						)
+					: Effect.succeed(Str.replace(/\/+$/, "")(Str.trim(raw))),
 		),
 	)
 
-export const validateClickHouseCredentialTransport = (
-	url: string,
-	password: string,
-): Effect.Effect<void, OrgClickHouseSettingsValidationError> =>
-	Effect.try({
-		try: () => new URL(url),
-		catch: () =>
-			new OrgClickHouseSettingsValidationError({ message: "Stored ClickHouse URL is invalid" }),
-	}).pipe(
-		Effect.flatMap((parsed) => {
-			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-				return Effect.fail(
-					new OrgClickHouseSettingsValidationError({
-						message: "ClickHouse URLs must use HTTP or HTTPS",
-					}),
-				)
-			}
-			if (parsed.username.length > 0 || parsed.password.length > 0) {
-				return Effect.fail(
-					new OrgClickHouseSettingsValidationError({
-						message: "ClickHouse credentials must not be embedded in the URL",
-					}),
-				)
-			}
-			return password.length > 0 && parsed.protocol !== "https:"
-				? Effect.fail(
-						new OrgClickHouseSettingsValidationError({
-							message: "ClickHouse URLs must use HTTPS when a password is configured",
-						}),
-					)
-				: Effect.void
-		}),
-	)
+const CLICKHOUSE_DATABASE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/
+
+export const validateClickHouseDatabase = (
+	raw: string,
+): Effect.Effect<string, OrgClickHouseSettingsValidationError> => {
+	const dbName = Str.trim(raw)
+	if (dbName.length === 0) {
+		return Effect.fail(
+			new OrgClickHouseSettingsValidationError({
+				message: "ClickHouse database is required",
+			}),
+		)
+	}
+	if (!CLICKHOUSE_DATABASE_NAME.test(dbName)) {
+		return Effect.fail(
+			new OrgClickHouseSettingsValidationError({
+				message:
+					"ClickHouse database name must start with a letter, digit, or underscore and contain only letters, digits, underscores, or hyphens (max 128 characters)",
+			}),
+		)
+	}
+	return Effect.succeed(dbName)
+}
 
 const isIsoDateTime = (value: number | null | undefined) =>
-	value == null ? null : decodeIsoDateTimeStringSync(new Date(value).toISOString())
+	value == null ? null : decodeIsoDateTimeStringSync(DateTime.formatIso(DateTime.makeUnsafe(value)))
 
 const decodeStatus = (raw: string | null | undefined): "connected" | "error" | null => {
 	if (raw === "connected" || raw === "error") return raw
 	return null
-}
-
-/**
- * The bundled ClickHouse migrations, DDL parser and schema version: about 1 MB of source that only
- * an org with its own ClickHouse, or the schema admin endpoints, ever reads. Imported on first use
- * so a managed org's cold request never compiles it.
- */
-export const loadClickHouseSchema = Effect.promise(() => import("@maple/domain/clickhouse"))
-
-type ClickHouseSchemaModule = Effect.Success<typeof loadClickHouseSchema>
-
-const parseDesiredTables = ({
-	migrations: clickHouseMigrations,
-	parseEmittedStatement,
-	performanceOnlySearchColumns,
-}: ClickHouseSchemaModule): ReadonlyArray<DesiredTable> => {
-	const out: DesiredTable[] = []
-	for (const stmt of clickHouseMigrations[0]?.statements ?? []) {
-		// The snapshot (migration 0001) is pure DDL strings; backfill specs (only
-		// in later migrations) carry no desired-table shape, so skip them.
-		if (typeof stmt !== "string") continue
-		const parsed = parseEmittedStatement(stmt)
-		if (!parsed) continue
-		out.push({
-			name: parsed.name,
-			kind: parsed.kind,
-			columns:
-				parsed.kind === "table"
-					? Arr.filter(
-							parsed.columns,
-							(column) => !performanceOnlySearchColumns.has(`${parsed.name}.${column.name}`),
-						)
-					: [],
-			createStatement: stmt,
-		})
-	}
-	return out
 }
 
 export interface ClickHouseExecConfig {
@@ -667,6 +361,7 @@ export interface ClickHouseExecConfig {
 	readonly user: string
 	readonly password: string
 	readonly database: string
+	readonly headers?: Readonly<Record<string, string>>
 }
 
 const buildClickHouseHeaders = (config: ClickHouseExecConfig): Record<string, string> => {
@@ -674,6 +369,7 @@ const buildClickHouseHeaders = (config: ClickHouseExecConfig): Record<string, st
 		"Content-Type": "text/plain",
 		"X-ClickHouse-User": config.user,
 		"X-ClickHouse-Database": config.database,
+		...config.headers,
 	} satisfies Record<string, string>
 	if (config.password.length > 0) {
 		headers["X-ClickHouse-Key"] = config.password
@@ -793,7 +489,7 @@ const mapStatusToError = (
 }
 
 /** Schema reads and DDL answers are small; a body past this is not ClickHouse's. */
-const CLICKHOUSE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+export const CLICKHOUSE_MAX_RESPONSE_BYTES = Num.multiply(Num.multiply(8, 1024), 1024)
 
 const execClickHouseWithClient = (client: HttpClient.HttpClient, config: ClickHouseExecConfig, sql: string) =>
 	Effect.gen(function* () {
@@ -845,7 +541,7 @@ const execClickHouseWithClient = (client: HttpClient.HttpClient, config: ClickHo
 				Effect.fail(
 					new OrgClickHouseSettingsUpstreamUnavailableError({
 						message:
-							`Request to ClickHouse timed out after ${CLICKHOUSE_EXEC_TIMEOUT_MS / 1000}s. ` +
+							`Request to ClickHouse timed out after ${Num.divideUnsafe(CLICKHOUSE_EXEC_TIMEOUT_MS, 1000)}s. ` +
 							`The cluster is reachable but slow, or unreachable from Maple's network. ` +
 							`Maple's API egresses from Cloudflare — if your ClickHouse endpoint has an IP ` +
 							`allowlist / firewall it must accept that egress (prefer auth + TLS without ` +
@@ -869,12 +565,13 @@ const decodeColumnRow = Schema.decodeUnknownOption(
 
 const fetchActualSchema = (client: HttpClient.HttpClient, config: ClickHouseExecConfig) =>
 	Effect.gen(function* () {
+		const dbLit = escapeClickHouseString(config.database)
 		// Tables: name + engine. Engine="MaterializedView" → MV; everything else → table.
-		const tablesSql = `SELECT name, engine FROM system.tables WHERE database = '${Str.replace(/'/g, "''")(config.database)}' FORMAT JSONEachRow`
+		const tablesSql = `SELECT name, engine FROM system.tables WHERE database = '${dbLit}' FORMAT JSONEachRow`
 		const tablesText = yield* execClickHouseWithClient(client, config, tablesSql)
 		const tableRows = parseJsonEachRow(tablesText, decodeTableRow)
 
-		const columnsSql = `SELECT table, name, type FROM system.columns WHERE database = '${Str.replace(/'/g, "''")(config.database)}' FORMAT JSONEachRow`
+		const columnsSql = `SELECT table, name, type FROM system.columns WHERE database = '${dbLit}' FORMAT JSONEachRow`
 		const columnsText = yield* execClickHouseWithClient(client, config, columnsSql)
 		const columnRows = parseJsonEachRow(columnsText, decodeColumnRow)
 
@@ -905,23 +602,18 @@ const parseJsonEachRow = <A>(text: string, decode: (line: string) => Option.Opti
 	return Arr.flatMap(lines, (line) => Option.toArray(decode(line)))
 }
 
-// The migration runner + backfill chunking now live in the background
-// schema-apply Workflow (apps/api/src/workflows/ClickHouseSchemaApplyWorkflow.run.ts),
-// which `applySchema` kicks off. The `_maple_schema_migrations` bookkeeping
-// protocol is shared with `@maple/clickhouse-cli`.
-
 export class OrgClickHouseSettingsService extends Context.Service<
 	OrgClickHouseSettingsService,
 	OrgClickHouseSettingsServiceApi
 >()("@maple/backend/services/OrgClickHouseSettingsService", {
 	make: Effect.gen(function* () {
-		const database = yield* Database
-		const dbExecute = makeDbExecute(database, "OrgClickHouseSettingsService", toPersistenceError)
+		const store = yield* ClickHouseSettingsStore.make
 		const env = yield* Env
 		const httpClient = yield* HttpClient.HttpClient
-		const keyring = yield* secretKeyringFromEnv(env, toEncryptionError)
-		// Dev-only way past a per-org BYO row; the environment gate keeps it off deploys.
-		const ignoreOrgClickHouse = env.MAPLE_ENVIRONMENT === "development" && env.MAPLE_IGNORE_ORG_CLICKHOUSE
+		const autumn = yield* AutumnClient
+		const billingCustomers = yield* BillingCustomerResolver
+		const runtimeConfig = yield* OrgClickHouseRuntimeConfig
+		const keyring = yield* secretKeyringFromEnv(env, toOrgClickHouseEncryptionError)
 		// The background schema-apply Workflow, bound only by the api Worker that hosts it.
 		// Read optionally so other hosts and tests still construct the service.
 		const schemaApplyWorkflow = yield* Effect.serviceOption(SchemaApplyWorkflow)
@@ -935,7 +627,7 @@ export class OrgClickHouseSettingsService extends Context.Service<
 			const cached = yield* Ref.get(desiredTablesCache)
 			if (cached) return cached
 			const schema = yield* loadClickHouseSchema
-			const parsed = parseDesiredTables(schema)
+			const parsed = schema.parseDesiredTables()
 			yield* Ref.set(desiredTablesCache, parsed)
 			return parsed
 		})
@@ -950,78 +642,33 @@ export class OrgClickHouseSettingsService extends Context.Service<
 			)
 		})
 
-		const selectActiveRow = Effect.fn("OrgClickHouseSettingsService.selectActiveRow")(function* (
-			orgId: OrgId,
-		) {
-			const rows = yield* dbExecute((db) =>
-				db.run(
-					PG.from(OrgClickHouseSettings)
-						.select()
-						.where(($) => [$.orgId.eq(orgId)])
-						.limit(1),
+		type ByocEntitlement = "entitled" | "not_entitled" | "unknown"
+
+		// Billing that is not configured (self-hosted, local dev) grants all add-ons.
+		const checkByocEntitlement = (orgId: OrgId): Effect.Effect<ByocEntitlement> =>
+			billingCustomers.customerFor(orgId).pipe(
+				Effect.flatMap((customerId) => readCustomerCached(edgeCache, autumn, customerId)),
+				Effect.flatMap(({ result }) => ensureOk(result)),
+				Effect.map((customer): ByocEntitlement =>
+					customerHasFlag(customer, BRING_YOUR_OWN_CLOUD_FEATURE_ID) ? "entitled" : "not_entitled",
 				),
+				Effect.catchTags({
+					"@maple/http/errors/BillingNotConfiguredError": () =>
+						Effect.succeed<ByocEntitlement>("entitled"),
+					"@maple/http/errors/BillingUpstreamError": (error) =>
+						Effect.logWarning("Could not read Bring Your Own Cloud entitlement").pipe(
+							Effect.annotateLogs({ orgId, error: error.message }),
+							Effect.as<ByocEntitlement>("unknown"),
+						),
+					"@maple/http/errors/BillingAccountPersistenceError": (error) =>
+						Effect.logWarning("Could not read Bring Your Own Cloud entitlement").pipe(
+							Effect.annotateLogs({ orgId, error: error.message }),
+							Effect.as<ByocEntitlement>("unknown"),
+						),
+				}),
 			)
-			return Option.fromNullishOr(rows[0])
-		})
 
-		// The hot-path read: only the columns that end up in `CachedChSettings`.
-		// `selectActiveRow`'s `SELECT *` pulls all 14 including the encrypted
-		// password blobs and the migration bookkeeping, none of which this path
-		// looks at — and this is the read that runs on every warehouse query.
-		const selectCachedRow = Effect.fn("OrgClickHouseSettingsService.selectCachedRow")(function* (
-			orgId: OrgId,
-		) {
-			const rows = yield* dbExecute((db) =>
-				db.run(
-					PG.from(OrgClickHouseSettings)
-						.select(
-							"schemaVersion",
-							"syncStatus",
-							"chUrl",
-							"chUser",
-							"chDatabase",
-							"chPasswordCiphertext",
-							"chPasswordIv",
-							"chPasswordTag",
-						)
-						.where(($) => [$.orgId.eq(orgId)])
-						.limit(1),
-				),
-			)
-			return Option.fromNullishOr(rows[0])
-		})
-
-		/**
-		 * Drop the shared edge-cache entry for an org. Best-effort by contract —
-		 * `invalidate` logs and swallows backend failures, and the entry expires on
-		 * its TTL regardless.
-		 */
-		const invalidateSharedRuntimeConfig = (orgId: OrgId): Effect.Effect<void> =>
-			edgeCache.invalidate({ bucket: ORG_CH_CONFIG_CACHE_BUCKET, key: orgId })
-
-		// Bust the cached runtime config for an org after any write to its settings
-		// row, so the next warehouse query re-resolves rather than serving a stale
-		// value.
-		//
-		// Both tiers, always. Dropping only the memo would leave the shared entry
-		// to serve the pre-write value back to every OTHER isolate for the full
-		// six hours — the write would look applied to whoever made it and to
-		// nobody else.
-		const invalidateRuntimeConfigCache = (orgId: OrgId): Effect.Effect<boolean> =>
-			Effect.gen(function* () {
-				// Whether this org had a BYO row cached is the caller's retry gate (see
-				// `invalidateRuntimeConfig`), so read before deleting. A memo entry
-				// holding `null` means "we know this org is managed" — invalidating that
-				// changes no routing decision, so it does not count as a hit.
-				const memoized = runtimeConfigMemo.get(orgId)
-				const hadOverride = memoized !== undefined && memoized.value !== null
-				invalidateOrgRuntimeConfigMemo(orgId)
-				yield* invalidateSharedRuntimeConfig(orgId)
-				return hadOverride
-			})
-
-		const invalidateRuntimeConfig = (orgId: OrgId): Effect.Effect<boolean> =>
-			invalidateRuntimeConfigCache(orgId)
+		const { selectActiveRow } = store
 
 		const requireActiveRow = Effect.fn("OrgClickHouseSettingsService.requireActiveRow")(function* (
 			orgId: OrgId,
@@ -1033,29 +680,14 @@ export class OrgClickHouseSettingsService extends Context.Service<
 			})
 		})
 
-		// `orgId` is the org the row (or its cache entry) was looked up by.
-		const decryptStoredPassword = (
-			orgId: OrgId,
-			row: Pick<ActiveRow, "chUrl" | "chPasswordCiphertext" | "chPasswordIv" | "chPasswordTag">,
-		): Effect.Effect<string, OrgClickHouseSettingsEncryptionError> =>
-			row.chPasswordCiphertext !== null && row.chPasswordIv !== null && row.chPasswordTag !== null
-				? decryptToken(
-						keyring,
-						{ orgId, chUrl: row.chUrl },
-						{
-							ciphertext: row.chPasswordCiphertext,
-							iv: row.chPasswordIv,
-							tag: row.chPasswordTag,
-						},
-					)
-				: Effect.succeed("")
-
 		const toResponse = (row: ActiveRow | null | undefined): OrgClickHouseSettingsResponse =>
 			new OrgClickHouseSettingsResponse({
 				configured: row != null,
 				chUrl: row?.chUrl ?? null,
 				chUser: row?.chUser ?? null,
 				chDatabase: row?.chDatabase ?? null,
+				accessClientId: row?.accessClientId ?? null,
+				hasAccessClientSecret: row != null && hasStoredAccessSecret(row),
 				syncStatus: decodeStatus(row?.syncStatus),
 				lastSyncAt: isIsoDateTime(row?.lastSyncAt ?? null),
 				lastSyncError: row?.lastSyncError ?? null,
@@ -1082,48 +714,99 @@ export class OrgClickHouseSettingsService extends Context.Service<
 			yield* Effect.annotateCurrentSpan("tenant.userId", userId)
 			yield* requireAdmin(permissions)
 
+			const entitled = yield* checkByocEntitlement(orgId)
+			if (entitled === "not_entitled") {
+				return yield* new OrgClickHouseSettingsForbiddenError({
+					message: "Add the Bring Your Own Cloud add-on to configure your own ClickHouse.",
+				})
+			}
+			if (entitled === "unknown") {
+				return yield* new OrgClickHouseSettingsPersistenceError({
+					message: "Could not confirm your Bring Your Own Cloud add-on with billing. Try again.",
+				})
+			}
+
 			const url = yield* normalizeHttpUrl(payload.url)
 			const user = Str.trim(payload.user)
-			const dbName = Str.trim(payload.database)
 			if (user.length === 0) {
 				return yield* new OrgClickHouseSettingsValidationError({
 					message: "ClickHouse user is required",
 				})
 			}
-			if (dbName.length === 0) {
-				return yield* new OrgClickHouseSettingsValidationError({
-					message: "ClickHouse database is required",
-				})
-			}
-
-			// If the user left the password blank on a re-save, reuse the existing
-			// stored password (decrypted from the previous row) ONLY when the URL,
-			// user, and database are unchanged. Otherwise we'd be silently sending
-			// the stored credential to a different host — an SSRF / credential
-			// disclosure path. Force the user to re-enter the password when any
-			// connection identifier changes.
+			// Reuse stored secrets on blank re-save only when endpoint identifiers are unchanged.
 			const existingRow = yield* selectActiveRow(orgId)
+			// A saved name from before the allowlist stays valid, so its credentials can still rotate.
+			const keepsStoredDatabase =
+				Option.isSome(existingRow) && existingRow.value.chDatabase === Str.trim(payload.database)
+			const dbName = keepsStoredDatabase
+				? Str.trim(payload.database)
+				: yield* validateClickHouseDatabase(payload.database)
+			const sameEndpoint =
+				Option.isSome(existingRow) &&
+				existingRow.value.chUrl === url &&
+				existingRow.value.chUser === user &&
+				existingRow.value.chDatabase === dbName
+
 			let plainPassword = Str.trim(payload.password ?? "")
 			if (plainPassword.length === 0 && Option.isSome(existingRow)) {
-				const existing = existingRow.value
-				const sameEndpoint =
-					existing.chUrl === url && existing.chUser === user && existing.chDatabase === dbName
 				if (!sameEndpoint) {
 					return yield* new OrgClickHouseSettingsValidationError({
 						message: "Password is required when changing the ClickHouse URL, user, or database",
 					})
 				}
-				plainPassword = yield* decryptStoredPassword(existing.orgId, existing)
+				plainPassword = yield* decryptStoredClickHousePassword(
+					keyring,
+					existingRow.value.orgId,
+					existingRow.value,
+				)
 			}
-			yield* validateClickHouseCredentialTransport(url, plainPassword)
 
-			// Connect-and-validate: hit the cluster with `SELECT 1` so a typo'd
-			// host or token surfaces here rather than after the user closes the
-			// dialog. No DDL is run — applying the schema is a separate explicit
-			// action via the diff/apply endpoints.
+			const accessClientId = Str.trim(payload.accessClientId ?? "")
+			let plainAccessSecret = Str.trim(payload.accessClientSecret ?? "")
+			if (accessClientId.length === 0 && plainAccessSecret.length > 0) {
+				return yield* new OrgClickHouseSettingsValidationError({
+					message: "Access client ID is required when setting an Access client secret",
+				})
+			}
+			if (accessClientId.length > 0 && plainAccessSecret.length === 0) {
+				if (
+					Option.isSome(existingRow) &&
+					sameEndpoint &&
+					existingRow.value.accessClientId === accessClientId &&
+					hasStoredAccessSecret(existingRow.value)
+				) {
+					plainAccessSecret = yield* decryptStoredClickHouseAccessSecret(
+						keyring,
+						existingRow.value.orgId,
+						existingRow.value,
+					)
+				} else {
+					return yield* new OrgClickHouseSettingsValidationError({
+						message:
+							"Access client secret is required when setting or changing the Access client ID or endpoint",
+					})
+				}
+			}
+
+			const hasAccessCredentials = accessClientId.length > 0 && plainAccessSecret.length > 0
+			yield* validateClickHouseCredentialTransport(url, plainPassword, hasAccessCredentials)
+
+			const accessHeaders = resolveClickHouseAccessHeaders(
+				hasAccessCredentials ? { accessClientId, accessClientSecret: plainAccessSecret } : {},
+				env,
+				url,
+			)
+
+			// Validate connectivity with SELECT 1 before saving; DDL runs separately.
 			yield* execClickHouseWithClient(
 				httpClient,
-				{ url, user, password: plainPassword, database: dbName },
+				{
+					url,
+					user,
+					password: plainPassword,
+					database: dbName,
+					...(accessHeaders !== undefined ? { headers: accessHeaders } : undefined),
+				},
 				"SELECT 1",
 			)
 
@@ -1131,52 +814,35 @@ export class OrgClickHouseSettingsService extends Context.Service<
 				plainPassword.length > 0
 					? yield* encryptToken(keyring, { orgId, chUrl: url }, plainPassword)
 					: null
+			const encryptedAccessSecret = hasAccessCredentials
+				? yield* encryptAccessSecret(keyring, { orgId, chUrl: url }, plainAccessSecret)
+				: null
 
 			const now = yield* Clock.currentTimeMillis
-			yield* dbExecute((db) =>
-				db.run(
-					PG.insertInto(OrgClickHouseSettings)
-						.values({
-							orgId,
-							chUrl: url,
-							chUser: user,
-							chPasswordCiphertext: encryptedPassword?.ciphertext ?? null,
-							chPasswordIv: encryptedPassword?.iv ?? null,
-							chPasswordTag: encryptedPassword?.tag ?? null,
-							chDatabase: dbName,
-							syncStatus: "connected",
-							lastSyncAt: now,
-							lastSyncError: null,
-							// schemaVersion is preserved across re-saves; credentials
-							// changing doesn't invalidate the schema apply state.
-							schemaVersion: Option.isSome(existingRow)
-								? existingRow.value.schemaVersion
-								: null,
-							createdAt: Option.isSome(existingRow) ? existingRow.value.createdAt : now,
-							updatedAt: now,
-							createdBy: Option.isSome(existingRow) ? existingRow.value.createdBy : userId,
-							updatedBy: userId,
-						})
-						.onConflictDoUpdate({
-							target: ["orgId"],
-							set: {
-								chUrl: url,
-								chUser: user,
-								chPasswordCiphertext: encryptedPassword?.ciphertext ?? null,
-								chPasswordIv: encryptedPassword?.iv ?? null,
-								chPasswordTag: encryptedPassword?.tag ?? null,
-								chDatabase: dbName,
-								syncStatus: "connected",
-								lastSyncAt: now,
-								lastSyncError: null,
-								updatedAt: now,
-								updatedBy: userId,
-							},
-						}),
-				),
-			)
+			yield* store.save({
+				orgId,
+				chUrl: url,
+				chUser: user,
+				chPasswordCiphertext: encryptedPassword?.ciphertext ?? null,
+				chPasswordIv: encryptedPassword?.iv ?? null,
+				chPasswordTag: encryptedPassword?.tag ?? null,
+				chDatabase: dbName,
+				accessClientId: hasAccessCredentials ? accessClientId : null,
+				accessClientSecretCiphertext: encryptedAccessSecret?.ciphertext ?? null,
+				accessClientSecretIv: encryptedAccessSecret?.iv ?? null,
+				accessClientSecretTag: encryptedAccessSecret?.tag ?? null,
+				syncStatus: "connected",
+				lastSyncAt: now,
+				lastSyncError: null,
+				// Preserve schemaVersion across credential re-saves.
+				schemaVersion: Option.isSome(existingRow) ? existingRow.value.schemaVersion : null,
+				createdAt: Option.isSome(existingRow) ? existingRow.value.createdAt : now,
+				updatedAt: now,
+				createdBy: Option.isSome(existingRow) ? existingRow.value.createdBy : userId,
+				updatedBy: userId,
+			})
 
-			yield* invalidateRuntimeConfigCache(orgId)
+			yield* runtimeConfig.invalidateRuntimeConfig(orgId)
 			const refreshed = yield* selectActiveRow(orgId)
 			return toResponse(Option.getOrUndefined(refreshed))
 		})
@@ -1187,22 +853,29 @@ export class OrgClickHouseSettingsService extends Context.Service<
 		) {
 			yield* Effect.annotateCurrentSpan("orgId", orgId)
 			yield* requireAdmin(permissions)
-			yield* dbExecute((db) =>
-				db.run(PG.deleteFrom(OrgClickHouseSettings).where(($) => [$.orgId.eq(orgId)])),
-			)
-			yield* invalidateRuntimeConfigCache(orgId)
+			yield* store.remove(orgId)
+			yield* runtimeConfig.invalidateRuntimeConfig(orgId)
 			return new OrgClickHouseSettingsDeleteResponse({ configured: false })
 		})
 
 		const loadConfigForRow = (row: ActiveRow) =>
 			Effect.gen(function* () {
-				const password = yield* decryptStoredPassword(row.orgId, row)
-				yield* validateClickHouseCredentialTransport(row.chUrl, password)
+				const password = yield* decryptStoredClickHousePassword(keyring, row.orgId, row)
+				const accessClientSecret = yield* decryptStoredClickHouseAccessSecret(keyring, row.orgId, row)
+				const hasAccessCredentials =
+					(row.accessClientId ?? "").length > 0 && accessClientSecret.length > 0
+				yield* validateClickHouseCredentialTransport(row.chUrl, password, hasAccessCredentials)
+				const accessHeaders = resolveClickHouseAccessHeaders(
+					hasAccessCredentials ? { accessClientId: row.accessClientId, accessClientSecret } : {},
+					env,
+					row.chUrl,
+				)
 				return {
 					url: row.chUrl,
 					user: row.chUser,
 					password,
 					database: row.chDatabase,
+					...(accessHeaders !== undefined ? { headers: accessHeaders } : undefined),
 				}
 			})
 
@@ -1230,20 +903,8 @@ export class OrgClickHouseSettingsService extends Context.Service<
 			let appliedSchemaVersion = row.schemaVersion ?? null
 			if (shouldHealSchemaVersion(entries, row.schemaVersion ?? null, clickHouseSchemaVersion)) {
 				const now = yield* Clock.currentTimeMillis
-				yield* dbExecute((db) =>
-					db.run(
-						PG.update(OrgClickHouseSettings)
-							.set({
-								schemaVersion: clickHouseSchemaVersion,
-								syncStatus: "connected",
-								lastSyncAt: now,
-								lastSyncError: null,
-								updatedAt: now,
-							})
-							.where(($) => [$.orgId.eq(orgId)]),
-					),
-				)
-				yield* invalidateRuntimeConfigCache(orgId)
+				yield* store.recordSchemaVersion(orgId, clickHouseSchemaVersion, now)
+				yield* runtimeConfig.invalidateRuntimeConfig(orgId)
 				appliedSchemaVersion = clickHouseSchemaVersion
 				yield* Effect.annotateCurrentSpan("maple.clickhouse.schema_version_healed", true)
 				yield* Effect.logInfo("Self-healed ClickHouse schema_version to current version").pipe(
@@ -1262,558 +923,12 @@ export class OrgClickHouseSettingsService extends Context.Service<
 			})
 		})
 
-		// Kick off the background schema-apply Workflow. The heavy work (chunked
-		// backfill migrations + snapshot-diff reconcile) runs there so it never
-		// hits the Worker request budget; the client polls `applySchemaStatus`.
-		const applySchema = Effect.fn("OrgClickHouseSettingsService.applySchema")(function* (
-			orgId: OrgId,
-			userId: UserId,
-			permissions: Policy.Grants,
-		) {
-			yield* Effect.annotateCurrentSpan("orgId", orgId)
-			yield* Effect.annotateCurrentSpan("tenant.userId", userId)
-			yield* requireAdmin(permissions)
-			yield* requireActiveRow(orgId)
-
-			// Resolve the binding BEFORE claiming: a missing binding must not leave
-			// a queued row behind that every later attempt reads as already_running.
-			if (Option.isNone(schemaApplyWorkflow)) {
-				return yield* new OrgClickHouseSettingsPersistenceError({
-					message: "Schema-apply workflow binding unavailable",
-				})
-			}
-			const workflow = schemaApplyWorkflow.value
-
-			// Atomic claim: the conflict-update is gated so exactly one of two
-			// concurrent applySchema calls wins (interleaved workflow instances
-			// would race destructive DROP/TRUNCATE/backfill migrations). A
-			// queued/running row that stopped updating for STALE_APPLY_RUN_MS is
-			// reclaimable: the workflow stamps progress on every step and heartbeats
-			// long ones, so a silent stall that long means the instance died.
-			const now = yield* Clock.currentTimeMillis
-			// The run id fences every progress write: an instance reclaimed as stale finds it
-			// replaced and stops instead of writing over (or migrating under) the new run.
-			const runId = yield* Effect.sync(() => randomUUID())
-			const claimed = yield* dbExecute((db) =>
-				db.run(
-					PG.insertInto(OrgClickHouseSchemaApplyRuns)
-						.values({
-							orgId,
-							workflowInstanceId: runId,
-							status: "queued",
-							phase: "queued",
-							currentMigration: null,
-							stepsTotal: null,
-							stepsDone: null,
-							appliedVersions: null,
-							skipped: null,
-							errorMessage: null,
-							startedAt: null,
-							finishedAt: null,
-							createdAt: now,
-							updatedAt: now,
-						})
-						.onConflictDoUpdate({
-							target: ["orgId"],
-							where: ($) =>
-								PG.or(
-									$.status.notIn("queued", "running"),
-									$.updatedAt.lt(now - STALE_APPLY_RUN_MS),
-								),
-							set: {
-								workflowInstanceId: runId,
-								status: "queued",
-								phase: "queued",
-								currentMigration: null,
-								stepsTotal: null,
-								stepsDone: null,
-								appliedVersions: null,
-								skipped: null,
-								errorMessage: null,
-								startedAt: null,
-								finishedAt: null,
-								updatedAt: now,
-							},
-						})
-						.returning("orgId"),
-				),
-			)
-			if (claimed.length === 0) {
-				return new OrgClickHouseApplySchemaStarted({ status: "already_running" })
-			}
-
-			yield* workflow.create({ orgId, runId }).pipe(
-				Effect.mapError(
-					(error) =>
-						new OrgClickHouseSettingsPersistenceError({
-							message: `Failed to start schema-apply workflow: ${error.message}`,
-						}),
-				),
-				// No workflow exists to move the claim off "queued", so release it
-				// here (best-effort) — otherwise the org is wedged on already_running
-				// until manual database repair.
-				Effect.tapError((error) =>
-					database
-						.execute((db) =>
-							db.run(
-								PG.update(OrgClickHouseSchemaApplyRuns)
-									.set({
-										status: "failed",
-										errorMessage: error.message,
-										finishedAt: now,
-										updatedAt: now,
-									})
-									.where(($) => [
-										$.orgId.eq(orgId),
-										$.workflowInstanceId.eq(runId),
-										$.status.eq("queued"),
-									]),
-							),
-						)
-						.pipe(Effect.ignore),
-				),
-			)
-
-			return new OrgClickHouseApplySchemaStarted({ status: "started" })
+		const { applySchema, applySchemaStatus } = makeSchemaApplication({
+			store,
+			requireAdmin,
+			requireActiveRow,
+			schemaApplyWorkflow,
 		})
-
-		const applySchemaStatus = Effect.fn("OrgClickHouseSettingsService.applySchemaStatus")(function* (
-			orgId: OrgId,
-			permissions: Policy.Grants,
-		) {
-			yield* Effect.annotateCurrentSpan("orgId", orgId)
-			yield* requireAdmin(permissions)
-			const rows = yield* dbExecute((db) =>
-				db.run(
-					PG.from(OrgClickHouseSchemaApplyRuns)
-						.select()
-						.where(($) => [$.orgId.eq(orgId)])
-						.limit(1),
-				),
-			)
-			const row = rows[0]
-			if (row === undefined) {
-				return new OrgClickHouseApplySchemaStatus({
-					status: "idle",
-					phase: null,
-					currentMigration: null,
-					stepsTotal: null,
-					stepsDone: null,
-					appliedVersions: [],
-					skipped: [],
-					errorMessage: null,
-					startedAt: null,
-					finishedAt: null,
-				})
-			}
-			let appliedVersions: ReadonlyArray<number> = []
-			if (Arr.isArray(row.appliedVersions)) {
-				appliedVersions = Arr.map(row.appliedVersions, (v) => Number(v))
-			}
-			const status =
-				row.status === "queued" ||
-				row.status === "running" ||
-				row.status === "succeeded" ||
-				row.status === "failed"
-					? row.status
-					: "idle"
-			return new OrgClickHouseApplySchemaStatus({
-				status,
-				phase: row.phase ?? null,
-				currentMigration: row.currentMigration ?? null,
-				stepsTotal: row.stepsTotal ?? null,
-				stepsDone: row.stepsDone ?? null,
-				appliedVersions,
-				skipped: decodeSkippedEntries(row.skipped),
-				errorMessage: row.errorMessage ?? null,
-				startedAt: row.startedAt,
-				finishedAt: row.finishedAt,
-			})
-		})
-
-		// The narrow Postgres read behind the memo. Returns the ENCRYPTED row
-		// projection (or `null` for a managed org); decryption happens per-request
-		// in `resolveRuntimeConfig`, so plaintext credentials never enter a cache.
-		const readSettingsFromPostgres = (orgId: OrgId) =>
-			selectCachedRow(orgId).pipe(
-				Effect.map((row) => (Option.isSome(row) ? toCachedChSettings(row.value) : null)),
-			)
-
-		const storeCachedSettings = (orgId: OrgId, value: CachedChSettings | null, nowMs: number) => {
-			runtimeConfigMemo.set(orgId, {
-				value,
-				freshUntil: nowMs + ORG_CH_CONFIG_MEMO_TTL_MS,
-				hardUntil: nowMs + ORG_CH_CONFIG_MEMO_HARD_MS,
-			})
-		}
-
-		// Batched sibling of `selectCachedRow`, same projection plus `orgId` so the
-		// rows can be keyed back to the orgs that were asked for. One statement for
-		// the whole set: the dial is the cost, not the row count.
-		const selectCachedRowsForOrgs = Effect.fn("OrgClickHouseSettingsService.selectCachedRowsForOrgs")(
-			function* (orgIds: ReadonlyArray<OrgId>) {
-				const rows = yield* dbExecute((db) =>
-					db.run(
-						PG.from(OrgClickHouseSettings)
-							.select(
-								"orgId",
-								"schemaVersion",
-								"syncStatus",
-								"chUrl",
-								"chUser",
-								"chDatabase",
-								"chPasswordCiphertext",
-								"chPasswordIv",
-								"chPasswordTag",
-							)
-							.where(($) => [$.orgId.in_(...orgIds)]),
-					),
-				)
-				return rows
-			},
-		)
-
-		const primeRuntimeConfigs = Effect.fn("OrgClickHouseSettingsService.primeRuntimeConfigs")(function* (
-			orgIds: ReadonlyArray<OrgId>,
-		) {
-			const nowMs = yield* Clock.currentTimeMillis
-			// Only orgs whose entry is absent or no longer fresh. Skipping the
-			// fresh ones is what makes this safe to call unconditionally: priming
-			// can never overwrite a newer value with an older read.
-			const pending = Arr.dedupe(
-				Arr.filter(orgIds, (orgId) => {
-					const memoized = runtimeConfigMemo.get(orgId)
-					return memoized === undefined || nowMs >= memoized.freshUntil
-				}),
-			)
-			yield* Effect.annotateCurrentSpan({
-				"maple.clickhouse.config.prime_requested": orgIds.length,
-				"maple.clickhouse.config.primed_orgs": pending.length,
-			})
-			if (Arr.isReadonlyArrayEmpty(pending)) return
-
-			const rows = yield* selectCachedRowsForOrgs(pending)
-			const byOrgId = new Map(Arr.map(rows, (row) => [row.orgId, row] as const))
-			const writeNowMs = yield* Clock.currentTimeMillis
-			for (const orgId of pending) {
-				const row = byOrgId.get(orgId)
-				storeCachedSettings(orgId, row === undefined ? null : toCachedChSettings(row), writeNowMs)
-			}
-		})
-
-		/**
-		 * Refresh a stale memo entry without making the caller wait for it.
-		 *
-		 * Forked into the *triggering request's* scope, never detached. This is the
-		 * whole correctness argument: Cloudflare owns I/O objects per-request, so a
-		 * fiber that outlives its request and then touches a socket it opened there
-		 * fails with "Cannot perform I/O on behalf of a different request".
-		 * `Effect.forkIn(scope)` guarantees interruption when the request scope
-		 * closes, so every socket this fiber opens is opened and consumed inside the
-		 * request that created it.
-		 *
-		 * Interruption is a no-op for correctness: the memo is written only on
-		 * success, so an interrupted refresh leaves the stale entry exactly as it
-		 * was and the next request tries again. The work is a ~26ms Postgres read
-		 * racing warehouse queries that take an order of magnitude longer, so it
-		 * lands well before the scope closes in practice.
-		 *
-		 * `waitUntil` is deliberately NOT used: the worker never passes Cloudflare's
-		 * `ExecutionContext` into the Effect graph (see `worker.ts`), and reaching it
-		 * through a module-scoped mutable would register one request's refresh on
-		 * another's context — manufacturing the very hazard above.
-		 *
-		 * Failures are swallowed after a warning: this is a cache refresh, and the
-		 * real query behind it reports failures with proper context.
-		 */
-		const refreshCachedSettings = Effect.fnUntraced(function* (orgId: OrgId, nowMs: number) {
-			const startedAt = refreshInFlight.get(orgId)
-			if (startedAt !== undefined && nowMs - startedAt < REFRESH_MARKER_STALE_MS) return false
-			refreshInFlight.set(orgId, nowMs)
-
-			// Through the shared tier, not straight to Postgres. This fires once per
-			// isolate per org per soft TTL, so sending it to Postgres would mean
-			// every isolate re-dialling the database every five minutes for a row
-			// that changes on onboarding — most of the reads this tier exists to
-			// remove. Refreshing the memo from a shared entry that writes evict is
-			// the intended convergence path, not a staleness leak.
-			const work = readSharedOrPostgres(orgId).pipe(
-				Effect.zipWith(Clock.currentTimeMillis, (value, writeNowMs) =>
-					storeCachedSettings(orgId, value, writeNowMs),
-				),
-				Effect.tapError((error) =>
-					Effect.logWarning("Org ClickHouse config refresh failed; serving stale").pipe(
-						Effect.annotateLogs({ orgId, error: String(error) }),
-					),
-				),
-				Effect.ignore,
-				// Runs on interruption too, so a scope that closes mid-refresh cannot
-				// leave a marker that blocks the next refresh for REFRESH_MARKER_STALE_MS.
-				Effect.ensuring(Effect.sync(() => refreshInFlight.delete(orgId))),
-			)
-
-			// Scoped rather than detached — see `forkRequestScoped` for why anything
-			// that touches Postgres must not outlive the invocation that owns the
-			// socket. This call site is where that rule was first worked out.
-			yield* forkRequestScoped(work)
-			return true
-		})
-
-		// The cached settings row behind `resolveRuntimeConfig`.
-		//
-		// `selectCachedRow` is a Postgres round-trip on the hot path of EVERY
-		// warehouse SQL execution, and the bucket-cache fan-out re-runs it once per
-		// missing range — so this must not block. A module-scoped in-isolate memo
-		// answers it with zero network, and past its soft TTL it keeps answering
-		// from the stale value while a background fiber refreshes it.
-		//
-		// Behind the memo sits ONE shared tier, on the Workers Cache API. Two
-		// earlier attempts at this were reverted, and the difference is worth
-		// spelling out, because the naive reading of that history ("a shared cache
-		// cannot work here") is too strong and would rule out the case it does fix.
-		//
-		// The first attempt (a 1h edge-cache entry) measured, over 7 days: 241
-		// completed reads at a span p50 of 26ms, against 1079 abandoned at the 40ms
-		// deadline costing a p50 of 2547ms — because `cache.match()` cannot be
-		// cancelled, so the abandoned read kept holding one of the Worker's six
-		// connection slots and the Postgres fallback queued behind it. The second
-		// (#387) moved the tier to Workers KV on the theory that a KV `get` is a
-		// cancellable subrequest; it was worse (92ms completed vs 6ms on the Cache
-		// API, 79% still hitting the deadline) and `apps/alerting`, which was most
-		// of the volume, has no KV binding at all.
-		//
-		// What actually drove that 82% abandonment was CONCURRENCY WITHIN ONE
-		// REQUEST, not the tier. A `cache.match()` occupies one of the six
-		// connection slots while it waits for headers, so the timeout rate scales
-		// with how many reads a single request issues — measured at 8.4% for one
-		// read and 35.9% for four (see `DEFAULT_EDGE_CACHE_READ_TIMEOUT_MS`). The
-		// org-config bucket was being read 22 times in a single alerting request
-		// (106 traces doing 22 resolutions each, half of all of them). Those reads
-		// congested each other, and each abandoned one held a slot the Postgres
-		// fallback then queued behind.
-		//
-		// That fan-out is gone: `AlertsService` now calls `primeRuntimeConfigs` to
-		// resolve the whole set in one statement, and the HTTP query paths call
-		// `warehouse.warmRoute` once per request before fanning out. What remains is
-		// the opposite shape — a dashboard load fires 5-17 parallel requests that
-		// land on DIFFERENT cold isolates, one config read each, before any
-		// warehouse `fetch()` is holding a slot. Measured in bursts of 17, 9, 9, 9,
-		// 8, 8 blocking reads in a single second. A per-isolate memo cannot help
-		// across isolates and neither can `warmRoute`; a shared entry can, because
-		// the first isolate to resolve populates it for the rest.
-		//
-		// So: one read per request, issued before the warehouse queries. Do NOT
-		// reintroduce a per-org cache read inside a fan-out — prime instead.
-		//
-		// The read deadline is deliberately left at the default. Raising it looks
-		// tempting given how expensive `compute` is here, but the latency
-		// distribution is bimodal, not long-tailed: a read that will succeed has
-		// done so by ~20ms, the entire 40-249ms band is 0.5% of reads, and anything
-		// past that is hung rather than slow. A longer deadline would buy almost no
-		// extra hits and charge the full deadline to every hung read.
-		//
-		// `skipReadWhenSlotsHeld` because this bucket's timeouts are exactly the
-		// reads issued while other outbound I/O holds a connection slot — a shape
-		// the per-isolate breaker can never learn, since each isolate reads this
-		// bucket at most once per memo window (measured: the most timeouts of any
-		// bucket, zero breaker skips). With `compute` a ~20ms indexed row read,
-		// skipping straight to Postgres beats a 40ms deadline gamble that loses
-		// 27% of the time at a p50 of 621ms per loss.
-		const readSharedOrPostgres = (orgId: OrgId) =>
-			edgeCache
-				.getOrCompute(
-					{
-						bucket: ORG_CH_CONFIG_CACHE_BUCKET,
-						key: orgId,
-						ttlSeconds: ORG_CH_CONFIG_CACHE_TTL_SECONDS,
-						schema: CachedChSettingsEnvelope,
-						skipReadWhenSlotsHeld: true,
-					},
-					readSettingsFromPostgres(orgId).pipe(Effect.map((settings) => ({ settings }))),
-				)
-				.pipe(
-					Effect.tap((result) =>
-						Effect.annotateCurrentSpan(
-							"maple.clickhouse.config.source",
-							result.hit ? "edge_cache" : "postgres",
-						),
-					),
-					Effect.map((result) => result.value.settings),
-				)
-
-		const resolveCachedSettings = Effect.fn("OrgClickHouseSettingsService.resolveCachedSettings")(
-			function* (orgId: OrgId) {
-				const nowMs = yield* Clock.currentTimeMillis
-				const memoized = runtimeConfigMemo.get(orgId)
-
-				if (memoized !== undefined && nowMs < memoized.freshUntil) {
-					yield* Effect.annotateCurrentSpan({
-						"maple.clickhouse.config.source": "memo",
-					})
-					return memoized.value
-				}
-
-				if (memoized !== undefined && nowMs < memoized.hardUntil) {
-					const forked = yield* refreshCachedSettings(orgId, nowMs)
-					yield* Effect.annotateCurrentSpan({
-						"maple.clickhouse.config.source": "memo_stale",
-						"maple.clickhouse.config.refresh_forked": forked,
-						"maple.clickhouse.config.stale_age_ms":
-							nowMs - (memoized.freshUntil - ORG_CH_CONFIG_MEMO_TTL_MS),
-					})
-					return memoized.value
-				}
-
-				// Reuse a very recent failure rather than re-discovering it. Checked
-				// only on this branch: a usable memo above never reaches Postgres, so
-				// a blip can never take a served org offline — only callers that were
-				// going to make the blocking read anyway are short-circuited.
-				const failed = runtimeConfigFailures.get(orgId)
-				if (failed !== undefined && nowMs - failed.atMs < ORG_CH_CONFIG_FAILURE_TTL_MS) {
-					yield* Effect.annotateCurrentSpan({
-						"maple.clickhouse.config.source": "postgres_failed",
-						"maple.clickhouse.config.failure_reused": true,
-					})
-					return yield* failed.error
-				}
-
-				// Overwritten by `readSharedOrPostgres` on success; setting it first
-				// leaves failures attributed to the Postgres compute path.
-				yield* Effect.annotateCurrentSpan({
-					"maple.clickhouse.config.source": "postgres",
-				})
-				const cached = yield* readSharedOrPostgres(orgId).pipe(
-					Effect.tapError((error) =>
-						Effect.sync(() => runtimeConfigFailures.set(orgId, { error, atMs: nowMs })),
-					),
-				)
-				runtimeConfigFailures.delete(orgId)
-				storeCachedSettings(orgId, cached, nowMs)
-				return cached
-			},
-		)
-
-		/**
-		 * Ciphertexts that did not open straight from Postgres, so a broken row is not re-read per
-		 * call. A marker expires: the reseal pass may repair the row behind the cache.
-		 */
-		const unopenablePasswords = new Map<
-			OrgId,
-			{ readonly ciphertext: string | null; readonly atMs: number }
-		>()
-
-		/**
-		 * The cached settings with their password opened. The cache outlives a reseal and a key
-		 * rotation, so a triple that will not open is dropped and the row read again, once: `null`
-		 * when the row is gone by then.
-		 */
-		const openCachedPassword = (orgId: OrgId, cached: CachedChSettings) =>
-			decryptStoredPassword(orgId, cached).pipe(
-				Effect.map((password) => ({ settings: cached, password })),
-				Effect.catchTag("@maple/http/errors/OrgClickHouseSettingsEncryptionError", (error) =>
-					Effect.gen(function* () {
-						const nowMs = yield* Clock.currentTimeMillis
-						const marker = unopenablePasswords.get(orgId)
-						if (
-							marker !== undefined &&
-							marker.ciphertext === cached.chPasswordCiphertext &&
-							nowMs - marker.atMs < UNOPENABLE_PASSWORD_RECHECK_MS
-						) {
-							return yield* error
-						}
-						yield* invalidateRuntimeConfigCache(orgId)
-						const fresh = yield* resolveCachedSettings(orgId)
-						if (fresh === null) return null
-						const password = yield* decryptStoredPassword(orgId, fresh).pipe(
-							Effect.tapError(() =>
-								Effect.sync(() =>
-									unopenablePasswords.set(orgId, {
-										ciphertext: fresh.chPasswordCiphertext,
-										atMs: nowMs,
-									}),
-								),
-							),
-						)
-						return { settings: fresh, password }
-					}),
-				),
-			)
-
-		const resolveRuntimeConfig = Effect.fn("OrgClickHouseSettingsService.resolveRuntimeConfig")(
-			function* (orgId: OrgId) {
-				if (ignoreOrgClickHouse) {
-					yield* Effect.annotateCurrentSpan("maple.clickhouse.config.source", "ignored_dev")
-					return Option.none<RuntimeBackendConfig>()
-				}
-				const cached = yield* resolveCachedSettings(orgId)
-
-				if (cached === null) {
-					return Option.none<RuntimeBackendConfig>()
-				}
-				// Reads always use the org's ClickHouse when configured — we must NOT fall
-				// back to Tinybird here, or we'd hide data already written to CH. But the
-				// ingest gateway only *writes* to CH when `schema_version` matches the running
-				// `clickHouseSchemaVersion`, so a stale value means ingest is silently landing
-				// in Tinybird while we read CH. Surface that split as a span attribute for
-				// alerting; the schemaDiff path self-heals the value when the live schema is
-				// in sync.
-				const { clickHouseSchemaVersion } = yield* loadClickHouseSchema
-				yield* Effect.annotateCurrentSpan(
-					"maple.clickhouse.schema_drift",
-					cached.schemaVersion !== clickHouseSchemaVersion,
-				)
-				const opened = yield* openCachedPassword(orgId, cached)
-				if (opened === null) {
-					return Option.none<RuntimeBackendConfig>()
-				}
-				const { settings, password } = opened
-				yield* validateClickHouseCredentialTransport(settings.chUrl, password).pipe(
-					Effect.mapError(
-						(cause) =>
-							new OrgClickHouseSettingsStoredConfigInvalidError({
-								message: cause.message,
-								cause,
-							}),
-					),
-				)
-				return Option.some<RuntimeBackendConfig>({
-					backend: "clickhouse",
-					url: settings.chUrl,
-					user: settings.chUser,
-					password,
-					database: settings.chDatabase,
-				})
-			},
-		)
-
-		// Mirror the ingest gateway's `clickhouse_ready` gate (apps/ingest/src/main.rs
-		// `native_destination_for` + its routing query:
-		// `sync_status = 'connected' AND schema_version = CLICKHOUSE_SCHEMA_VERSION`).
-		// The gateway only writes an org's frames to its own ClickHouse when this
-		// holds; otherwise it falls back to managed Tinybird. Reads of gateway-written
-		// data (e.g. the Cloudflare poller's `metrics_sum` rows) must consult this same
-		// gate so they resolve to the warehouse the write actually landed in.
-		//
-		// Unlike `resolveRuntimeConfig` — which deliberately ignores readiness because
-		// the org's own collector writes traces/logs straight to its CH regardless —
-		// this gate matters for data whose ONLY writer is the readiness-aware gateway.
-		//
-		// Deliberately NOT behind `resolveCachedSettings`, even though it is the same
-		// row. That path memoizes per isolate for 5 minutes, and this gate decides
-		// which warehouse a read is answered from: a stale `false` right after
-		// onboarding flips sends reads to Tinybird while the gateway is already
-		// writing to the org's ClickHouse, so the data silently goes missing until the
-		// memo expires. It reads the narrow projection rather than `SELECT *`, but it
-		// reads it fresh.
-		const isWarehouseWriteReady = Effect.fn("OrgClickHouseSettingsService.isWarehouseWriteReady")(
-			function* (orgId: OrgId) {
-				if (ignoreOrgClickHouse) return false
-				const row = yield* selectCachedRow(orgId)
-				if (Option.isNone(row) || row.value.syncStatus !== "connected") return false
-				const { clickHouseSchemaVersion } = yield* loadClickHouseSchema
-				return row.value.schemaVersion === clickHouseSchemaVersion
-			},
-		)
 
 		const collectorConfig = Effect.fn("OrgClickHouseSettingsService.collectorConfig")(function* (
 			orgId: OrgId,
@@ -1822,7 +937,7 @@ export class OrgClickHouseSettingsService extends Context.Service<
 			yield* Effect.annotateCurrentSpan("orgId", orgId)
 			yield* requireAdmin(permissions)
 			const row = yield* requireActiveRow(orgId)
-			const password = yield* decryptStoredPassword(row.orgId, row)
+			const password = yield* decryptStoredClickHousePassword(keyring, row.orgId, row)
 			yield* validateClickHouseCredentialTransport(row.chUrl, password)
 			const yaml = renderCollectorYaml({
 				orgId,
@@ -1844,13 +959,18 @@ export class OrgClickHouseSettingsService extends Context.Service<
 			schemaDiff,
 			applySchema,
 			applySchemaStatus,
-			resolveRuntimeConfig,
-			primeRuntimeConfigs,
-			invalidateRuntimeConfig,
-			isWarehouseWriteReady,
 			collectorConfig,
 		} satisfies OrgClickHouseSettingsServiceApi
 	}),
 }) {
-	static readonly layer = Layer.effect(this, this.make).pipe(Layer.provide(FetchHttpClient.layer))
+	static readonly layer = Layer.effect(this, this.make).pipe(
+		Layer.provide(
+			Layer.mergeAll(
+				OrgClickHouseRuntimeConfig.layer,
+				AutumnClient.layer,
+				BillingCustomerResolver.layer,
+			),
+		),
+		Layer.provide(FetchHttpClient.layer),
+	)
 }

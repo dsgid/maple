@@ -1,21 +1,19 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * Lab mounts: `nativeLab` mounts one Effect UI component (its fixture Layers already
  * provided) on the lab's page, and `labShellPage` turns a component into a page `nativeShellLab` draws
  * inside the real native shell.
  */
-import type { Component } from "@effect/ui"
-import { BrowserHost, type Html } from "@effect/ui/html"
+import type { Component } from "effect/ui"
+import { BrowserHost, type Html } from "effect/ui/html"
 import { Array as Arr, Effect, Schema } from "effect"
-import type { BreadcrumbEntry } from "../native/breadcrumb"
-import { defineNativePage, type IslandServices } from "../native/island"
+import type { BreadcrumbEntry } from "../breadcrumb"
+import { defineNativePage, type IslandServices } from "../island"
 import { nativeTelemetry } from "../platform/telemetry"
 import { ResourcesLive } from "../platform/resources"
 import type { LabEntry } from "./define"
 import type { NativeShellLabPage } from "./native-shell-lab"
 // Dev only (its body sits behind `import.meta.hot`): keeps native pages' state across reloads.
-import "../native/hot"
+import "../hot"
 
 /** A component with its fixture Layers provided (`Component.provide`), as `BrowserHost.mountEffect` takes it. */
 type LabComponent<Name extends string, Props, Model, Msg, Events> = Component.Component<

@@ -1,0 +1,36 @@
+import * as Policy from "@maple/domain/policy"
+import { Effect } from "effect"
+import { expect, it } from "vitest"
+import { dataSource, LINEAR_CONNECTED } from "./fixture-data"
+import { button, givenHub, run, text } from "./hub-scene"
+import { ALL_ABSENT } from "./hub-states"
+
+// With a session (Clerk), the "Query in place" cards follow the session's `data_sources:manage`.
+const MEMBER = Policy.grantsOf(["org:member"])
+const STATUSES = { ...ALL_ABSENT, linear: { ok: LINEAR_CONNECTED }, dataSources: { ok: [dataSource("ok")] } }
+
+it("integrations hub grants", async () => {
+	// a member reads every connection, with no connect cards for data sources only admins can save
+	await expect(
+		run(
+			Effect.gen(function* () {
+				const s = yield* givenHub({ statuses: STATUSES, grants: MEMBER })
+				s.expect(text("shop-prod")).toExist()
+				s.expect(text("Acme Eng")).toExist()
+				s.expect(text("Query in place")).toBeAbsent()
+				s.expect(button(/^ClickHouse/)).toBeAbsent()
+			}),
+		),
+	).resolves.toBeUndefined()
+
+	// an admin gets the data source cards
+	await expect(
+		run(
+			Effect.gen(function* () {
+				const s = yield* givenHub({ statuses: STATUSES, grants: Policy.allPermissions })
+				s.expect(text("Query in place")).toExist()
+				s.expect(button(/^ClickHouse/)).toExist()
+			}),
+		),
+	).resolves.toBeUndefined()
+})

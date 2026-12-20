@@ -1,0 +1,192 @@
+// The investigation conversation's update logic: history, sends, the live tail, stop, approvals.
+import { ChatEvent } from "@maple/domain/chat-session"
+import { Array as Arr, Effect, Schema } from "effect"
+import { describe, expect, test } from "vitest"
+import { parseMarkdownTexts } from "../../../kit/markdown"
+import { TURN_IN_FLIGHT_MESSAGE } from "./chat-api"
+import { ChatMessage as Message, type ChatModel } from "./chat-model"
+import { chatInit, chatUpdate } from "./chat-step"
+import { highlightKey } from "./code-highlight"
+import type { ChatStep } from "./chat-update"
+
+import { formatElapsed } from "./view-tool"
+
+const decodeEvent = Schema.decodeUnknownSync(ChatEvent)
+const NOW = Date.UTC(2026, 9, 1, 12)
+const SESSION = "org_acme:default"
+
+const step = (model: ChatModel, message: Message): ChatStep => chatUpdate(model, message)
+const names = (commands: ReadonlyArray<{ readonly name: string }>) => Arr.map(commands, ({ name }) => name)
+
+const history = (generation: number, cursor = 0, running = false, messages: ChatModel["messages"] = []) =>
+	Message.SucceededLoadHistory({ generation, history: { messages, cursor, running } })
+
+/** History read, empty. */
+const ready = (): ChatModel => step(chatInit(SESSION).model, history(1)).model
+
+const events = (generation: number, raw: ReadonlyArray<Record<string, unknown>>) =>
+	Message.ReceivedChatEvents({
+		generation,
+		events: Arr.map(raw, (event) => decodeEvent(event)),
+		nowMs: NOW,
+	})
+
+const posted = (model: ChatModel, cursor: number, messageId: string) =>
+	step(
+		model,
+		Message.SucceededPostMessage({
+			generation: model.generation,
+			localId: `local-${model.generation}`,
+			cursor,
+			messageId,
+		}),
+	).model
+
+test("chat conversation", () => {
+	{
+		// the accepted send opens the tail; its events stream the reply and the turn's end settles it
+		const sending = step(ready(), Message.ClickedSuggestion({ text: "Health?" })).model
+		const accepted = posted(sending, 0, "msg_user")
+		expect.soft(accepted.messages[0]?.id).toBe("msg_user")
+		expect.soft(accepted.stream).toEqual({ generation: sending.generation, cursor: 0 })
+		const streamed = step(
+			accepted,
+			events(sending.generation, [
+				{ type: "turn-start", seq: 1, messageId: "msg_reply" },
+				{
+					type: "tool-call",
+					seq: 2,
+					messageId: "msg_reply",
+					callId: "c1",
+					name: "list_services",
+					input: {},
+				},
+				{
+					type: "tool-result",
+					seq: 3,
+					messageId: "msg_reply",
+					callId: "c1",
+					output: { text: "3 services" },
+				},
+				{ type: "text-delta", seq: 4, messageId: "msg_reply", text: "All " },
+				{ type: "text-delta", seq: 5, messageId: "msg_reply", text: "good." },
+			]),
+		).model
+		expect.soft(streamed.status).toBe("streaming")
+		expect
+			.soft(Arr.map(streamed.messages[1]?.parts ?? [], (part) => part._tag))
+			.toEqual(["dynamic-tool", "text"])
+		const ended = step(
+			streamed,
+			events(sending.generation, [
+				{ type: "turn-end", seq: 6, messageId: "msg_reply", reason: "stop" },
+			]),
+		).model
+		expect.soft(ended.status).toBe("ready")
+		expect.soft(ended.stream).toBeNull()
+		expect
+			.soft(ended.messages[1]?.parts[1])
+			.toMatchObject({ _tag: "text", text: "All good.", state: "done" })
+	}
+	{
+		// a send stopped and followed by another leaves the composer locked when its answer lands
+		const sendingA = step(ready(), Message.ClickedSuggestion({ text: "A" })).model
+		const stopped = step(sendingA, Message.ClickedStop()).model
+		const sendingB = step(stopped, Message.ClickedSuggestion({ text: "B" })).model
+		expect.soft(sendingB.status).toBe("submitted")
+		const localId = `local-${sendingA.generation}`
+		const refusedA = step(
+			sendingB,
+			Message.FailedPostMessage({
+				generation: sendingA.generation,
+				localId,
+				text: "A",
+				error: TURN_IN_FLIGHT_MESSAGE,
+			}),
+		).model
+		expect.soft(refusedA.status).toBe("submitted")
+		// No retry is offered under B, whose send would block it.
+		expect.soft(refusedA.failedSend).toBeNull()
+		// A's own tail is not adopted, so its `turn-end` cannot settle B.
+		const acceptedA = step(
+			sendingB,
+			Message.SucceededPostMessage({
+				generation: sendingA.generation,
+				localId,
+				cursor: 3,
+				messageId: "a",
+			}),
+		).model
+		expect.soft(acceptedA.stream).toBeNull()
+		expect.soft(acceptedA.status).toBe("submitted")
+		expect.soft(acceptedA.messages[0]?.id).toBe("a")
+	}
+	{
+		// a lost stream surfaces as the turn's error
+		const sending = step(ready(), Message.ClickedSuggestion({ text: "Hi" })).model
+		const accepted = posted(sending, 0, "u")
+		const lost = step(
+			accepted,
+			Message.FailedChatStream({ generation: sending.generation, message: "Lost connection to chat." }),
+		).model
+		expect.soft(lost.status).toBe("error")
+		expect.soft(lost.error).toBe("Lost connection to chat.")
+	}
+	{
+		// approving a proposal applies it once and reports the outcome
+		const deciding = step(
+			ready(),
+			Message.ClickedApprove({ toolCallId: "c4", tool: "update_alert_rule" }),
+		)
+		expect.soft(names(deciding.commands)).toEqual(["chat/DecideApproval"])
+		expect
+			.soft(
+				step(deciding.model, Message.ClickedApprove({ toolCallId: "c4", tool: "update_alert_rule" }))
+					.commands,
+			)
+			.toEqual([])
+		const applied = step(
+			deciding.model,
+			Message.SucceededDecideApproval({
+				toolCallId: "c4",
+				tool: "update_alert_rule",
+				decision: "approve",
+				isError: false,
+				content: "ok",
+			}),
+		)
+		expect.soft(applied.model.resolvedApprovals).toEqual({ c4: "applied" })
+		expect.soft(applied.toast).toEqual({ type: "success", title: "Change applied" })
+	}
+})
+
+describe("chat fence colours", () => {
+	test("a streamed fence is not coloured by the update; the parse's colours land with its answer", async () => {
+		const answer = "```ts\nconst x = 1\n```"
+		const sending = step(ready(), Message.ClickedSuggestion({ text: "Hi" })).model
+		const accepted = posted(sending, 0, "u")
+		const streamed = step(
+			accepted,
+			events(sending.generation, [{ type: "text-delta", seq: 1, messageId: "r", text: answer }]),
+		)
+		expect(streamed.model.highlights).toEqual({})
+		const parsed = await Effect.runPromise(parseMarkdownTexts(["Hi", answer]))
+		const tokens = { lines: [[{ content: "const x = 1", slot: "keyword" }]] }
+		const landed = step(
+			streamed.model,
+			Message.CompletedParseMarkdown({
+				parsed,
+				highlights: { [highlightKey("ts", "const x = 1")]: tokens },
+			}),
+		)
+		expect(landed.model.highlights).toEqual({ [highlightKey("ts", "const x = 1")]: tokens })
+	})
+})
+
+describe("chat sub-agent sheets", () => {
+	test("the clock stays silent under two seconds, then counts seconds and minutes", () => {
+		expect(formatElapsed(1)).toBe("")
+		expect(formatElapsed(4)).toBe("4s")
+		expect(formatElapsed(72)).toBe("1m 12s")
+	})
+})

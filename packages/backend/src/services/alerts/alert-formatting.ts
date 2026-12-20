@@ -5,7 +5,7 @@ import {
 	type AlertSeverity,
 	type AlertSignalType,
 } from "@maple/domain/http"
-import { Match, Option, String as Str } from "effect"
+import { Number as Num, Match, Option, String as Str } from "effect"
 import { resolveSignalDisplay, type SignalDisplay } from "./alert-signal-display"
 import type { NotificationTemplateConfig } from "./alert-templating/renderer"
 import { UPTIME_CERTIFICATE_GROUP_KEY } from "@maple/domain/uptime"
@@ -50,7 +50,7 @@ export interface TemplateRenderContext {
 
 const round = (value: number, decimals = 2): string => {
 	const factor = 10 ** decimals
-	return (Math.round(value * factor) / factor).toString()
+	return Num.divideUnsafe(Num.round(Num.multiply(value, factor), 0), factor).toString()
 }
 
 /**
@@ -78,9 +78,14 @@ export const displayGroup = (context: {
 }): string | null =>
 	context.groupLabel ?? (context.signalType === "anomaly" ? null : displayGroupKey(context.groupKey))
 
+/** The group as a card's own field: none when the title already names it. */
+export const groupFieldOf = (
+	context: Parameters<typeof displayGroup>[0] & { readonly groupInTitle?: boolean },
+): string | null => (context.groupInTitle === true ? null : displayGroup(context))
+
 /** Clamp to a provider's field limit, marking the cut with an ellipsis. */
 export const truncate = (value: string, max: number): string =>
-	value.length > max ? `${Str.slice(0, max - 1)(value)}…` : value
+	value.length > max ? `${Str.slice(0, Num.decrement(max))(value)}…` : value
 
 /** Thousands separators — an unpunctuated `1041923` is unreadable at a glance. */
 const grouped = (value: number): string =>
@@ -147,7 +152,7 @@ export const formatSignalMetric = (value: number | null, display: SignalDisplay)
 		onNone: () => "n/a",
 		onSome: (metric) =>
 			Match.value(display.unit).pipe(
-				Match.when("ratio", () => `${round(metric * 100, 1)}%`),
+				Match.when("ratio", () => `${round(Num.multiply(metric, 100), 1)}%`),
 				Match.when("ms", () => `${grouped(metric)}ms`),
 				Match.when("apdex", () => round(metric, 3)),
 				Match.when("rpm", () => `${grouped(metric)} rpm`),
@@ -160,8 +165,8 @@ export const formatSignalMetric = (value: number | null, display: SignalDisplay)
 
 export const formatWindow = (minutes: number): string => {
 	if (minutes < 60) return `${minutes}m`
-	const hours = minutes / 60
-	return hours % 1 === 0 ? `${hours}h` : `${minutes}m`
+	const hours = Num.divideUnsafe(minutes, 60)
+	return Num.remainder(hours, 1) === 0 ? `${hours}h` : `${minutes}m`
 }
 
 /**
@@ -291,7 +296,7 @@ export const formatAlertHeadline = (
 		if (context.eventType === "renotify") return `${context.ruleName} is still down`
 		if (context.eventType === "resolve" && context.value === 0) return `${context.ruleName} is back up`
 	}
-	return `${context.ruleName} \u2014 ${formatEventTypeLabel(context.eventType)}`
+	return `${context.ruleName}: ${formatEventTypeLabel(context.eventType)}`
 }
 
 /** Whether a provider's short title should be the signal's own headline rather than rule and event. */

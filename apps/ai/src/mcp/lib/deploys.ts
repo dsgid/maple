@@ -1,4 +1,4 @@
-import { Array as Arr, Clock, DateTime, Effect, Option, Order, String as Str } from "effect"
+import { Number as Num, Array as Arr, Clock, DateTime, Effect, Option, Order, String as Str } from "effect"
 import { CH } from "@maple/query-engine"
 import { WarehouseExecutor } from "@maple/query-engine/observability"
 import { parseWarehouseDateTime, warehouseDateTime, type WarehouseDateTime } from "@maple/query-engine"
@@ -7,7 +7,7 @@ import { warehouseToMcpHandlers } from "./map-warehouse-error"
 import { withTenantExecutor } from "./query-warehouse"
 
 const HOUR_MS = 3_600_000
-const DEPLOY_LOOKBACK_MS = 14 * 24 * HOUR_MS
+const DEPLOY_LOOKBACK_MS = Num.multiply(Num.multiply(14, 24), HOUR_MS)
 /** A version first seen this close to the lookback start was already running before it. */
 const LOOKBACK_EDGE_MS = HOUR_MS
 /** How long after a deploy before its after window holds enough to compare. */
@@ -18,7 +18,7 @@ const newestFirst = Order.flip(
 )
 
 /**
- * A service's deployed versions (distinct commit SHAs per environment), newest first by the
+ * A service's deployed versions per environment, newest first by the
  * time each version's first span arrived. The source for every "since the deploy" tool.
  */
 export const serviceDeploysNewestFirst = (
@@ -28,23 +28,44 @@ export const serviceDeploysNewestFirst = (
 	environment: string | undefined,
 	startTime: string,
 	endTime: string,
+	source: "commits" | "versions",
 ) =>
 	withTenantExecutor(
 		Effect.gen(function* () {
 			const executor = yield* WarehouseExecutor
-			const rows = yield* executor.compiledQuery(
-				CH.compile(
-					CH.serviceDeploymentsQuery({
-						serviceName: service,
-						...(environment === undefined ? undefined : { environments: [environment] }),
-						minutePrecision: false,
-						limit: 100,
-					}),
-					{ orgId: executor.orgId, startTime, endTime },
-					{ rowSchema: CH.serviceDeploymentsRowSchema },
-				),
-				{ profile: "aggregation", context },
-			)
+			const opts = {
+				serviceName: service,
+				...(environment === undefined ? undefined : { environments: [environment] }),
+				minutePrecision: false,
+				limit: 100,
+			}
+			const params = { orgId: executor.orgId, startTime, endTime }
+			// A service.version string need not identify a Git commit.
+			const read = { profile: "aggregation", context } as const
+			const rows: ReadonlyArray<Omit<typeof CH.serviceVersionsRowSchema.Type, "live">> =
+				source === "commits"
+					? yield* executor
+							.compiledQuery(
+								CH.compile(CH.serviceDeploymentsQuery(opts), params, {
+									rowSchema: CH.serviceDeploymentsRowSchema,
+								}),
+								read,
+							)
+							.pipe(
+								Effect.map(
+									Arr.map((row) => ({
+										...row,
+										serviceVersion: "",
+										comparisonIssue: "" as const,
+									})),
+								),
+							)
+					: yield* executor.compiledQuery(
+							CH.compile(CH.serviceVersionsQuery(opts), params, {
+								rowSchema: CH.serviceVersionsRowSchema,
+							}),
+							read,
+						)
 			return Arr.sort(rows, newestFirst)
 		}),
 	).pipe(Effect.catchTags(warehouseToMcpHandlers(tool)))
@@ -61,6 +82,7 @@ export interface DeployWindows {
 		readonly service: string
 		readonly environment: string
 		readonly commitSha: string
+		readonly serviceVersion?: string
 		readonly firstSeen: WarehouseDateTime
 	}
 }
@@ -76,7 +98,7 @@ export const deployWindows = Effect.fn("McpTool.deployWindows")(function* (
 	environment: string | undefined,
 ) {
 	const now = yield* Clock.currentTimeMillis
-	const lookbackStart = now - DEPLOY_LOOKBACK_MS
+	const lookbackStart = Num.subtract(now, DEPLOY_LOOKBACK_MS)
 	const deploys = yield* serviceDeploysNewestFirst(
 		tool,
 		`${tool}.deploys`,
@@ -84,44 +106,71 @@ export const deployWindows = Effect.fn("McpTool.deployWindows")(function* (
 		environment,
 		warehouseDateTime(lookbackStart),
 		warehouseDateTime(now),
+		"versions",
 	)
-	// Without an environment, the newest one that has a previous version to compare against.
-	const hasPrevious = (env: string) => Arr.filter(deploys, (row) => row.environment === env).length >= 2
+	// Only the latest row in each environment can anchor a deploy. Prefer the
+	// newest usable pair, keeping the specific error if every pair is ambiguous.
+	const histories = Arr.groupBy(deploys, (row) => row.environment)
+	const candidates = Arr.filter(deploys, (row) => {
+		const history = histories[row.environment]
+		return history?.[0] === row && history.length >= 2
+	})
 	const env =
 		environment ??
-		Arr.findFirst(deploys, (row) => hasPrevious(row.environment)).pipe(
+		Arr.findFirst(candidates, (row) => row.comparisonIssue === "").pipe(
 			Option.map((row) => row.environment),
 			Option.getOrUndefined,
-		)
+		) ??
+		candidates[0]?.environment
 	const [newest, previous] = Arr.filter(deploys, (row) => row.environment === env)
 	const boundaryMs = newest === undefined ? 0 : DateTime.toEpochMillis(newest.firstSeen)
-	if (newest === undefined || previous === undefined || boundaryMs - lookbackStart < LOOKBACK_EDGE_MS) {
+	if (
+		newest === undefined ||
+		previous === undefined ||
+		Num.subtract(boundaryMs, lookbackStart) < LOOKBACK_EDGE_MS
+	) {
 		return yield* new McpInvalidInputError({
-			message: `${service} shows no deploy in the last 14 days${env === undefined ? "" : ` in ${env}`}: it needs two versions (vcs.ref.head.revision) with the newer one first seen inside that window. service_deployments lists the versions it reports; otherwise pass around_time with the deploy time.`,
+			message: `${service} shows no deploy in the last 14 days${env === undefined ? "" : ` in ${env}`}: it needs two versions (vcs.ref.head.revision or service.version) with the newer one first seen inside that window. service_deployments lists the versions it reports; otherwise pass around_time with the deploy time.`,
 			parameter: "service",
 		})
 	}
-	if (now - boundaryMs < MIN_AFTER_MS) {
+	if (newest.comparisonIssue !== "") {
+		const reason =
+			newest.comparisonIssue === "mixed_identifiers"
+				? "Revision and version-only observations may describe the same release."
+				: "The first observed version falls at the trace retention boundary."
+		return yield* new McpInvalidInputError({
+			message: `${reason} Pass around_time with the known deploy time for ${service}.`,
+			parameter: "since_deploy",
+		})
+	}
+	if (Num.subtract(now, boundaryMs) < MIN_AFTER_MS) {
 		return yield* new McpNotReadyError({
-			message: `${service}'s newest deploy (${Str.slice(0, 7)(newest.commitSha)}) is under a minute old; its after window has nothing to compare yet.`,
-			retryAfterSeconds: Math.ceil((MIN_AFTER_MS - (now - boundaryMs)) / 1000),
+			message: `${service}'s newest deploy (${newest.serviceVersion || Str.slice(0, 7)(newest.commitSha)}) is under a minute old; its after window has nothing to compare yet.`,
+			retryAfterSeconds: Math.ceil(
+				Num.divideUnsafe(Num.subtract(MIN_AFTER_MS, Num.subtract(now, boundaryMs)), 1000),
+			),
 		})
 	}
 	const boundary = warehouseDateTime(boundaryMs)
-	const currentEndMs = Math.min(now, boundaryMs + HOUR_MS)
+	const currentEndMs = Num.ReducerMin.combine(now, Num.sum(boundaryMs, HOUR_MS))
 	return {
-		previous: { st: warehouseDateTime(2 * boundaryMs - currentEndMs), et: boundary },
+		previous: {
+			st: warehouseDateTime(Num.subtract(Num.multiply(2, boundaryMs), currentEndMs)),
+			et: boundary,
+		},
 		current: { st: boundary, et: warehouseDateTime(currentEndMs) },
 		deploy: {
 			service: newest.serviceName,
 			environment: newest.environment,
 			commitSha: newest.commitSha,
+			...(newest.serviceVersion ? { serviceVersion: newest.serviceVersion } : undefined),
 			firstSeen: boundary,
 		},
 	} satisfies DeployWindows
 })
 
-const HALF_WINDOW_MS = 30 * 60 * 1000
+const HALF_WINDOW_MS = Num.multiply(Num.multiply(30, 60), 1000)
 
 /**
  * Two periods to compare: the half hours either side of `around_time`, or the current period
@@ -138,13 +187,17 @@ export const resolveComparisonWindows = (params: {
 		if (params.around_time !== undefined) {
 			const center = parseWarehouseDateTime(params.around_time)
 			return {
-				previous: { st: warehouseDateTime(center - HALF_WINDOW_MS), et: params.around_time },
-				current: { st: params.around_time, et: warehouseDateTime(center + HALF_WINDOW_MS) },
+				previous: {
+					st: warehouseDateTime(Num.subtract(center, HALF_WINDOW_MS)),
+					et: params.around_time,
+				},
+				current: { st: params.around_time, et: warehouseDateTime(Num.sum(center, HALF_WINDOW_MS)) },
 			}
 		}
 		const now = yield* Clock.currentTimeMillis
 		const ce = params.current_end ?? warehouseDateTime(now)
-		const cs = params.current_start ?? warehouseDateTime(parseWarehouseDateTime(ce) - HOUR_MS)
+		const cs =
+			params.current_start ?? warehouseDateTime(Num.subtract(parseWarehouseDateTime(ce), HOUR_MS))
 		if (parseWarehouseDateTime(cs) > parseWarehouseDateTime(ce)) {
 			return yield* new McpInvalidInputError({
 				message: `current_start (${cs}) is after current_end (${ce}).`,
@@ -155,7 +208,10 @@ export const resolveComparisonWindows = (params: {
 		const ps =
 			params.previous_start ??
 			warehouseDateTime(
-				parseWarehouseDateTime(pe) - (parseWarehouseDateTime(ce) - parseWarehouseDateTime(cs)),
+				Num.subtract(
+					parseWarehouseDateTime(pe),
+					Num.subtract(parseWarehouseDateTime(ce), parseWarehouseDateTime(cs)),
+				),
 			)
 		if (parseWarehouseDateTime(ps) > parseWarehouseDateTime(pe)) {
 			return yield* new McpInvalidInputError({
@@ -201,24 +257,24 @@ export const trimComparisonWindows = (
 	readonly windows: { readonly previous: Period; readonly current: Period }
 	readonly trimmed: ReadonlyArray<string>
 } => {
-	const maxMs = maxHours * HOUR_MS
-	const lengthOf = (p: Period) => parseWarehouseDateTime(p.et) - parseWarehouseDateTime(p.st)
+	const maxMs = Num.multiply(maxHours, HOUR_MS)
+	const lengthOf = (p: Period) => Num.subtract(parseWarehouseDateTime(p.et), parseWarehouseDateTime(p.st))
 	const previousTooLong = lengthOf(windows.previous) > maxMs
 	const currentTooLong = lengthOf(windows.current) > maxMs
 	const previous = previousTooLong
 		? {
-				st: warehouseDateTime(parseWarehouseDateTime(windows.previous.et) - maxMs),
+				st: warehouseDateTime(Num.subtract(parseWarehouseDateTime(windows.previous.et), maxMs)),
 				et: windows.previous.et,
 			}
 		: windows.previous
 	const current = currentTooLong
 		? {
 				st: windows.current.st,
-				et: warehouseDateTime(parseWarehouseDateTime(windows.current.st) + maxMs),
+				et: warehouseDateTime(Num.sum(parseWarehouseDateTime(windows.current.st), maxMs)),
 			}
 		: windows.current
 	const note = (name: string, p: Period, from: Period) =>
-		`The ${name} period spanned ${Math.round(lengthOf(from) / HOUR_MS)} hours; each covers at most ${maxHours}, so it was cut to ${p.st} to ${p.et}.`
+		`The ${name} period spanned ${Num.round(Num.divideUnsafe(lengthOf(from), HOUR_MS), 0)} hours; each covers at most ${maxHours}, so it was cut to ${p.st} to ${p.et}.`
 	return {
 		windows: { previous, current },
 		trimmed: [
@@ -239,7 +295,7 @@ export const checkComparisonWindows = (
 			["current", windows.current],
 		] as const,
 		([name, p]) => {
-			const ms = parseWarehouseDateTime(p.et) - parseWarehouseDateTime(p.st)
+			const ms = Num.subtract(parseWarehouseDateTime(p.et), parseWarehouseDateTime(p.st))
 			if (ms <= 0)
 				return Effect.fail(
 					new McpInvalidInputError({
@@ -247,10 +303,10 @@ export const checkComparisonWindows = (
 						parameter: `${name}_start`,
 					}),
 				)
-			if (ms > maxHours * HOUR_MS)
+			if (ms > Num.multiply(maxHours, HOUR_MS))
 				return Effect.fail(
 					new McpInvalidInputError({
-						message: `The ${name} period spans ${Math.round(ms / HOUR_MS)} hours; each period covers at most ${maxHours}.`,
+						message: `The ${name} period spans ${Num.round(Num.divideUnsafe(ms, HOUR_MS), 0)} hours; each period covers at most ${maxHours}.`,
 						parameter: `${name}_start`,
 					}),
 				)

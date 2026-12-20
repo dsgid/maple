@@ -1,23 +1,21 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import type { View } from "@effect/ui"
-import type { Html } from "@effect/ui/html"
+import type { View } from "effect/ui"
+import type { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr } from "effect"
+import { Array as Arr, Option } from "effect"
 import {
 	SKELETON_BLOCK_HEIGHTS,
 	SKELETON_LINE_WIDTHS,
 	SKELETON_METER_WIDTHS,
 	skeletonMeterClass,
 	skeletonSwitchClass,
-} from "../ui/skeleton.helpers"
+} from "./skeleton.helpers"
 import {
 	skeletonListGapStyles,
 	skeletonListRowDefaultStyles,
 	skeletonListRowStyles,
 	skeletonListStyles,
 	skeletonStyles,
-} from "../ui/skeleton.styles"
+} from "./skeleton.styles"
 import { styleText } from "./style-text"
 
 // Loading placeholders (Effect UI), drawn as `../ui/skeleton` draws them.
@@ -35,7 +33,7 @@ export const Skeleton = <M>(h: Html.H<M>, options: SkeletonOptions = {}) =>
 	(options.as === "span" ? h.span : h.div).attrs({
 		class: cn(skeletonStyles, options.className),
 		"data-slot": "skeleton",
-		style: options.style === undefined ? undefined : styleText(options.style),
+		style: Option.getOrUndefined(Option.map(Option.fromUndefinedOr(options.style), styleText)),
 	})
 
 /** The muted line that appears once a skeleton has been up for 8s (`.skeleton-slow-note`). */

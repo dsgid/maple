@@ -9,13 +9,14 @@ import {
 	AlertIncidents,
 	AlertIncidentEvents,
 	AlertDeliveryEvents,
+	AlertDeliverySends,
 	AlertLinearIssues,
 	AlertSilences,
 	AlertMaintenanceWindows,
 } from "./alerts"
 import { AnomalyDetectorSettings, AnomalyDetectorStates, AnomalyIncidents } from "./anomalies"
 import { ApiKeys } from "./api-keys"
-import { OrgBillingLinks } from "./billing-links"
+import { OrgBillingLinks, OrgDeletionReservations } from "./billing-links"
 import { CancellationReviews } from "./cancellation-reviews"
 import { ChatIdentities } from "./chat-identities"
 import { ChatWorkspaces } from "./chat-workspaces"
@@ -48,6 +49,14 @@ import {
 } from "./errors"
 import { IssueEscalationPolicies, IssueEscalations } from "./escalations"
 import { AlertEscalationRuns, AlertMemberNotifications, EscalationChains } from "./escalation-chains"
+import {
+	AlertFlowActivities,
+	AlertFlowDeferreds,
+	AlertFlowRuns,
+	AlertFlowRunSteps,
+	AlertFlows,
+	AlertFlowVersions,
+} from "./alert-flows"
 import { OnCallOverrides, OnCallSchedules } from "./oncall-schedules"
 import { AwsConnections } from "./aws-connections"
 import { CloudSecurityFindings, CloudSecurityServiceStates } from "./cloud-security"
@@ -99,6 +108,7 @@ import { ScrapeTargets, ScrapeTargetChecks } from "./scrape-targets"
 import { SearchConsoleSites } from "./search-console-sites"
 import { ServiceMapWorldEntities } from "./service-map-world"
 import { SourceMapFiles } from "./source-maps"
+import { Deployments } from "./deployments"
 import {
 	SecurityAuditEvents,
 	SecurityAuditFindings,
@@ -126,10 +136,16 @@ import {
 import { UptimeMonitorDaily, UptimeMonitorStates, UptimeMonitors } from "./uptime"
 import { Slos } from "./slos"
 import {
+	SmartAlertsSettings,
+	SmartAlertsShadowDecisions,
+	SmartAlertsShadowState,
+} from "./smart-alerts-shadow"
+import {
 	VcsInstallations,
 	VcsRepositories,
 	VcsCommits,
 	VcsRepositoryBranches,
+	VcsRepositoryPrActivity,
 	PrReviews,
 	PrReviewFindings,
 	PrReviewFindingEmbeddings,
@@ -137,6 +153,7 @@ import {
 	PrReviewReplies,
 	PrReviewEdits,
 	PrReviewSettings,
+	VcsWebhookDeliveries,
 } from "./vcs"
 import { VercelConnections, VercelDeployments, VercelProjects } from "./vercel"
 
@@ -167,6 +184,7 @@ export * from "./errors"
 export * from "./external-data-sources"
 export * from "./escalations"
 export * from "./escalation-chains"
+export * from "./alert-flows"
 export * from "./oncall-schedules"
 export * from "./aws-connections"
 export * from "./cost-sources"
@@ -212,12 +230,14 @@ export * from "./security-audit"
 export * from "./security-findings"
 export * from "./service-map-world"
 export * from "./source-maps"
+export * from "./deployments"
 export * from "./sources"
 export * from "./status-pages"
 export * from "./supabase"
 export * from "./support-channels"
 export * from "./uptime"
 export * from "./slos"
+export * from "./smart-alerts-shadow"
 export * from "./vcs"
 export * from "./vercel"
 
@@ -232,6 +252,7 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	AlertIncidents,
 	AlertIncidentEvents,
 	AlertDeliveryEvents,
+	AlertDeliverySends,
 	AlertLinearIssues,
 	AlertSilences,
 	AlertMaintenanceWindows,
@@ -273,6 +294,12 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	IssueEscalations,
 	EscalationChains,
 	AlertEscalationRuns,
+	AlertFlows,
+	AlertFlowVersions,
+	AlertFlowRuns,
+	AlertFlowRunSteps,
+	AlertFlowActivities,
+	AlertFlowDeferreds,
 	AlertMemberNotifications,
 	OnCallSchedules,
 	OnCallOverrides,
@@ -319,6 +346,7 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	OrgSsoConnections,
 	OrgDirectoryGroups,
 	OrgBillingLinks,
+	OrgDeletionReservations,
 	Sources,
 	ExternalDataSources,
 	ExternalDataSourceCatalogEntries,
@@ -339,6 +367,7 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	ScrapeTargetChecks,
 	SearchConsoleSites,
 	SourceMapFiles,
+	Deployments,
 	SecurityAuditTargets,
 	SecurityAuditRuns,
 	SecurityAuditUnits,
@@ -362,6 +391,9 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	UptimeMonitorStates,
 	UptimeMonitorDaily,
 	Slos,
+	SmartAlertsShadowState,
+	SmartAlertsShadowDecisions,
+	SmartAlertsSettings,
 	StatusPages,
 	StatusPageComponents,
 	StatusPageIncidents,
@@ -373,6 +405,7 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	VcsRepositories,
 	VcsCommits,
 	VcsRepositoryBranches,
+	VcsRepositoryPrActivity,
 	PrReviews,
 	PrReviewFindings,
 	PrReviewFindingEmbeddings,
@@ -380,6 +413,7 @@ export const allTables: ReadonlyArray<PgSchemaTable<string, ColumnDefs>> = [
 	PrReviewReplies,
 	PrReviewEdits,
 	PrReviewSettings,
+	VcsWebhookDeliveries,
 	VercelConnections,
 	VercelProjects,
 	VercelDeployments,

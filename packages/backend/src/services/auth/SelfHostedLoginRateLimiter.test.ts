@@ -8,6 +8,7 @@ import {
 	SelfHostedLoginRateLimit,
 } from "@maple/backend/platform/bindings"
 import {
+	SELF_HOSTED_LOGIN_GLOBAL_RATE_LIMIT_ATTEMPTS,
 	SELF_HOSTED_LOGIN_RATE_LIMIT_ATTEMPTS,
 	SELF_HOSTED_LOGIN_RATE_LIMIT_PERIOD_SECONDS,
 	SelfHostedLoginRateLimiter,
@@ -63,25 +64,59 @@ describe("SelfHostedLoginRateLimiter", () => {
 
 	it.effect("refuses when the binding says the client is over its limit", () =>
 		Effect.gen(function* () {
-			const limiter = yield* SelfHostedLoginRateLimiter
-			const refused = yield* Effect.flip(limiter.check("203.0.113.7"))
-			expect(refused.retryAfterSeconds).toBe(SELF_HOSTED_LOGIN_RATE_LIMIT_PERIOD_SECONDS)
-		}).pipe(Effect.provide(withBinding({ limit: () => Effect.succeed({ success: false }) }))),
+			yield* Effect.gen(function* () {
+				const limiter = yield* SelfHostedLoginRateLimiter
+				const refused = yield* Effect.flip(limiter.check("203.0.113.7"))
+				expect(refused.retryAfterSeconds).toBe(SELF_HOSTED_LOGIN_RATE_LIMIT_PERIOD_SECONDS)
+			}).pipe(Effect.provide(withBinding({ limit: () => Effect.succeed({ success: false }) })))
+
+			// falls back to the in-process limit when the binding fails
+			yield* Effect.gen(function* () {
+				const limiter = yield* SelfHostedLoginRateLimiter
+				yield* spend("203.0.113.7", SELF_HOSTED_LOGIN_RATE_LIMIT_ATTEMPTS)
+				const refused = yield* Effect.flip(limiter.check("203.0.113.7"))
+				expect(refused._tag).toBe("@maple/http/errors/SelfHostedLoginRateLimitError")
+			}).pipe(
+				Effect.provide(
+					withBinding({
+						limit: () =>
+							Effect.fail(new RateLimitBindingError({ message: "down", cause: undefined })),
+					}),
+				),
+			)
+		}),
 	)
 
-	it.effect("falls back to the in-process limit when the binding fails", () =>
+	it.effect(
+		"enforces a global failure budget upfront across rotating client keys while isolating buckets",
+		() =>
+			Effect.gen(function* () {
+				const limiter = yield* SelfHostedLoginRateLimiter
+				for (let i = 0; i < SELF_HOSTED_LOGIN_GLOBAL_RATE_LIMIT_ATTEMPTS; i++) {
+					yield* limiter.check(`203.0.113.${i}`)
+					yield* limiter.recordFailure()
+				}
+				// Subsequent attempts from rotating IPs are rejected before credential verification.
+				const refused = yield* Effect.flip(limiter.check("198.51.100.99"))
+				expect(refused._tag).toBe("@maple/http/errors/SelfHostedLoginRateLimitError")
+
+				// Separate buckets keep their own global failure budget.
+				yield* limiter.check("198.51.100.99", { bucket: "preview-signin" })
+				yield* limiter.recordFailure({ bucket: "preview-signin" })
+
+				yield* TestClock.adjust(`${SELF_HOSTED_LOGIN_RATE_LIMIT_PERIOD_SECONDS} seconds`)
+				yield* limiter.check("198.51.100.99")
+			}).pipe(Effect.provide(inProcess)),
+	)
+
+	it.effect("does not increment the global failure budget on successful checks", () =>
 		Effect.gen(function* () {
 			const limiter = yield* SelfHostedLoginRateLimiter
-			yield* spend("203.0.113.7", SELF_HOSTED_LOGIN_RATE_LIMIT_ATTEMPTS)
-			const refused = yield* Effect.flip(limiter.check("203.0.113.7"))
-			expect(refused._tag).toBe("@maple/http/errors/SelfHostedLoginRateLimitError")
-		}).pipe(
-			Effect.provide(
-				withBinding({
-					limit: () =>
-						Effect.fail(new RateLimitBindingError({ message: "down", cause: undefined })),
-				}),
-			),
-		),
+			for (let i = 0; i < SELF_HOSTED_LOGIN_GLOBAL_RATE_LIMIT_ATTEMPTS * 2; i++) {
+				yield* limiter.check(`203.0.113.${i}`)
+			}
+			// No failures have been recorded yet, so the global bucket is still untouched.
+			yield* limiter.recordFailure()
+		}).pipe(Effect.provide(inProcess)),
 	)
 })

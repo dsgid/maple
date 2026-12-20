@@ -2,6 +2,8 @@ import * as PG from "@maple-dev/effect-orm/postgres"
 import {
 	AlertDeliveryEventId,
 	AlertDestinationId,
+	AlertFlowId,
+	AlertFlowRunId,
 	AlertIncidentEventId,
 	AlertIncidentId,
 	AlertMaintenanceWindowId,
@@ -99,11 +101,8 @@ export const AlertRules = PG.table("alert_rules", {
 		comparator: PG.text,
 		threshold: PG.float8,
 		thresholdUpper: PG.column(PG.nullable(PG.float8), { name: "threshold_upper" }),
-		/**
-		 * `AlertThresholds`. Null on pre-tier rows, which read as one tier from the
-		 * legacy columns; writes keep those columns in step until they are dropped.
-		 */
-		thresholdsJson: PG.column(PG.nullable(PG.jsonb()), { name: "thresholds_json" }),
+		/** Canonical tiers. The scalar fields project them for single-threshold API clients. */
+		thresholdsJson: PG.column(PG.jsonb(), { name: "thresholds_json" }),
 		windowMinutes: PG.column(PG.int4, { name: "window_minutes" }),
 		/** Minutes between checks, as picked by the author. Null derives it from the window. */
 		evaluationIntervalMinutes: PG.column(PG.nullable(PG.int4), { name: "evaluation_interval_minutes" }),
@@ -184,16 +183,27 @@ export const AlertRuleStates = PG.table("alert_rule_states", {
 		consecutiveHealthy: PG.column(PG.int4, { name: "consecutive_healthy", default: 0 }),
 		/**
 		 * Recent non-skipped ticks, oldest first, one tier-status code each
-		 * (`encodeTick`). Null on rows written before it; seeded from the counters.
+		 * (`encodeTick`). A new group has no checks yet.
 		 */
-		historyJson: PG.column(PG.nullable(PG.jsonb(TickHistory)), { name: "history_json" }),
+		historyJson: PG.column(PG.jsonb(TickHistory), { name: "history_json", default: [] }),
 		lastStatus: PG.column(PG.nullable(PG.text), { name: "last_status" }),
 		lastValue: PG.column(PG.nullable(PG.float8), { name: "last_value" }),
 		lastSampleCount: PG.column(PG.nullable(PG.int4), { name: "last_sample_count" }),
 		lastEvaluatedAt: PG.column(PG.nullable(PG.timestamptzMillis), { name: "last_evaluated_at" }),
+		/**
+		 * When a check last read data for the group. An empty window leaves it alone, so it
+		 * dates the group's silence. Null on a row no check with data has written since the column.
+		 */
+		lastReportedAt: PG.column(PG.nullable(PG.timestamptzMillis), { name: "last_reported_at" }),
 		lastError: PG.column(PG.nullable(PG.text), { name: "last_error" }),
 		/** `AlertEvaluationErrorKind` of `lastError`. */
 		lastErrorKind: PG.column(PG.nullable(PG.text), { name: "last_error_kind" }),
+		/**
+		 * Rules an alert flow routes open no incident; this is when the group's current breach
+		 * episode began (null when it is not breaching), the incident the hysteresis plans against.
+		 */
+		signalSince: PG.column(PG.nullable(PG.timestamptzMillis), { name: "signal_since" }),
+		signalSeverity: PG.column(PG.nullable(PG.text), { name: "signal_severity" }),
 		updatedAt: PG.column(PG.timestamptzMillis, { name: "updated_at" }),
 	},
 	primaryKey: {
@@ -269,6 +279,9 @@ const alertIncidentsColumns = {
 	 * check after every matching silence ends sends it, then clears this.
 	 */
 	silencedAt: PG.column(PG.nullable(PG.timestamptzMillis), { name: "silenced_at" }),
+	/** Set when an alert flow opened the incident; `ruleId` is then the signal that started the run. */
+	flowId: PG.column(PG.nullable(PG.brand(PG.text, AlertFlowId)), { name: "flow_id" }),
+	flowRunId: PG.column(PG.nullable(PG.brand(PG.text, AlertFlowRunId)), { name: "flow_run_id" }),
 	createdAt: PG.column(PG.timestamptzMillis, { name: "created_at" }),
 	updatedAt: PG.column(PG.timestamptzMillis, { name: "updated_at" }),
 }
@@ -292,13 +305,18 @@ export const AlertIncidents = PG.table("alert_incidents", {
 		// an expired claim impossible instead of merely unlikely. NULL groupKey
 		// rows (pre-scheduler history) escape the constraint; the scheduler always
 		// writes a string key.
+		// Flow incidents are keyed by their run instead: several flows can read one rule.
 		PG.uniqueIndex<AlertIncidentsColumns>(
-			"alert_incidents_open_group_idx",
+			"alert_incidents_rule_open_group_idx",
 			["orgId", "ruleId", "groupKey"],
 			{
-				where: ($) => $.status.eq("open"),
+				where: `"status" = 'open' and "flow_id" is null`,
 			},
 		),
+		PG.uniqueIndex<AlertIncidentsColumns>("alert_incidents_flow_run_idx", ["flowRunId"], {
+			where: ($) => $.flowRunId.isNotNull(),
+		}),
+		PG.index("alert_incidents_org_flow_first_triggered_idx", ["orgId", "flowId", "firstTriggeredAt"]),
 	],
 	tenantColumn: "orgId",
 })
@@ -368,6 +386,46 @@ export const AlertDeliveryEvents = PG.table("alert_delivery_events", {
 		PG.index("alert_delivery_events_due_idx", ["status", "scheduledAt"]),
 		PG.index("alert_delivery_events_claim_idx", ["status", "claimExpiresAt", "scheduledAt"]),
 		PG.uniqueIndex("alert_delivery_events_delivery_attempt_idx", ["deliveryKey", "attemptNumber"]),
+	],
+	tenantColumn: "orgId",
+})
+
+/**
+ * Notifications a provider accepted, written right after the send and apart from the delivery's
+ * own success write, so a worker that reclaims a stalled delivery does not send it again. Keyed
+ * like the delivery's idempotency key; rows are pruned after a week.
+ */
+export const AlertDeliverySends = PG.table("alert_delivery_sends", {
+	columns: {
+		orgId: PG.column(PG.brand(PG.text, OrgId), { name: "org_id" }),
+		destinationId: PG.column(PG.brand(PG.text, AlertDestinationId), { name: "destination_id" }),
+		deliveryKey: PG.column(PG.text, { name: "delivery_key" }),
+		/** The sending claim's time, which the delivery records as `attemptedAt` when reclaimed. */
+		attemptedAt: PG.column(PG.timestamptzMillis, { name: "attempted_at" }),
+		sentAt: PG.column(PG.timestamptzMillis, { name: "sent_at" }),
+		providerMessage: PG.column(PG.text, { name: "provider_message" }),
+		providerReference: PG.column(PG.nullable(PG.text), { name: "provider_reference" }),
+		responseCode: PG.column(PG.nullable(PG.int4), { name: "response_code" }),
+		/** False for a ticket filed after its incident resolved: it was filed resolved, so no all-clear. */
+		resolveIfLate: PG.column(PG.bool, { name: "resolve_if_late" }),
+	},
+	primaryKey: {
+		columns: ["orgId", "destinationId", "deliveryKey"],
+		name: "alert_delivery_sends_pk",
+	},
+	indexes: [
+		PG.index("alert_delivery_sends_sent_idx", ["sentAt"]),
+		// The destination cascade matches on this column alone.
+		PG.index("alert_delivery_sends_destination_idx", ["destinationId"]),
+	],
+	// A send that returns after its destination (or org) was deleted writes nothing.
+	foreignKeys: [
+		PG.foreignKey({
+			columns: ["destinationId"],
+			references: AlertDestinations,
+			foreignColumns: ["id"],
+			onDelete: "cascade",
+		}),
 	],
 	tenantColumn: "orgId",
 })
@@ -495,5 +553,6 @@ export type AlertRuleRow = PG.SelectRowOf<typeof AlertRules>
 export type AlertRuleStateRow = PG.SelectRowOf<typeof AlertRuleStates>
 export type AlertIncidentRow = PG.SelectRowOf<typeof AlertIncidents>
 export type AlertDeliveryEventRow = PG.SelectRowOf<typeof AlertDeliveryEvents>
+export type AlertDeliverySendRow = PG.SelectRowOf<typeof AlertDeliverySends>
 export type AlertSilenceRow = PG.SelectRowOf<typeof AlertSilences>
 export type AlertMaintenanceWindowRow = PG.SelectRowOf<typeof AlertMaintenanceWindows>

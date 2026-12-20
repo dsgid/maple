@@ -20,7 +20,18 @@ import {
 import type { IntegrationsPersistenceError } from "@maple/domain/http"
 import { IntegrationsPersistenceError as PersistenceError } from "@maple/domain/http"
 import { type AwsModule, AwsRegion } from "@maple/primitives"
-import { Array as Arr, Clock, Context, Effect, Layer, Option, Order, Random, Schema } from "effect"
+import {
+	Number as Num,
+	Array as Arr,
+	Clock,
+	Context,
+	Effect,
+	Layer,
+	Option,
+	Order,
+	Random,
+	Schema,
+} from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
 import { Database } from "@maple/backend/platform/DatabaseLive"
 import { makeDbExecute, makePersistenceErrorMapper } from "@maple/backend/platform/db-execute"
@@ -36,18 +47,18 @@ import { CLOSED_FINDING_RETENTION_MS, CloudSecurityStore } from "./CloudSecurity
 const readers = Effect.promise(() => import("./aws-security-readers"))
 
 /** A service found off, or refused, in a region is asked again after this long, not every tick. */
-export const NOT_ENABLED_RECHECK_MS = 60 * 60 * 1000
+export const NOT_ENABLED_RECHECK_MS = Num.multiply(Num.multiply(60, 60), 1000)
 /** A findings feed whose events arrive is still read this often, for what an event missed. */
-export const PUSHED_POLL_MS = 30 * 60 * 1000
+export const PUSHED_POLL_MS = Num.multiply(Num.multiply(30, 60), 1000)
 /** An open finding not synced for this long is refreshed by id: a console change may not touch its update time. */
-export const RECONCILE_AFTER_MS = 60 * 60 * 1000
+export const RECONCILE_AFTER_MS = Num.multiply(Num.multiply(60, 60), 1000)
 /** Findings one feed refreshes by id per poll. */
 const RECONCILE_BATCH = 100
 /** Reads one connection runs at once, and connections polled at once: four fetches, under the Worker's six. */
 const READ_CONCURRENCY = 2
 const CONNECTION_CONCURRENCY = 2
 /** A tick stops starting reads after this long, inside the lane's 270 s; the rest wait for the next one. */
-export const TICK_BUDGET_MS = 200 * 1000
+export const TICK_BUDGET_MS = Num.multiply(200, 1000)
 const FALLBACK_REGION = Schema.decodeSync(AwsRegion)("us-east-1")
 const isAwsRegion = Schema.is(AwsRegion)
 const isAwsFeed = Schema.is(AwsSecurityFeed)
@@ -79,6 +90,10 @@ interface FeedPoll {
 
 export interface AwsSecurityFindingsServiceApi {
 	readonly pollAll: Effect.Effect<AwsSecurityPollSummary, IntegrationsPersistenceError>
+	/** Single-connection poll for the Effect Cluster `IntegrationPollerEntity`. Returns `false` when gone/ineligible. */
+	readonly pollConnectionById: (
+		connectionId: AwsConnectionRow["id"],
+	) => Effect.Effect<{ readonly active: boolean }, IntegrationsPersistenceError>
 }
 
 /** A role that cannot be assumed fails the connection's poll; the connection check reports why. */
@@ -175,15 +190,15 @@ export class AwsSecurityFindingsService extends Context.Service<
 							onNone: () => true,
 							onSome: (state) => {
 								if (state.state === "not_enabled" || state.state === "denied")
-									return now - state.checkedAt >= NOT_ENABLED_RECHECK_MS
+									return Num.subtract(now, state.checkedAt) >= NOT_ENABLED_RECHECK_MS
 								// Events carry this feed's changes: the poll only reconciles what one missed. A read
 								// that is catching up or failing keeps going every tick, events or not.
 								const pushed =
 									state.state === "enabled" &&
 									state.lastError === null &&
 									state.pushedAt !== null &&
-									now - state.pushedAt <= CLOUD_SECURITY_PUSH_ALIVE_MS
-								return !pushed || now - state.checkedAt >= PUSHED_POLL_MS
+									Num.subtract(now, state.pushedAt) <= CLOUD_SECURITY_PUSH_ALIVE_MS
+								return !pushed || Num.subtract(now, state.checkedAt) >= PUSHED_POLL_MS
 							},
 						}),
 				),
@@ -253,18 +268,20 @@ export class AwsSecurityFindingsService extends Context.Service<
 						}
 						const write = (findings: ReadonlyArray<FindingRead>) =>
 							Effect.flatMap(Clock.currentTimeMillis, (syncedAt) =>
-								store.upsertFindings(
-									Arr.map(findings, (finding) => ({
-										...finding,
-										orgId: row.orgId,
-										provider: "aws" as const,
-										connectionId: row.id,
-										accountId: row.accountId,
-										region,
-										source,
-									})),
-									syncedAt,
-								),
+								store
+									.upsertFindings(
+										Arr.map(findings, (finding) => ({
+											...finding,
+											orgId: row.orgId,
+											provider: "aws" as const,
+											connectionId: row.id,
+											accountId: row.accountId,
+											region,
+											source,
+										})),
+										syncedAt,
+									)
+									.pipe(Effect.asVoid),
 							)
 						const read = yield* readSource(source, target, write)
 						if (read.state === "enabled" && read.seenIds !== null) {
@@ -275,7 +292,7 @@ export class AwsSecurityFindingsService extends Context.Service<
 						if (read.state === "enabled" && source !== "access_analyzer" && beforeDeadline) {
 							const stale = yield* store.staleIds(
 								feed,
-								now - RECONCILE_AFTER_MS,
+								Num.subtract(now, RECONCILE_AFTER_MS),
 								RECONCILE_BATCH,
 							)
 							if (stale.length > 0) {
@@ -289,16 +306,16 @@ export class AwsSecurityFindingsService extends Context.Service<
 					}),
 				{ concurrency: READ_CONCURRENCY },
 			)
-			yield* store.pruneClosed(row.orgId, now - CLOSED_FINDING_RETENTION_MS)
+			yield* store.pruneClosed(row.orgId, Num.subtract(now, CLOSED_FINDING_RETENTION_MS))
 			// Rows stored before the compliance columns existed; a no-op once they are filled.
 			yield* store.backfillCompliance(row.orgId)
 			const reads = Arr.filter(polls, (poll) => poll.read).length
-			const findings = Arr.reduce(polls, 0, (total, poll) => total + poll.findings)
-			const auditEvents = Arr.reduce(polls, 0, (total, poll) => total + poll.auditEvents)
+			const findings = Arr.reduce(polls, 0, (total, poll) => Num.sum(total, poll.findings))
+			const auditEvents = Arr.reduce(polls, 0, (total, poll) => Num.sum(total, poll.auditEvents))
 			yield* Effect.annotateCurrentSpan({
 				"maple.aws.regions": regions.length,
 				"maple.cloud_security.reads": reads,
-				"maple.cloud_security.deferred": due.length - reads,
+				"maple.cloud_security.deferred": Num.subtract(due.length, reads),
 				"maple.cloud_security.findings": findings,
 				"maple.cloud_security.audit_events": auditEvents,
 			})
@@ -326,7 +343,8 @@ export class AwsSecurityFindingsService extends Context.Service<
 				),
 			}))
 			const eligible = Arr.filter(withFeeds, (entry) => entry.feeds.length > 0)
-			const deadlineMs = (yield* Clock.currentTimeMillis) + TICK_BUDGET_MS
+			const currentTimeMs = yield* Clock.currentTimeMillis
+			const deadlineMs = Num.sum(currentTimeMs, TICK_BUDGET_MS)
 			// A random order each tick: when the budget runs out, no connection is always the one left out.
 			const order = yield* Random.shuffle(eligible)
 			const polls = yield* pollFleet(
@@ -342,9 +360,9 @@ export class AwsSecurityFindingsService extends Context.Service<
 			const summary = {
 				connections: eligible.length,
 				failedConnections: Arr.filter(polls, (poll) => poll.failed).length,
-				reads: Arr.reduce(polls, 0, (total, poll) => total + poll.reads),
-				findings: Arr.reduce(polls, 0, (total, poll) => total + poll.findings),
-				auditEvents: Arr.reduce(polls, 0, (total, poll) => total + poll.auditEvents),
+				reads: Arr.reduce(polls, 0, (total, poll) => Num.sum(total, poll.reads)),
+				findings: Arr.reduce(polls, 0, (total, poll) => Num.sum(total, poll.findings)),
+				auditEvents: Arr.reduce(polls, 0, (total, poll) => Num.sum(total, poll.auditEvents)),
 			} satisfies AwsSecurityPollSummary
 			yield* Effect.annotateCurrentSpan({
 				"maple.cloud_security.connections": summary.connections,
@@ -354,7 +372,50 @@ export class AwsSecurityFindingsService extends Context.Service<
 			return summary
 		}).pipe(Effect.withSpan("AwsSecurityFindingsService.pollAll"))
 
-		return { pollAll } satisfies AwsSecurityFindingsServiceApi
+		const pollConnectionById = Effect.fn("AwsSecurityFindingsService.pollConnectionById")(function* (
+			connectionId: AwsConnectionRow["id"],
+		) {
+			if (signer === undefined) return { active: false }
+			const [row] = yield* dbExecute((db) =>
+				db.run(
+					PG.from(AwsConnections)
+						.select()
+						.where(($) => [$.id.eq(connectionId), $.grantedModules.isNotNull()])
+						.limit(1),
+				),
+			)
+			if (row === undefined) return { active: false }
+			const isOn = (module: AwsModule) =>
+				Arr.contains(row.modules, module) && awsModuleGranted(row.grantedModules, module)
+			const feeds = Arr.filter(AwsSecurityFeed.literals, (feed) =>
+				feed === "cloudtrail" ? isOn("audit") : isOn("security"),
+			)
+			if (feeds.length === 0) return { active: false }
+			const currentTimeMs = yield* Clock.currentTimeMillis
+			yield* pollConnection(signer, row, feeds, Num.sum(currentTimeMs, TICK_BUDGET_MS)).pipe(
+				Effect.catchTags({
+					"@maple/backend/cloud-security/AssumeFailed": (error) =>
+						Effect.logWarning("AWS security connection assume failed").pipe(
+							Effect.annotateLogs({
+								orgId: row.orgId,
+								connectionId: row.id,
+								error: error.message,
+							}),
+						),
+					"@maple/http/errors/AuditTrailPersistenceError": (error) =>
+						Effect.logWarning("AWS security audit trail persistence failed").pipe(
+							Effect.annotateLogs({
+								orgId: row.orgId,
+								connectionId: row.id,
+								error: error.message,
+							}),
+						),
+				}),
+			)
+			return { active: true }
+		})
+
+		return { pollAll, pollConnectionById } satisfies AwsSecurityFindingsServiceApi
 	}),
 }) {
 	static readonly layer = Layer.effect(this, this.make).pipe(

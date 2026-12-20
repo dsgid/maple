@@ -1,15 +1,12 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
-import { Command, type Component, Mount, UiSchema } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Command, type Component, Mount, UiSchema } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { cn } from "@maple/ui/lib/utils"
-import { Duration, Effect, Option, Schema, Stream } from "effect"
-import { OPEN_DELAY } from "../ui/hover-card.helpers"
-import { hoverCardContentStyles, hoverCardPositionerStyles } from "../ui/hover-card.styles"
-import { anchoredPopup } from "../ui/overlay/anchored"
-import { containTriggerEscape, popupId, portalId, triggerId } from "../ui/overlay/popup-state.helpers"
-import { Align, positionDefaults, Side } from "../ui/overlay/position"
-import { liftToTopLayer } from "../ui/overlay/top-layer"
+import { Number as Num, Duration, Effect, Option, Schema, Stream } from "effect"
+import { hoverCardContentStyles, hoverCardPositionerStyles } from "./hover-card.styles"
+import { anchoredPopup } from "./overlay/anchored"
+import { containTriggerEscape, popupId, portalId, triggerId } from "./overlay/popup-state.helpers"
+import { Align, positionDefaults, Side } from "./overlay/position"
+import { liftToTopLayer } from "./overlay/top-layer"
 import {
 	type AnchoredMountEvent,
 	isPopupMounted,
@@ -19,11 +16,12 @@ import {
 	presenceEvents,
 	stateAttributes,
 } from "./presence"
-
 // Base UI `PreviewCard` (Effect UI), as `../ui/hover-card`: opens after the pointer rests on a
 // trigger (600 ms), closes after it leaves trigger and card (300 ms). It owns `isOpen`. One card
 // can serve many triggers (a table's commit cells), anchored to the last one entered. A
 // non-interactive card is a readout: the pointer passes through it, and it closes on leave.
+
+const OPEN_DELAY = Duration.millis(600)
 
 export const HoverCardProps = Schema.Struct({
 	id: Schema.String,
@@ -147,7 +145,7 @@ const HoverCardDef = Html.component({
 /** Entering cancels a pending close; leaving cancels a pending open. */
 const cancelled = (model: HoverCardModel): HoverCardModel => ({
 	...model,
-	hoverGeneration: model.hoverGeneration + 1,
+	hoverGeneration: Num.increment(model.hoverGeneration),
 })
 
 /**
@@ -167,7 +165,7 @@ export const HoverCard = HoverCardDef.make({
 	},
 	update: ($, message) => {
 		const schedule = (model: HoverCardModel, isOpening: boolean) => {
-			const generation = model.hoverGeneration + 1
+			const generation = Num.increment(model.hoverGeneration)
 			const delay = isOpening
 				? Duration.millis($.props.openDelayMs ?? Duration.toMillis(OPEN_DELAY))
 				: ($.props.interactive ?? true)

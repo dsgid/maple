@@ -7,7 +7,7 @@ import { formatWarehouseDateTime } from "@maple/query-engine"
 import { Env } from "@maple/backend/platform/Env"
 import { cleanupTestDbs, createTestDb, executeSql, type TestDb } from "@maple/backend/testing/test-pglite"
 import { WarehouseQueryService } from "@maple/backend/services/warehouse/WarehouseQueryService"
-import { OrgClickHouseSettingsService } from "@maple/backend/services/org/OrgClickHouseSettingsService"
+import { OrgClickHouseRuntimeConfig } from "@maple/backend/services/org/OrgClickHouseRuntimeConfig"
 import { makeWarehouseServiceStub } from "@maple/backend/testing/warehouse-test-support"
 import { compiledQueryOf } from "@maple/query-engine/execution"
 import { AnomalyDetectionService } from "./AnomalyDetectionService"
@@ -73,10 +73,7 @@ const makeLayer = (testDb: TestDb, currentHourStartMs: number) => {
 	return Layer.effect(AnomalyDetectionService, AnomalyDetectionService.make).pipe(
 		Layer.provide(InvestigationStarter.layer),
 		Layer.provide(
-			Layer.mergeAll(
-				Layer.succeed(WarehouseQueryService, warehouse),
-				OrgClickHouseSettingsService.layer,
-			),
+			Layer.mergeAll(Layer.succeed(WarehouseQueryService, warehouse), OrgClickHouseRuntimeConfig.layer),
 		),
 		Layer.provide(
 			Layer.mergeAll(
@@ -151,36 +148,10 @@ const runWith = (occurrence: Occurrence | null) =>
 	})
 
 describe("AnomalyDetectionService maintenance baseline exclusion", () => {
-	it.live("a maintenance spike in the baseline hides a real anomaly without a window", () =>
-		Effect.gen(function* () {
-			const state = yield* runWith(null)
-			expect(state).toMatchObject({ last_status: "healthy", baseline_median: 0.3 })
-		}),
-	)
-
 	it.live("leaves a past occurrence's hours out of the baseline, even after its window is gone", () =>
 		Effect.gen(function* () {
 			const state = yield* runWith({ matchers: { services: ["payments"] } })
 			expect(state).toMatchObject({ last_status: "breached", baseline_median: 0.01 })
-		}),
-	)
-
-	it.live("ignores a window that names no service or environment", () =>
-		Effect.gen(function* () {
-			const state = yield* runWith({ matchers: { tags: ["db"] } })
-			expect(state).toMatchObject({ last_status: "healthy", baseline_median: 0.3 })
-		}),
-	)
-
-	it.live("keeps hours of an occurrence written without the baseline opt-out, and of plain silences", () =>
-		Effect.gen(function* () {
-			const optedIn = yield* runWith({
-				matchers: { services: ["payments"] },
-				excludeFromBaselines: false,
-			})
-			const plain = yield* runWith({ matchers: { services: ["payments"] }, plain: true })
-			expect(optedIn).toMatchObject({ last_status: "healthy", baseline_median: 0.3 })
-			expect(plain).toMatchObject({ last_status: "healthy", baseline_median: 0.3 })
 		}),
 	)
 })

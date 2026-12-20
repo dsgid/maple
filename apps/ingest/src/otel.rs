@@ -58,6 +58,9 @@ pub fn build_resource(cfg: ResourceConfig) -> Resource {
     if let Some(revision) = detect_head_revision() {
         attrs.push(KeyValue::new("vcs.ref.head.revision", revision));
     }
+    if let Ok(region) = env::var("MAPLE_REGION") {
+        attrs.push(KeyValue::new("maple.region", region));
+    }
     attrs.extend(detect_platform());
     // Last, so ECS task metadata overrides the env-derived platform keys.
     attrs.extend(cfg.host_attributes);
@@ -235,6 +238,7 @@ pub fn rejection_loses_data(error_type: &str) -> bool {
             | "rules_scan_budget"
             | "row_expansion"
             | "rows_exceed_queue"
+            | "encode"
     )
 }
 
@@ -270,9 +274,8 @@ pub fn record_stage_error(span: &Span, error_type: &str, detail: &str, server_fa
 }
 
 /// Downstream-forward client-kind span. `peer_service` is the canonical name of
-/// the destination service as it appears in the service map (see
-/// `.agents/skills/maple-telemetry-conventions/rules/service-map-attribution.md`
-/// for the registry). `url.full` and `server.address` are recorded later inside
+/// the destination service as it appears in trace search; reuse the name other
+/// call sites already emit for the same peer. `url.full` and `server.address` are recorded later inside
 /// `forward_to_collector` because the URL is computed there.
 pub fn forward_client_span(
     peer_service: &'static str,
@@ -316,6 +319,7 @@ pub fn grpc_server_span(rpc_service: &'static str, signal_path: &'static str) ->
         "maple.signal" = signal_path,
         "maple.org_id" = Empty,
         "maple.ingest.key_type" = Empty,
+        "maple.ingest.auth.stale" = Empty,
         "maple.source.id" = Empty,
         "maple.ingest.destination" = Empty,
         "maple.ingest.rules.count" = Empty,
@@ -337,6 +341,7 @@ pub fn auth_internal_span() -> Span {
         "maple.ingest.reject_reason" = Empty,
         "error.type" = Empty,
         "maple.ingest.cache_hit" = Empty,
+        "maple.ingest.auth.stale" = Empty,
         "maple.ingest.key_type" = Empty,
         "maple.ingest.key_id" = Empty,
         "maple.source.id" = Empty,
@@ -347,13 +352,14 @@ pub fn auth_internal_span() -> Span {
 }
 
 /// Autumn entitlement gate. Parent of the `autumn.check` client span, which only
-/// fires on an entitlement-cache miss.
+/// fires on an entitlement-cache miss; a stale hit refreshes in its own root span.
 pub fn entitlement_internal_span(signal_path: &'static str) -> Span {
     info_span!(
         "ingest.entitlement_check",
         otel.kind = "internal",
         "maple.signal" = signal_path,
         "maple.ingest.cache_hit" = Empty,
+        "maple.billing.stale" = Empty,
         "maple.billing.allowed" = Empty,
         "maple.billing_org_id" = Empty,
     )
@@ -386,6 +392,8 @@ pub fn parse_internal_span(payload_format: &'static str, signal_path: &'static s
         "maple.ingest.payload_format" = payload_format,
         "maple.signal" = signal_path,
         "maple.ingest.item_count" = Empty,
+        // OTLP/JSON items left out of the request because they did not decode.
+        "maple.ingest.undecodable_items" = Empty,
         "maple.ingest.decode_heap_estimate" = Empty,
     )
 }
@@ -467,6 +475,20 @@ pub fn wal_commit_internal_span(destination: &'static str) -> Span {
         // the org was rather than just that it was over.
         "maple.ingest.org_queue_bytes" = Empty,
         "maple.ingest.org_queue_limit_bytes" = Empty,
+    )
+}
+
+/// Background boot WAL replay span while a lane sheds live accepts.
+pub fn wal_replay_internal_span(lane: usize) -> Span {
+    info_span!(
+        "ingest.wal.replay",
+        otel.kind = "internal",
+        otel.status_code = Empty,
+        otel.status_description = Empty,
+        "maple.ingest.reject_reason" = Empty,
+        "error.type" = Empty,
+        "maple.ingest.lane" = lane,
+        "maple.ingest.replayed_frames" = Empty,
     )
 }
 
@@ -596,6 +618,7 @@ mod tests {
             &auth_internal_span(),
             &[
                 "maple.ingest.cache_hit",
+                "maple.ingest.auth.stale",
                 "maple.ingest.key_type",
                 "maple.ingest.key_id",
                 "maple.org_id",
@@ -623,11 +646,16 @@ mod tests {
             accept_internal_span("traces", "clickhouse"),
             encode_rows_internal_span("traces"),
             wal_commit_internal_span("tinybird"),
+            wal_replay_internal_span(0),
             export_client_span("tinybird.export", "tinybird", "spans", 0, 1, 1),
             grpc_server_span("svc", "traces"),
         ] {
             assert_declares(&span, &fields);
         }
+        assert_declares(
+            &wal_replay_internal_span(0),
+            &["maple.ingest.lane", "maple.ingest.replayed_frames"],
+        );
     }
 
     #[test]
@@ -681,6 +709,7 @@ mod tests {
             &entitlement_internal_span("traces"),
             &[
                 "maple.ingest.cache_hit",
+                "maple.billing.stale",
                 "maple.billing.allowed",
                 "maple.billing_org_id",
             ],
@@ -734,6 +763,7 @@ mod tests {
             &[
                 "maple.org_id",
                 "maple.ingest.key_type",
+                "maple.ingest.auth.stale",
                 "maple.ingest.destination",
                 "rpc.grpc.status_code",
                 "error.type",

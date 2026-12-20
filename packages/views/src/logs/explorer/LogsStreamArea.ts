@@ -1,17 +1,15 @@
-// Effect UI is a public preview: every API is experimental by design here.
-// @effect-diagnostics experimentalApiUsage:off
 /**
  * The logs explorer's main panel (Effect UI), as `./view`'s `streamView`: the mode toggle and the
  * list's columns, wrap and density, then the virtualized stream (paged as the reader nears its
  * end) or the patterns list, with their loading and error states and the footer. When nothing
  * matched, or the host asks (`showsEmpty`), it draws the toolbar over the host's `empty` slot.
  */
-import { Command, Component, UiSchema, type View } from "@effect/ui"
-import { Html } from "@effect/ui/html"
+import { Command, Component, UiSchema, type View } from "effect/ui"
+import { Html } from "effect/ui/html"
 import { shortId } from "@maple/ui/lib/ids"
 import { refreshingClass } from "@maple/ui/lib/refreshing"
 import { cn } from "@maple/ui/lib/utils"
-import { Array as Arr, Effect, Option, Schema } from "effect"
+import { Number as Num, Array as Arr, DateTime, Effect, Option, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import type { LoadFailure } from "../../data/load-failure"
 import { encodeJson } from "../../data/request-key"
@@ -28,6 +26,8 @@ import {
 import { ListFooter } from "../../kit/ListFooter"
 import { LogsStream } from "../../kit/logs/LogsStream"
 import { LogsStreamToolbar } from "../../kit/logs/LogsStreamToolbar"
+import { saveFile } from "../../lib/save-file"
+import { decodeLogExportFormat, LogExportFormat, logExportFile } from "./log-export"
 import { Skeleton, SkeletonList } from "../../kit/Skeleton"
 import { HStack, VStack } from "../../kit/Stack"
 import { focusToggleGroupItem, ToggleGroup } from "../../kit/ToggleGroup"
@@ -39,14 +39,13 @@ import {
 	type LogRowView,
 	logTimeFormat,
 	toLogRowView,
-} from "../../ui/logs/log-row-view"
+} from "../../kit/logs/log-row-view"
 import {
 	Density,
 	listFooterText,
 	readLogsViewPreferences,
 	saveLogsViewPreferences,
-} from "../../ui/logs/viewer"
-import { vstackClass } from "../../ui/stack.helpers"
+} from "../../kit/logs/viewer"
 import { type LogAttributeKey, LogPattern, type LogPatterns, type LogsSearchPage } from "../log-source"
 import { ReadLogAttributeKeys, ReadLogPatterns, ReadLogSourceFeatures, SearchLogs } from "../queries"
 import { FETCH_THRESHOLD, MAX_RETAINED_LOGS } from "./derive"
@@ -98,6 +97,7 @@ export const LogsStreamAreaMessage = UiSchema.TaggedEnum({
 	CompletedReadRememberedSections: { remembered: Schema.Record(Schema.String, Schema.Boolean) },
 	ClickedWrap: {},
 	ClickedDensity: {},
+	ChoseExport: { format: Schema.String },
 	RequestedOpenColumns: {},
 	RequestedCloseColumns: {},
 	ToggledColumn: { key: Schema.String },
@@ -138,6 +138,19 @@ export const SaveLogsPreferences = Command.make(
 	"SaveLogsPreferences",
 	{ args: { wrap: Schema.Boolean, density: Density } },
 	(preferences) => Effect.as(saveLogsViewPreferences(preferences), Component.noop),
+)
+
+/** Hands the reader the loaded rows as a file, named by the moment of the export. */
+export const DownloadLogs = Command.make(
+	"logs/DownloadLogs",
+	{ args: { format: LogExportFormat, logs: Schema.Array(LogRecord) } },
+	({ format, logs }) =>
+		Effect.gen(function* () {
+			const now = yield* DateTime.now
+			const file = logExportFile(format, logs, DateTime.formatIso(now))
+			yield* saveFile(file.name, file.contents, file.type)
+			return Component.noop
+		}),
 )
 
 /** Try again on a failed patterns read. */
@@ -304,6 +317,8 @@ export const Toolbar = (
 				onToggleWrap: LogsStreamAreaMessage.ClickedWrap(),
 				density: model.density,
 				onToggleDensity: LogsStreamAreaMessage.ClickedDensity(),
+				exportCount: logsOf(queries.list).length,
+				onExport: (format) => LogsStreamAreaMessage.ChoseExport({ format }),
 			})
 	if (!hasPatternsOf(queries.features))
 		return controls === false
@@ -334,9 +349,7 @@ const StreamArea = (
 	const rows = rowViews(logs, props)
 	const hasMore = hasMoreOf(queries.list)
 	const isNextFailed = AsyncResult.isSuccess(queries.list) && queries.list.value.more._tag === "Failed"
-	const root = h.div.class(
-		cn(vstackClass({ grow: true, className: "min-h-0" }), refreshingClass(isWaiting)),
-	)
+	const root = VStack(h, { grow: true, className: cn("min-h-0", refreshingClass(isWaiting)) })
 	const timestamp = AsyncResult.isSuccess(queries.list) ? queries.list.timestamp : 0
 	return (isWaiting ? root.attr("aria-busy", "true") : root).children(
 		Toolbar(h, model, props, queries),
@@ -512,6 +525,13 @@ export const LogsStreamArea = Html.component({
 			const density = $.model.density === "compact" ? "comfortable" : "compact"
 			return $.evolve({ density }).run(SaveLogsPreferences.make({ wrap: $.model.wrap, density }))
 		},
+		// The rows the stream holds, not a new read: an export never differs from what is on screen.
+		ChoseExport: ($, { format }) =>
+			Option.match(decodeLogExportFormat(format), {
+				onNone: () => $.model,
+				onSome: (picked) =>
+					$.run(DownloadLogs.make({ format: picked, logs: logsOf($.queries.list) })),
+			}),
 		RequestedOpenColumns: ($) => $.evolve({ isColumnsOpen: true }),
 		RequestedCloseColumns: ($) => $.evolve({ isColumnsOpen: false }),
 		// The picked keys go in `columns`; none leaves the URL.
@@ -562,7 +582,7 @@ export const LogsStreamArea = Html.component({
 				list.value.more._tag === "Available" &&
 				hasMoreOf(list) &&
 				lastIndex >= 0 &&
-				lastIndex >= count - FETCH_THRESHOLD
+				lastIndex >= Num.subtract(count, FETCH_THRESHOLD)
 				? $.loadMore("list")
 				: $.model
 		},

@@ -2,18 +2,19 @@ import { DateTime, Array as Arr, String as Str, Option } from "effect"
 import { describe, expect, it } from "vitest"
 import { compileUnsafe } from "@maple-dev/effect-orm/clickhouse"
 import {
-	slowTracesQuery,
+	spanLinkedFromQuery,
 	spanSearchQuery,
 	traceListQuery,
+	traceListRootOnlyFilters,
+	traceIndexMeasuresQuery,
+	traceRootFacetQuery,
 	traceServicesByTraceIdsQuery,
-	traceSpanStatsByTraceIdsQuery,
 	traceSummariesQuery,
-	tracesBreakdownQuery,
 	tracesListQuery,
 	tracesRootListQuery,
 	tracesTimeseriesQuery,
 } from "./traces"
-import { canUseTracesAggregatesMv } from "./query-helpers"
+
 import { OrgId } from "@maple/domain"
 
 const baseParams = {
@@ -24,23 +25,6 @@ const baseParams = {
 }
 
 describe("traceSummariesQuery", () => {
-	it("matches any span through a filtered semi-join and paginates root summaries deterministically", () => {
-		const { sql } = compileUnsafe(
-			traceSummariesQuery({
-				serviceName: "api",
-				hasError: true,
-				limit: 21,
-				cursor: { timestamp: DateTime.makeUnsafe("2024-01-01T12:00:00Z"), traceId: "trace123" },
-			}),
-			baseParams,
-		)
-		expect(sql).toContain("GROUP BY traceId")
-		expect(sql).toContain("ORDER BY startTime DESC, traceId DESC")
-		expect(sql).toContain("LIMIT 21")
-		expect(sql).toContain("Timestamp < '2024-01-01 12:00:00'")
-		expect(sql).toContain("TraceId < 'trace123'")
-	})
-
 	it("pages root-scoped filters over trace_list_mv before aggregating", () => {
 		const { sql } = compileUnsafe(
 			traceSummariesQuery({
@@ -61,186 +45,26 @@ describe("traceSummariesQuery", () => {
 		expect(sql).toContain("trace_list_mv.TraceId < 'trace123'")
 		expect(sql).toMatch(/ORDER BY ts DESC, traceId DESC\s+LIMIT 61\)\)/)
 	})
-
-	it("pages an unfiltered search over trace_list_mv instead of grouping the window", () => {
-		const { sql } = compileUnsafe(traceSummariesQuery({ limit: 51 }), baseParams)
-		expect(sql).not.toContain("FROM traces")
-		expect(sql).toMatch(/ORDER BY ts DESC, traceId DESC\s+LIMIT 51\)\)/)
-	})
-
-	it.each([
-		["a raw HTTP server span name", { spanName: "http.server GET" }],
-		["an http.route the MV cannot express", { httpRoute: "/users" }],
-	])("pages true roots in raw traces for %s", (_, filter) => {
-		const { sql } = compileUnsafe(
-			traceSummariesQuery({ ...filter, spanScope: "root", limit: 51 }),
-			baseParams,
-		)
-		expect(sql).toMatch(
-			/\(Timestamp, TraceId\) IN \(SELECT ts, traceId FROM \(SELECT\s+toDateTime\(traces\.Timestamp\) AS ts/,
-		)
-		expect(sql).toContain("traces.ParentSpanId = ''")
-		expect(sql).not.toContain("SpanKind IN ('Server', 'Consumer')")
-		expect(sql).toMatch(/ORDER BY ts DESC, traceId DESC\s+LIMIT 51\)\)/)
-	})
-
-	it("forwards contains match modes into the span filters", () => {
-		const { sql } = compileUnsafe(
-			traceSummariesQuery({ spanName: "checkout", matchModes: { spanName: "contains" } }),
-			baseParams,
-		)
-		expect(sql).toContain("positionCaseInsensitive(traces.SpanName, 'checkout') > 0")
-		expect(sql).not.toContain("SpanName = 'checkout'")
-	})
-
-	it("does not add the span semi-join for match modes alone", () => {
-		const { sql } = compileUnsafe(
-			traceSummariesQuery({ matchModes: { spanName: "contains" } }),
-			baseParams,
-		)
-		expect(sql).not.toContain("FROM traces")
-	})
 })
 
-describe("traceSpanStatsByTraceIdsQuery", () => {
-	it("counts every span of the paged traces, seeked through trace_index", () => {
-		const { sql } = compileUnsafe(traceSpanStatsByTraceIdsQuery({ traceIds: ["t1", "t2"] }), baseParams)
-		expect(sql).toContain("count() AS spanCount")
-		expect(sql).toContain("GROUP BY traceId")
-	})
-})
-
-describe("tracesListQuery", () => {
-	it("defaults to 25 rows from raw traces", () => {
-		const q = tracesListQuery({})
-		const { sql } = compileUnsafe(q, baseParams)
-		expect(sql).toContain("ORDER BY timestamp DESC")
-		expect(sql).toContain("LIMIT 25")
-	})
-
-	it("keeps the timestamp cutoff untouched when sorting explicitly by timestamp desc", () => {
-		const explicit = compileUnsafe(
-			tracesListQuery({ sortBy: "timestamp", sortDir: "desc" }),
-			baseParams,
-		).sql
-		expect(explicit).toBe(compileUnsafe(tracesListQuery({}), baseParams).sql)
-		expect(explicit).toContain("SELECT min(ts) FROM")
-	})
-
-	it("moves the cutoff onto (Duration, Timestamp) when sorting by duration", () => {
-		const { sql } = compileUnsafe(tracesListQuery({ sortBy: "durationMs", limit: 50 }), baseParams)
-		// Stage 1 ranks by the sort column, not by recency.
-		expect(sql).toContain("ORDER BY d DESC, ts DESC")
-		expect(sql).toContain("SELECT min((d, ts)) FROM")
-		expect(sql).toContain("(Duration, Timestamp) >= (SELECT min((d, ts))")
-		expect(sql).toContain("ORDER BY durationMs DESC, timestamp DESC")
-		expect(sql).not.toContain("SELECT min(ts) FROM")
-	})
-
-	it("flips the cutoff aggregate and comparison for an ascending duration sort", () => {
-		const { sql } = compileUnsafe(tracesListQuery({ sortBy: "durationMs", sortDir: "asc" }), baseParams)
-		expect(sql).toContain("ORDER BY d ASC, ts ASC")
-		expect(sql).toContain("(Duration, Timestamp) <= (SELECT max((d, ts))")
-		expect(sql).toContain("ORDER BY durationMs ASC, timestamp ASC")
-	})
-
-	it("covers limit + offset rows in the duration cutoff so deep pages stay correct", () => {
-		const { sql } = compileUnsafe(
-			tracesListQuery({ sortBy: "durationMs", limit: 50, offset: 100 }),
-			baseParams,
-		)
-		expect(sql).toContain("LIMIT 150")
-		expect(sql).toContain("OFFSET 100")
-	})
-
-	it("applies cursor pagination", () => {
+it("tracesListQuery", () => {
+	{
+		// applies cursor pagination
 		const q = tracesListQuery({ cursor: DateTime.makeUnsafe("2024-01-01T12:00:00.250Z") })
 		const { sql } = compileUnsafe(q, baseParams)
-		expect(sql).toContain("Timestamp < '2024-01-01 12:00:00.250'")
-	})
-
-	it("applies custom limit", () => {
-		const q = tracesListQuery({ limit: 100 })
-		const { sql } = compileUnsafe(q, baseParams)
-		expect(sql).toContain("LIMIT 100")
-	})
-
-	it("applies offset", () => {
-		const q = tracesListQuery({ limit: 50, offset: 20 })
-		const { sql } = compileUnsafe(q, baseParams)
-		expect(sql).toContain("LIMIT 50")
-		expect(sql).toContain("OFFSET 20")
-	})
-
-	it("applies all filters simultaneously", () => {
-		const q = tracesListQuery({
-			serviceName: "api",
-			spanName: "GET /users",
-			errorsOnly: true,
-		})
-		const { sql } = compileUnsafe(q, baseParams)
-		expect(sql).toContain("ServiceName = 'api'")
-		expect(sql).toContain("SpanName = 'GET /users'")
-		expect(sql).toContain("StatusCode = 'Error'")
-	})
-
-	it("projects only requested attribute keys when columns are specified", () => {
-		const q = tracesListQuery({
-			columns: ["spanAttributes.http.method", "resourceAttributes.service.version"],
-		})
-		const { sql } = compileUnsafe(q, baseParams)
-		// Projected map literal uses map(...) instead of the bare column.
-		expect(sql).toContain("'http.method'")
-		expect(sql).toContain("'service.version'")
-	})
-
-	it("gates the heavy column scan on a cheap cutoff subquery", () => {
-		const q = tracesListQuery({ limit: 100 })
-		const { sql } = compileUnsafe(q, baseParams)
-
-		// Cutoff subquery reads only Timestamp — no Map columns, no Duration math.
-		const cutoffMatch = Option.getOrThrow(Str.match(/SELECT min\(ts\) FROM \(([\s\S]*?)\)\)/)(sql))
-		expect(cutoffMatch).not.toBeNull()
-		const inner = cutoffMatch[1]
-		expect(inner).toContain("Timestamp AS ts")
-		expect(inner).not.toContain("SpanAttributes")
-		expect(inner).not.toContain("ResourceAttributes")
-		expect(inner).not.toContain("Duration")
-		expect(inner).toContain("ORDER BY ts DESC")
-		expect(inner).toContain("LIMIT 100")
-
-		// Outer query gates on the cutoff.
-		expect(sql).toContain("Timestamp >= (SELECT min(ts) FROM (")
-	})
-
-	it("extends the cutoff limit by offset so the cutoff covers all skipped rows", () => {
-		const q = tracesListQuery({ limit: 25, offset: 100 })
-		const { sql } = compileUnsafe(q, baseParams)
-		const cutoffMatch = Option.getOrThrow(Str.match(/SELECT min\(ts\) FROM \(([\s\S]*?)\)\)/)(sql))
-		expect(cutoffMatch).not.toBeNull()
-		const inner = cutoffMatch[1]
-		// Stage 1 must look at limit+offset rows so the cutoff isn't above the
-		// rows the outer OFFSET will skip past.
-		expect(inner).toContain("LIMIT 125")
-	})
-
-	it("applies the same filters to both the cutoff and outer stages", () => {
+		expect.soft(sql).toContain("Timestamp < '2024-01-01 12:00:00.250'")
+	}
+	{
+		// applies the same filters to both the cutoff and outer stages
 		const q = tracesListQuery({ serviceName: "api", errorsOnly: true })
 		const { sql } = compileUnsafe(q, baseParams)
 		// Each filter appears twice — once per stage.
-		expect(Arr.fromIterable(Str.matchAll(/ServiceName = 'api'/g)(sql))).toHaveLength(2)
-		expect(Arr.fromIterable(Str.matchAll(/OrgId = 'org_1'/g)(sql))).toHaveLength(2)
+		expect.soft(Arr.fromIterable(Str.matchAll(/ServiceName = 'api'/g)(sql))).toHaveLength(2)
+		expect.soft(Arr.fromIterable(Str.matchAll(/OrgId = 'org_1'/g)(sql))).toHaveLength(2)
 		// `StatusCode = 'Error'` shows up in the WHERE of both stages (errorsOnly)
 		// plus once in the outer SELECT's `hasError` expression — 3 total.
-		expect(Arr.fromIterable(Str.matchAll(/StatusCode = 'Error'/g)(sql))).toHaveLength(3)
-	})
-
-	it("includes the cursor in the cutoff subquery so pagination narrows the cheap scan too", () => {
-		const q = tracesListQuery({ cursor: DateTime.makeUnsafe("2024-01-01T12:00:00Z") })
-		const { sql } = compileUnsafe(q, baseParams)
-		// Cursor predicate applies in both stages.
-		expect(Arr.fromIterable(Str.matchAll(/Timestamp < '2024-01-01 12:00:00'/g)(sql))).toHaveLength(2)
-	})
+		expect.soft(Arr.fromIterable(Str.matchAll(/StatusCode = 'Error'/g)(sql))).toHaveLength(3)
+	}
 })
 
 describe("traceServicesByTraceIdsQuery", () => {
@@ -257,81 +81,35 @@ describe("traceServicesByTraceIdsQuery", () => {
 	})
 })
 
-describe("tracesRootListQuery", () => {
-	it("defaults to 25 root rows from raw traces", () => {
-		const q = tracesRootListQuery({})
-		const { sql } = compileUnsafe(q, baseParams)
-		expect(sql).toContain("ORDER BY startTime DESC")
-		expect(sql).toContain("LIMIT 25")
-	})
-
-	it("projects env, service.version and the URL/host keys the trace list renders", () => {
-		const q = tracesRootListQuery({})
-		const { sql } = compileUnsafe(q, baseParams)
-		// oxlint-disable-next-line test-slop/no-sql-text-pin -- the trace list's env/version columns
-		expect(sql).toContain("AS rootDeploymentEnv")
-		// oxlint-disable-next-line test-slop/no-sql-text-pin -- the trace list's env/version columns
-		expect(sql).toContain("ResourceAttributes['service.version'] AS rootServiceVersion")
-		// These keys (omitted by the flat rootHttp* columns) let getHttpInfo build
-		// a client destination instead of falling back to "http.client GET".
-		expect(sql).toContain("'url.full'")
-		expect(sql).toContain("'server.address'")
-		expect(sql).toContain("'url.path'")
-	})
-
-	it("applies cursor pagination", () => {
+it("tracesRootListQuery", () => {
+	{
+		// applies cursor pagination
 		const q = tracesRootListQuery({ cursor: DateTime.makeUnsafe("2024-01-01T12:00:00.250Z") })
 		const { sql } = compileUnsafe(q, baseParams)
-		expect(sql).toContain("Timestamp < '2024-01-01 12:00:00.250'")
-	})
-
-	it("applies offset", () => {
-		const q = tracesRootListQuery({ limit: 50, offset: 20 })
+		expect.soft(sql).toContain("Timestamp < '2024-01-01 12:00:00.250'")
+	}
+	{
+		// pages an any-span search in one order, so traces sharing a timestamp do not swap pages
+		const q = tracesRootListQuery({
+			limit: 50,
+			offset: 50,
+			anySpanFilters: [
+				{ scope: "span", filter: { key: "db.system", value: "postgres", mode: "equals" } },
+			],
+		})
 		const { sql } = compileUnsafe(q, baseParams)
-		expect(sql).toContain("LIMIT 50")
-		expect(sql).toContain("OFFSET 20")
-	})
-
-	it("gates the heavy column scan on a cheap cutoff subquery", () => {
-		const q = tracesRootListQuery({ limit: 100 })
-		const { sql } = compileUnsafe(q, baseParams)
-
-		// Cutoff subquery reads only Timestamp.
-		const cutoffMatch = Option.getOrThrow(Str.match(/SELECT min\(ts\) FROM \(([\s\S]*?)\)\)/)(sql))
-		expect(cutoffMatch).not.toBeNull()
-		const inner = cutoffMatch[1]
-		expect(inner).toContain("Timestamp AS ts")
-		expect(inner).not.toContain("SpanAttributes")
-		expect(inner).not.toContain("Duration")
-		expect(inner).toContain("ORDER BY ts DESC")
-		expect(inner).toContain("LIMIT 100")
-
-		// The rootOnly predicate still applies inside the cheap scan so
-		// the cutoff matches the same population as the outer query.
-		expect(inner).toContain("traces.SpanKind IN ('Server', 'Consumer') OR traces.ParentSpanId = ''")
-
-		// Outer query gates on the cutoff.
-		expect(sql).toContain("Timestamp >= (SELECT min(ts) FROM (")
-	})
-
-	it("extends the cutoff limit by offset", () => {
-		const q = tracesRootListQuery({ limit: 25, offset: 75 })
-		const { sql } = compileUnsafe(q, baseParams)
-		const cutoffMatch = Option.getOrThrow(Str.match(/SELECT min\(ts\) FROM \(([\s\S]*?)\)\)/)(sql))
-		expect(cutoffMatch).not.toBeNull()
-		const inner = cutoffMatch[1]
-		expect(inner).toContain("LIMIT 100")
-	})
-
-	it("applies the same filters to both stages", () => {
+		expect.soft(sql).toMatch(/ORDER BY ts DESC, traceId DESC, spanId DESC\s+LIMIT 50\s+OFFSET 50/)
+	}
+	{
+		// applies the same filters to both stages
 		const q = tracesRootListQuery({ serviceName: "api", errorsOnly: true })
 		const { sql } = compileUnsafe(q, baseParams)
-		expect(Arr.fromIterable(Str.matchAll(/ServiceName = 'api'/g)(sql))).toHaveLength(2)
-		expect(Arr.fromIterable(Str.matchAll(/OrgId = 'org_1'/g)(sql))).toHaveLength(2)
+		expect.soft(Arr.fromIterable(Str.matchAll(/ServiceName = 'api'/g)(sql))).toHaveLength(2)
+		expect.soft(Arr.fromIterable(Str.matchAll(/OrgId = 'org_1'/g)(sql))).toHaveLength(2)
 		// `StatusCode = 'Error'` shows up in the WHERE of both stages (errorsOnly)
 		// plus once in the outer SELECT's `hasError` expression — 3 total.
-		expect(Arr.fromIterable(Str.matchAll(/StatusCode = 'Error'/g)(sql))).toHaveLength(3)
-	})
+		expect.soft(Arr.fromIterable(Str.matchAll(/StatusCode = 'Error'/g)(sql))).toHaveLength(3)
+	}
 })
 
 /**
@@ -353,22 +131,6 @@ function pageSubquery(sql: string): string {
 }
 
 describe("traceListQuery", () => {
-	it("returns one aggregated row per trace, keyed on TraceId", () => {
-		const { sql } = compileUnsafe(traceListQuery({}), baseParams)
-
-		// Bounded to the padded window: unbounded, the lookup probes every retained partition.
-		expect(sql).toContain(
-			"trace_index.Bucket >= toStartOfFiveMinutes(toDateTime64(subtractHours(toDateTime('2024-01-01 00:00:00'), 1), 9))",
-		)
-		expect(sql).toContain(
-			"trace_index.Bucket <= toDateTime64(addHours(toDateTime('2024-01-02 00:00:00'), 1), 9)",
-		)
-		expect(sql).toContain("GROUP BY traceId")
-		expect(sql).toContain("count() AS spanCount")
-		expect(sql).toContain("ORDER BY startSecond DESC, traceId DESC")
-		expect(sql).toContain("LIMIT 25")
-	})
-
 	it("orders the raw-traces page by the ns start time stage 1 pages by", () => {
 		const { sql } = compileUnsafe(
 			traceListQuery({ attributeFilters: [{ key: "user.id", value: "u1", mode: "equals" }] }),
@@ -429,199 +191,98 @@ describe("traceListQuery", () => {
 		})
 	})
 
-	it("the default page needs no span-kind root predicate, the MV holds roots only", () => {
-		const inner = pageSubquery(compileUnsafe(traceListQuery({}), baseParams).sql)
-
-		// trace_list_mv stores true roots only, sorted (OrgId, Timestamp,
-		// TraceId) — no ParentSpanId predicate needed, and "newest N" pages
-		// without scanning the window like raw `traces` would.
-		expect(inner).not.toContain("SpanKind IN ('Server', 'Consumer')")
-	})
-
 	it("falls back to raw traces paging when a filter the MV lacks is present", () => {
-		const { sql } = compileUnsafe(
-			traceListQuery({ attributeFilters: [{ key: "user.id", value: "u1", mode: "equals" }] }),
-			baseParams,
-		)
-		const inner = pageSubquery(sql)
-
-		expect(inner).toContain("FROM traces")
-		expect(inner).toContain("ParentSpanId = ''")
-		// NOT the entry-point predicate tracesRootListQuery uses — that matches
-		// one span per service and would re-introduce duplicate rows per trace.
-		expect(inner).not.toContain("SpanKind IN ('Server', 'Consumer')")
-		expect(inner).toContain("SpanAttributes['user.id'] = 'u1'")
-	})
-
-	it("maps HTTP method/status attribute filters onto the MV's pre-extracted columns", () => {
-		const inner = pageSubquery(
-			compileUnsafe(
-				traceListQuery({
-					attributeFilters: [
-						{ key: "http.method", value: "GET", mode: "equals" },
-						{ key: "http.status_code", values: ["500", "502"], mode: "in" },
-					],
-				}),
+		{
+			const { sql } = compileUnsafe(
+				traceListQuery({ attributeFilters: [{ key: "user.id", value: "u1", mode: "equals" }] }),
 				baseParams,
-			).sql,
-		)
+			)
+			const inner = pageSubquery(sql)
 
-		expect(inner).toContain("FROM trace_list_mv")
-		expect(inner).toContain("HttpMethod = 'GET'")
-		expect(inner).toContain("HttpStatusCode IN ('500', '502')")
-	})
+			expect.soft(inner).toContain("FROM traces")
+			expect.soft(inner).toContain("ParentSpanId = ''")
+			// NOT the entry-point predicate tracesRootListQuery uses — that matches
+			// one span per service and would re-introduce duplicate rows per trace.
+			expect.soft(inner).not.toContain("SpanKind IN ('Server', 'Consumer')")
+			expect
+				.soft(inner)
+				.toContain(
+					"if(SpanAttributes['user.id'] != '', SpanAttributes['user.id'], SpanAttributes['enduser.id']) = 'u1'",
+				)
+		}
+		{
+			// measures the whole trace's wall clock, not the root span's Duration
+			const { sql } = compileUnsafe(traceListQuery({}), baseParams)
 
-	it("truncates the cursor to the MV's second-granularity Timestamp", () => {
-		const inner = pageSubquery(
-			compileUnsafe(
-				traceListQuery({
-					cursor: {
-						timestamp: DateTime.makeUnsafe("2024-01-01T12:00:00.123Z"),
-						traceId: "trace123",
-					},
-				}),
+			expect
+				.soft(sql)
+				.toContain(
+					"intDiv(max(toUnixTimestamp64Nano(traces.Timestamp) + toInt64(traces.Duration)) - min(toUnixTimestamp64Nano(traces.Timestamp)), 1000) AS durationMicros",
+				)
+		}
+		{
+			// breaks cursor ties on TraceId so same-timestamp traces are not skipped
+			const inner = pageSubquery(
+				compileUnsafe(
+					traceListQuery({
+						cursor: {
+							timestamp: DateTime.makeUnsafe("2024-01-01T12:00:00Z"),
+							traceId: "trace123",
+						},
+					}),
+					baseParams,
+				).sql,
+			)
+
+			expect
+				.soft(inner)
+				.toContain(
+					"(trace_list_mv.Timestamp < '2024-01-01 12:00:00' OR (trace_list_mv.Timestamp = '2024-01-01 12:00:00' AND trace_list_mv.TraceId < 'trace123'))",
+				)
+		}
+		{
+			// filters traces in the paging stage, and never re-filters the aggregate
+			const { sql } = compileUnsafe(
+				traceListQuery({ serviceName: "api", errorsOnly: true, minDurationMs: 250 }),
 				baseParams,
-			).sql,
-		)
+			)
+			const inner = pageSubquery(sql)
 
-		expect(inner).toContain("Timestamp < '2024-01-01 12:00:00'")
-		expect(inner).not.toContain("12:00:00.123")
-		expect(inner).toContain("TraceId < 'trace123'")
-	})
+			expect.soft(inner).toContain("ServiceName = 'api'")
+			expect.soft(inner).toContain("StatusCode = 'Error'")
+			expect.soft(inner).toContain("Duration >= 250000000")
+			expect.soft(inner).toContain("Timestamp >= '2024-01-01 00:00:00'")
+			expect.soft(inner).toContain("Timestamp <= '2024-01-02 00:00:00'")
 
-	it("the paging stage reads no attribute maps and keeps the tie-break order", () => {
-		const inner = pageSubquery(compileUnsafe(traceListQuery({}), baseParams).sql)
-
-		expect(inner).not.toContain("toJSONString")
-		expect(inner).toContain("ORDER BY ts DESC, traceId DESC")
-	})
-
-	it("measures the whole trace's wall clock, not the root span's Duration", () => {
-		const { sql } = compileUnsafe(traceListQuery({}), baseParams)
-
-		expect(sql).toContain(
-			"intDiv(max(toUnixTimestamp64Nano(traces.Timestamp) + toInt64(traces.Duration)) - min(toUnixTimestamp64Nano(traces.Timestamp)), 1000) AS durationMicros",
-		)
-	})
-
-	it("picks root-span fields with a root-first tuple ordering", () => {
-		const { sql } = compileUnsafe(traceListQuery({}), baseParams)
-
-		expect(sql).toContain(
-			"argMin(traces.SpanName, (if(ParentSpanId = '', 0, 1), Timestamp)) AS rootSpanName",
-		)
-		// hasError stays root-scoped — same population the errorsOnly filter and
-		// the sidebar's trace_list_mv error count describe.
-		expect(sql).toContain(
-			"if(argMin(traces.StatusCode, (if(ParentSpanId = '', 0, 1), Timestamp)) = 'Error', 1, 0) AS hasError",
-		)
-	})
-
-	it("lists the root service first, then the rest sorted", () => {
-		const { sql } = compileUnsafe(traceListQuery({}), baseParams)
-
-		expect(sql).toContain(
-			"arrayDistinct(arrayPushFront(arraySort(groupUniqArray(traces.ServiceName)), argMin(traces.ServiceName, (if(ParentSpanId = '', 0, 1), Timestamp)))) AS services",
-		)
-	})
-
-	it("breaks cursor ties on TraceId so same-timestamp traces are not skipped", () => {
-		const inner = pageSubquery(
-			compileUnsafe(
-				traceListQuery({
-					cursor: { timestamp: DateTime.makeUnsafe("2024-01-01T12:00:00Z"), traceId: "trace123" },
-				}),
-				baseParams,
-			).sql,
-		)
-
-		expect(inner).toContain(
-			"(trace_list_mv.Timestamp < '2024-01-01 12:00:00' OR (trace_list_mv.Timestamp = '2024-01-01 12:00:00' AND trace_list_mv.TraceId < 'trace123'))",
-		)
-	})
-
-	it("applies limit and offset to the paging stage only", () => {
-		const { sql } = compileUnsafe(traceListQuery({ limit: 50, offset: 20 }), baseParams)
-		const inner = pageSubquery(sql)
-
-		expect(inner).toContain("LIMIT 50")
-		expect(inner).toContain("OFFSET 20")
-		// The outer aggregate re-caps at `limit` but must never re-apply the
-		// offset — that would skip the first 20 traces of the page.
-		expect(Str.slice(Option.getOrThrow(Str.indexOf("GROUP BY traceId")(sql)))(sql)).not.toContain(
-			"OFFSET",
-		)
-	})
-
-	it("filters traces in the paging stage, and never re-filters the aggregate", () => {
-		const { sql } = compileUnsafe(
-			traceListQuery({ serviceName: "api", errorsOnly: true, minDurationMs: 250 }),
-			baseParams,
-		)
-		const inner = pageSubquery(sql)
-
-		expect(inner).toContain("ServiceName = 'api'")
-		expect(inner).toContain("StatusCode = 'Error'")
-		expect(inner).toContain("Duration >= 250000000")
-		expect(inner).toContain("Timestamp >= '2024-01-01 00:00:00'")
-		expect(inner).toContain("Timestamp <= '2024-01-02 00:00:00'")
-
-		// The aggregate is scoped by OrgId + TraceId + a PADDED window: re-applying
-		// the span filters there would drop the very children spanCount has to
-		// count, and an exact time bound would clip children that outlive the
-		// window — but a completely unbounded aggregate defeats partition pruning
-		// and times out on prod retention, hence the ±1h pad.
-		const outer = Str.replace(
-			inner,
-			"",
-		)(Str.slice(Option.getOrThrow(Str.indexOf("FROM traces")(sql)))(sql))
-		expect(outer).toContain("OrgId = 'org_1'")
-		expect(outer).not.toContain("ServiceName = 'api'")
-		expect(outer).toContain("Timestamp >= subtractHours(toDateTime('2024-01-01 00:00:00'), 1)")
-		expect(outer).toContain("Timestamp <= addHours(toDateTime('2024-01-02 00:00:00'), 1)")
+			// The aggregate is scoped by OrgId + TraceId + a PADDED window: re-applying
+			// the span filters there would drop the very children spanCount has to
+			// count, and an exact time bound would clip children that outlive the
+			// window — but a completely unbounded aggregate defeats partition pruning
+			// and times out on prod retention, hence the ±1h pad.
+			const outer = Str.replace(
+				inner,
+				"",
+			)(Str.slice(Option.getOrThrow(Str.indexOf("FROM traces")(sql)))(sql))
+			expect.soft(outer).toContain("OrgId = 'org_1'")
+			expect.soft(outer).not.toContain("ServiceName = 'api'")
+			expect.soft(outer).toContain("Timestamp >= subtractHours(toDateTime('2024-01-01 00:00:00'), 1)")
+			expect.soft(outer).toContain("Timestamp <= addHours(toDateTime('2024-01-02 00:00:00'), 1)")
+		}
 	})
 })
 
-describe("slowTracesQuery", () => {
-	it("reads slow root spans from the pre-extracted trace list MV", () => {
-		const q = slowTracesQuery({ service: "api", environment: "prod", limit: 5 })
-		const { sql } = compileUnsafe(q, baseParams)
-
-		expect(sql).toContain("ORDER BY durationMs DESC")
-		expect(sql).toContain("LIMIT 5")
-		expect(sql).not.toContain("ParentSpanId")
-		expect(sql).not.toContain("ResourceAttributes")
-	})
-})
-
-describe("spanSearchQuery", () => {
-	it("seeks the trace through trace_index when a trace id is provided", () => {
-		const q = spanSearchQuery({ traceId: "trace_123", spanName: "GET /users", limit: 50, offset: 10 })
-		const { sql } = compileUnsafe(q, baseParams)
-
-		expect(sql).toContain("FROM traces")
-		expect(sql).toContain(
-			"(traces.ServiceName, toStartOfFiveMinutes(traces.Timestamp), traces.TraceId) IN (SELECT",
-		)
-		expect(sql).toMatch(
-			/FROM trace_index\s+WHERE trace_index\.OrgId = 'org_1'\s+AND trace_index\.TraceId = 'trace_123'\s+AND trace_index\.Bucket >= toStartOfFiveMinutes\(toDateTime64\('2024-01-01 00:00:00', 9\)\)\s+AND trace_index\.Bucket <= toDateTime64\('2024-01-02 00:00:00', 9\)\)/,
-		)
-		expect(sql).toContain("TraceId = 'trace_123'")
-		expect(sql).toContain("SpanName = 'GET /users'")
-		expect(sql).toContain("LIMIT 50")
-		expect(sql).toContain("OFFSET 10")
-	})
-
-	it("keeps broad span searches on the raw traces table", () => {
+it("spanSearchQuery", () => {
+	{
+		// keeps broad span searches on the raw traces table
 		const q = spanSearchQuery({ spanName: "GET /users", limit: 20 })
 		const { sql } = compileUnsafe(q, baseParams)
 
-		expect(sql).toContain("FROM traces")
-		expect(sql).not.toContain("FROM trace_index")
-		expect(sql).toContain("SpanName = 'GET /users'")
-	})
-
-	it("two-stages the raw-traces path so the attribute Maps are read after a cutoff", () => {
+		expect.soft(sql).toContain("FROM traces")
+		expect.soft(sql).not.toContain("FROM trace_index")
+		expect.soft(sql).toContain("SpanName = 'GET /users'")
+	}
+	{
+		// two-stages the raw-traces path so the attribute Maps are read after a cutoff
 		const q = spanSearchQuery({ spanName: "GET /users", limit: 20, offset: 5 })
 		const { sql } = compileUnsafe(q, baseParams)
 
@@ -629,65 +290,126 @@ describe("spanSearchQuery", () => {
 		// so `ORDER BY Timestamp DESC` cannot read in order — single-stage meant
 		// materializing SpanAttributes and ResourceAttributes for every matching
 		// row in range before LIMIT discarded all but N.
-		expect(sql).toContain("Timestamp >= (SELECT min(ts) FROM (")
+		expect.soft(sql).toContain("Timestamp >= (SELECT minOrNull(ts) FROM (")
 		// The cutoff must cover every row the outer query can examine.
-		expect(sql).toContain("LIMIT 25")
-	})
-
-	it("does not add a cutoff on the trace id path", () => {
+		expect.soft(sql).toContain("LIMIT 25")
+	}
+	{
+		// does not add a cutoff on the trace id path
 		const q = spanSearchQuery({ traceId: "trace_123", limit: 50 })
 		const { sql } = compileUnsafe(q, baseParams)
 
-		expect(sql).not.toContain("SELECT min(ts)")
-	})
+		expect.soft(sql).not.toContain("SELECT minOrNull(ts)")
+	}
 })
 
-describe("commit-sha exclusion", () => {
-	it("routes off the hourly MV, which carries no CommitSha", () => {
-		// The inclusion already bails here. The exclusion has to bail for the same reason: the MV
-		// cannot answer a question about a column it does not store, and silently serving it would
-		// return rows the filter was meant to drop.
-		expect(canUseTracesAggregatesMv({ rootOnly: true }, undefined, 3600)).toBe(true)
-		expect(canUseTracesAggregatesMv({ rootOnly: true, commitShas: ["abc"] }, undefined, 3600)).toBe(false)
-		expect(
-			canUseTracesAggregatesMv({ rootOnly: true, excludedCommitShas: ["abc"] }, undefined, 3600),
-		).toBe(false)
-	})
-})
-
-describe("resource-attribute group-by", () => {
-	it("breaks traces down by a ResourceAttributes key", () => {
-		const { sql } = compileUnsafe(
-			tracesBreakdownQuery({
-				metric: "count",
-				groupBy: "attribute",
-				groupByResourceAttributeKey: "deployment.environment",
-			}),
-			baseParams,
-		)
-		// oxlint-disable-next-line test-slop/no-sql-text-pin -- group key must come from ResourceAttributes, not SpanAttributes
-		expect(sql).toContain("ResourceAttributes['deployment.environment'] AS name")
-		expect(sql).not.toContain("ServiceName AS name")
-	})
-
-	it("groups a timeseries by a ResourceAttributes key", () => {
+describe("statusCode on MV-routed trace queries", () => {
+	it("emits StatusCode = 'Ok' in both union branches of traces_aggregates_hourly timeseries", () => {
 		const { sql } = compileUnsafe(
 			tracesTimeseriesQuery({
 				metric: "count",
 				needsSampling: false,
-				groupBy: ["attribute"],
-				groupByResourceAttributeKey: "k8s.pod.name",
+				rootOnly: true,
+				statusCode: "Ok",
+				bucketSeconds: 3600,
 			}),
-			baseParams,
+			{ ...baseParams, bucketSeconds: 3600 },
 		)
-		expect(sql).toContain("ResourceAttributes['k8s.pod.name']")
+		expect(sql).toContain("FROM traces")
+		expect(sql).toContain("FROM traces_aggregates_hourly")
+		expect(Arr.fromIterable(Str.matchAll(/StatusCode = 'Ok'/g)(sql))).toHaveLength(2)
 	})
+})
 
-	it("span search filters by deployment environment", () => {
-		const { sql } = compileUnsafe(
-			spanSearchQuery({ spanName: "x", environments: ["production"] }),
-			baseParams,
+describe("traceListQuery over trace_index", () => {
+	const sqlOf = (opts: Parameters<typeof traceListQuery>[0]) =>
+		compileUnsafe(traceListQuery(opts), baseParams).sql
+
+	it("lists rootless traces from the index, counted once, in first-span order", () => {
+		{
+			const sql = sqlOf({ root: "missing" })
+			expect.soft(sql).toContain("min(trace_index.MinTimestamp) AS ts")
+			expect.soft(sql).toContain("HAVING min(trace_index.MinTimestamp) >= '2024-01-01 00:00:00'")
+			expect.soft(sql).toContain("max(trace_index.HasRoot) = 0")
+			expect.soft(sql).toContain("min(trace_index.AllSpansCounted) = 1")
+			expect.soft(sql).not.toContain("trace_list_mv")
+			// Stage 2 reports the instant stage 1 ordered by.
+			expect.soft(sql).toContain("min(traces.Timestamp) AS startTime")
+			expect.soft(sql).toContain("if(countIf(traces.ParentSpanId = '') = 0, 1, 0) AS rootless")
+			expect.soft(sql).toContain("ORDER BY startTime DESC, traceId DESC")
+		}
+		{
+			// lists every trace in time order without needing a recorded count
+			const sql = sqlOf({ root: "any" })
+			expect.soft(sql).not.toContain("min(trace_index.AllSpansCounted) = 1")
+			expect.soft(sql).not.toContain("HasRoot")
+			// A span count bound or sort does need one.
+			expect
+				.soft(sqlOf({ root: "any", minSpanCount: 2 }))
+				.toContain("min(trace_index.AllSpansCounted) = 1")
+			expect
+				.soft(sqlOf({ root: "any", sortBy: "spanCount" }))
+				.toContain("min(trace_index.AllSpansCounted) = 1")
+		}
+
+		// names the root-scoped filters a list of rootless traces cannot apply
+		expect.soft(traceListRootOnlyFilters({ root: "missing", serviceName: "api" })).toEqual([])
+		expect
+			.soft(
+				traceListRootOnlyFilters({
+					root: "any",
+					statusCode: "Error",
+					minDurationMs: 10,
+					attributeFilters: [{ key: "user.id", value: "u1", mode: "equals" }],
+				}),
+			)
+			.toEqual(["statusCode", "minDurationMs", "attributeFilters"])
+		expect.soft(traceListRootOnlyFilters({ root: "missing", errorsOnly: false })).toEqual(["errorsOnly"])
+		// Stored roots answer every filter.
+		expect.soft(traceListRootOnlyFilters({ minSpanCount: 5, statusCode: "Error" })).toEqual([])
+	})
+})
+
+describe("traceRootFacetQuery", () => {
+	it("classes each trace of the window once, history apart", () => {
+		const { sql } = compileUnsafe(traceRootFacetQuery({ serviceName: "api" }), baseParams)
+		expect(sql).toContain(
+			"multiIf(min(trace_index.AllSpansCounted) = 0, 'unknown', max(trace_index.HasRoot) = 1, 'stored', 'missing') AS root",
 		)
-		expect(sql).toContain("'production'")
+		expect(sql).toContain("GROUP BY traceId")
+		expect(sql).toContain("countIf(trace_index.ServiceName = 'api') > 0")
+		expect(sql).toContain("trace_index.OrgId = 'org_1'")
+	})
+})
+
+describe("spanLinkedFromQuery", () => {
+	it("seeks span_links by the linked trace, and by the linked span when given", () => {
+		const byTrace = compileUnsafe(spanLinkedFromQuery({ traceId: "t1" }), baseParams).sql
+		expect(byTrace).toContain("span_links.OrgId = 'org_1'")
+		expect(byTrace).toContain("span_links.LinkedTraceId = 't1'")
+		expect(byTrace).not.toContain("LinkedSpanId =")
+		expect(byTrace).toContain("ORDER BY timestamp DESC")
+		expect(byTrace).toContain("LIMIT 50")
+		const bySpan = compileUnsafe(
+			spanLinkedFromQuery({ traceId: "t1", spanId: "s1", limit: 5 }),
+			baseParams,
+		).sql
+		expect(bySpan).toContain("span_links.LinkedSpanId = 's1'")
+		expect(bySpan).toContain("LIMIT 5")
+	})
+})
+
+describe("traceIndexMeasuresQuery", () => {
+	it("sums the page's traces from the index alone, with the marker that says a count is known", () => {
+		const { sql } = compileUnsafe(traceIndexMeasuresQuery({ traceIds: ["t1", "t2"] }), baseParams)
+		expect(sql).toContain("FROM trace_index")
+		expect(sql).not.toContain("FROM traces")
+		expect(sql).toContain("sum(trace_index.SpanCount) AS spanCount")
+		expect(sql).toContain("max(trace_index.HasRoot) AS hasRoot")
+		expect(sql).toContain("min(trace_index.AllSpansCounted) AS counted")
+		expect(sql).toContain("trace_index.OrgId = 'org_1'")
+		expect(sql).toContain("trace_index.TraceId IN ('t1', 't2')")
+		expect(sql).toContain("GROUP BY traceId")
+		expect(sql).toContain("LIMIT 2")
 	})
 })

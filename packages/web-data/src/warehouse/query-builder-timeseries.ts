@@ -8,7 +8,7 @@ import {
 	type TimeseriesQuerySetResult,
 	fallbackStrategyFromWire,
 	runTimeseriesQuerySet,
-} from "@maple/query-engine/query-set"
+} from "@maple/query-client/query-set"
 import { decodeInput, invalidWarehouseInput, querySetFailure } from "./effect-utils"
 import { makeWarehouseExecutor } from "./query-set-executor"
 
@@ -97,6 +97,8 @@ function emptyTimeseriesResponse(input: QueryBuilderTimeseriesInput): QueryBuild
 				shiftedByMs: 0,
 				previousStartTime: null,
 				previousEndTime: null,
+				previousSeries: [],
+				previousError: null,
 			},
 			queries: [],
 			previousQueries: [],
